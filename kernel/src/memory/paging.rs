@@ -390,6 +390,17 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Дополнительная PTE для живой файловой страницы. Начальный
+    /// счётчик принадлежит FilePage, перезаписывать его через map нельзя.
+    pub fn map_shared(&mut self, virt: u64, page: &crate::vfs::mapped::FilePage, flags: u64) -> Result<(), MapError> {
+        map_in(self.pml4, virt, page.phys, flags)?;
+        frame::ref_inc(page.phys);
+        if self.is_active() {
+            cpu::invlpg(virt);
+        }
+        Ok(())
+    }
+
     /// WP5.1: заменяет отображение существующей страницы (для COW fault handler).
     /// Перезаписывает PTE без ошибки AlreadyMapped; старый фрейм НЕ освобождает
     /// (вызывающий сам управляет счётчиком).

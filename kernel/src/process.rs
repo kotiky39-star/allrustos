@@ -242,10 +242,9 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
     let parent_space = parent_space.ok_or(errno::EINVAL)?;
     // WP5.1: COW-клон вместо полной копии (страницы помечаются RO + ref_count += 1).
     // WP5.4: страницы shared-VMA разделяются WRITABLE (записи общие).
-    let vmas_for_shared = vmas.clone();
     let child_space = parent_space
         .as_ref()
-        .clone_cow(|virt| vmas_for_shared.find(virt).is_some_and(|v| v.shared))
+        .clone_cow(|virt| vmas.find(virt).is_some_and(|v| v.shared))
         .map_err(map_err)?;
     // WP5.4: копии VMA-описаний в потомке уже есть (vmas.clone()), их shared-флаг
     // сохраняется — анонимный shared форкается с общими фреймами.
@@ -270,6 +269,9 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
 /// exec: заменяет образ текущего процесса. При успехе `frame` описывает новую программу.
 pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i64> {
     let (space, new_frame) = prepare_image(path, args)?;
+    let pages = scheduler::with_current(|t| t.vmas.file_pages(0, u64::MAX, false));
+    crate::vfs::mapped::flush(&pages, false)?;
+    drop(pages);
     let new_cr3 = space.pml4();
     let irq = cpu::irq_save();
     let (old, old_vmas, old_libs) = scheduler::with_current(|t| {
@@ -290,10 +292,24 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     Ok(())
 }
 
+/// В том числе при выходе через исключение. Вывод на диск выполняем
+/// с разрешёнными прерываниями, пока задача ещё владеет своей памятью.
+fn flush_on_exit() {
+    let vmas = scheduler::with_current(|t| core::mem::take(&mut t.vmas));
+    let pages = vmas.file_pages(0, u64::MAX, false);
+    if !pages.is_empty() {
+        cpu::enable_interrupts();
+        if let Err(e) = crate::vfs::mapped::flush(&pages, false) {
+            crate::log_warn!("mmap: write-back on exit failed ({})", e);
+        }
+    }
+}
+
 /// Завершает текущую задачу и навсегда отдаёт процессор.
 pub fn exit_current(code: i32) -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
+    flush_on_exit();
     let (space, files, parent) = scheduler::with_current(|t| {
         let (space, files) = t.take_resources();
         (space, files, t.parent)
@@ -318,6 +334,7 @@ pub fn exit_current(code: i32) -> ! {
 pub fn thread_exit() -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
+    flush_on_exit();
     let space = scheduler::with_current(|t| t.space.take());
     if let Some(space) = space {
         if Arc::strong_count(&space) > 1 {

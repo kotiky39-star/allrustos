@@ -7,6 +7,8 @@
 //! * Пути разрешаются относительно `cwd`, `.` и `..` схлопываются.
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
+pub mod mapped;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -337,9 +339,6 @@ pub struct OpenFile {
     pub entry: DirEntry,
     pub pos: u64,
     pub flags: u64,
-    /// WP5.4: абсолютный путь открытого файла — для обратной записи
-    /// разделяемых файловых страниц при munmap (`syscall::flush_shared_range`).
-    pub path: String,
     /// WP6.5: псевдофайл `/dev`/`/proc`, обслуживаемый VFS без диска.
     pub pseudo: Option<Pseudo>,
 }
@@ -434,7 +433,7 @@ pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
     let abs = resolve(cwd, path);
     if let Some(p) = pseudo_of(&abs) {
         let entry = pseudo_entry(p.name(), false, p.size());
-        return Ok(OpenFile { entry, pos: 0, flags, path: abs, pseudo: Some(p) });
+        return Ok(OpenFile { entry, pos: 0, flags, pseudo: Some(p) });
     }
     with_volume(|fs| {
         let mut entry = match fs.lookup(&abs) {
@@ -446,10 +445,13 @@ pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
             return Err(errno::EISDIR);
         }
         if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
+            if mapped::busy(&entry) {
+                return Err(errno::EBUSY);
+            }
             fs.truncate(&mut entry, 0).map_err(errno_of)?;
         }
         let pos = if flags & O_APPEND != 0 { u64::from(entry.size) } else { 0 };
-        Ok(OpenFile { entry, pos, flags, path: abs.clone(), pseudo: None })
+        Ok(OpenFile { entry, pos, flags, pseudo: None })
     })
 }
 
@@ -481,7 +483,9 @@ pub fn read(of: &mut OpenFile, buf: &mut [u8]) -> Result<usize, i64> {
         if let Ok(fresh) = fs.refresh(&of.entry) {
             of.entry = fresh;
         }
-        fs.read_file(&of.entry, of.pos, buf).map_err(errno_of)
+        let n = fs.read_file(&of.entry, of.pos, buf).map_err(errno_of)?;
+        mapped::overlay(&of.entry, of.pos, &mut buf[..n]);
+        Ok(n)
     })?;
     of.pos += n as u64;
     Ok(n)
@@ -507,7 +511,9 @@ pub fn write(of: &mut OpenFile, data: &[u8]) -> Result<usize, i64> {
         if of.flags & O_APPEND != 0 {
             of.pos = u64::from(of.entry.size);
         }
-        fs.write_file(&mut of.entry, of.pos, data).map_err(errno_of)
+        let n = fs.write_file(&mut of.entry, of.pos, data).map_err(errno_of)?;
+        mapped::update(&of.entry, of.pos, &data[..n]);
+        Ok(n)
     })?;
     of.pos += n as u64;
     Ok(n)
@@ -571,7 +577,13 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
 /// Удаляет файл или пустой каталог.
 pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
     let abs = resolve(cwd, path);
-    with_volume(|fs| fs.remove(&abs).map_err(errno_of))
+    with_volume(|fs| {
+        let entry = fs.lookup(&abs).map_err(errno_of)?;
+        if mapped::busy(&entry) {
+            return Err(errno::EBUSY);
+        }
+        fs.remove(&abs).map_err(errno_of)
+    })
 }
 
 /// Создаёт каталог.
@@ -596,7 +608,9 @@ pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
         if entry.is_dir() {
             return Err(errno::EISDIR);
         }
-        fs.read_all(&entry).map_err(errno_of)
+        let mut data = fs.read_all(&entry).map_err(errno_of)?;
+        mapped::overlay(&entry, 0, &mut data);
+        Ok(data)
     })
 }
 

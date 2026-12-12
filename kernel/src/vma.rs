@@ -1,15 +1,17 @@
 //! WP2.2: Virtual Memory Areas — учёт mmap-областей процесса.
 //!
 //! Каждая `Vma` описывает диапазон виртуальных адресов и его права.
-//! WP4.1: дескриптор и смещение файла не хранились — их никто не читал
-//! (файловое отображение — копия; разделяемые отображения — WP5.4).
+//! Для файловых MAP_SHARED каждая VMA удерживает ровно свои страницы.
+//! При разрезе сохраняются исходные ключи страниц и право на запись.
 //! WP5.3: частичные munmap/mprotect режут области на границах диапазона
 //! ([`VmaList::carve`], [`VmaList::protect`]); список остаётся отсортированным.
 //! WP5.2: `Vma::lazy` — страницы не выделены; #PF внутри области выделяет
 //! обнулённый фрейм (см. [`VmaList::find`]).
 //! WP5.4: `Vma::shared` — разделяемая область (общие фреймы между процессами).
 
-use alloc::string::String;
+use alloc::sync::Arc;
+use crate::memory::PAGE_SIZE;
+use crate::vfs::mapped::FilePage;
 use alloc::vec::Vec;
 
 /// Одна область виртуальной памяти (mmap-результат).
@@ -25,10 +27,23 @@ pub struct Vma {
     pub lazy: bool,
     /// WP5.4: MAP_SHARED — фреймы разделяются, а не копируются при fork.
     pub shared: bool,
-    /// WP5.4: файл для обратной записи (MAP_SHARED файлового отображения).
-    pub file_path: Option<String>,
-    /// WP5.4: смещение в файле, соответствующее `start`.
-    pub file_offset: u64,
+    /// Пусто для анонимных областей и MAP_PRIVATE.
+    pub pages: Vec<Arc<FilePage>>,
+    /// У MAP_SHARED из O_RDONLY нельзя вернуть запись через mprotect.
+    pub read_only: bool,
+}
+
+impl Vma {
+    fn part(&self, start: u64, end: u64, prot: u64) -> Self {
+        let pages = if self.pages.is_empty() {
+            Vec::new()
+        } else {
+            let from = ((start - self.start) / PAGE_SIZE) as usize;
+            let to = ((end - self.start) / PAGE_SIZE) as usize;
+            self.pages[from..to].to_vec()
+        };
+        Self { start, end, prot, pages, lazy: self.lazy, shared: self.shared, read_only: self.read_only }
+    }
 }
 
 /// Таблица VMAs процесса.
@@ -85,10 +100,10 @@ impl VmaList {
                 continue;
             }
             if v.start < start {
-                out.push(Vma { end: start, ..v.clone() });
+                out.push(v.part(v.start, start, v.prot));
             }
             if v.end > end {
-                out.push(Vma { start: end, ..v });
+                out.push(v.part(end, v.end, v.prot));
             }
         }
         self.areas = out;
@@ -105,14 +120,29 @@ impl VmaList {
                 continue;
             }
             if v.start < start {
-                out.push(Vma { end: start, prot: v.prot, ..v.clone() });
+                out.push(v.part(v.start, start, v.prot));
             }
-            out.push(Vma { start: v.start.max(start), end: v.end.min(end), prot, ..v.clone() });
+            out.push(v.part(v.start.max(start), v.end.min(end), prot));
             if v.end > end {
-                out.push(Vma { start: end, prot: v.prot, ..v });
+                out.push(v.part(end, v.end, v.prot));
             }
         }
         self.areas = out;
+    }
+
+    /// Закрепляет страницы до снятия SCHED. Для неявной записи пропускаем
+    /// области без права записи. Явный msync синхронизирует и читаемые копии.
+    pub fn file_pages(&self, start: u64, end: u64, explicit: bool) -> Vec<Arc<FilePage>> {
+        let mut pages = Vec::new();
+        for v in &self.areas {
+            if v.pages.is_empty() || v.end <= start || v.start >= end || (v.read_only && !explicit) {
+                continue;
+            }
+            let from = ((start.max(v.start) - v.start) / PAGE_SIZE) as usize;
+            let to = ((end.min(v.end) - v.start) / PAGE_SIZE) as usize;
+            pages.extend_from_slice(&v.pages[from..to]);
+        }
+        pages
     }
 
     /// WP5.2: ищет VMA, покрывающий `addr`.

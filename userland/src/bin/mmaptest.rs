@@ -234,6 +234,12 @@ fn main(_args: userland::Args) -> i32 {
         ok = false;
     }
 
+    if independent_maps() {
+        println!("  independent shared file mappings: OK");
+    } else {
+        ok = false;
+    }
+
     if ok {
         println!("MMAPTEST: ALL OK");
         0
@@ -241,6 +247,122 @@ fn main(_args: userland::Args) -> i32 {
         println!("MMAPTEST: FAIL");
         1
     }
+}
+
+/// Оба процесса вызывают mmap ПОСЛЕ fork. Передаём через канал
+/// только сигнал готовности. Данные должны попасть в другой процесс
+/// через общий кадр, без промежуточных msync или munmap.
+fn independent_maps() -> bool {
+    use userland::{open, close, read, write, seek, mmap, munmap, msync, mprotect, unlink};
+    use userland::open_flags::*;
+    use userland::seek::{SEEK_SET, SEEK_END};
+    use userland::errno::{EBUSY, EINVAL, EPERM};
+    const FILE: &str = "/twomaps.bin";
+    const PAGE: u64 = 4096;
+    let rw = PROT_READ | PROT_WRITE;
+    let fd = open(FILE, O_CREAT | O_TRUNC | O_RDWR);
+    if fd < 0 {
+        return expect("create twomaps", false);
+    }
+    let fd = fd as u64;
+    let pattern = [0x55; 4096];
+    if write(fd, &pattern) != 4096 || write(fd, b"abc") != 3 {
+        return expect("seed twomaps", false);
+    }
+    let Ok((rx, tx)) = userland::pipe() else { return expect("pipe for mmap", false) };
+    let pid = userland::fork();
+    if pid == 0 {
+        close(tx);
+        close(fd);
+        let mut ready = [0u8];
+        if read(rx, &mut ready) != 1 {
+            userland::exit(2);
+        }
+        let other = open("/TWOMAPS.BIN", O_RDWR);
+        if other < 0 {
+            userland::exit(3);
+        }
+        let q = mmap(0, PAGE, rw, MAP_SHARED, other as u64, PAGE);
+        close(other as u64);
+        if q <= 0 {
+            userland::exit(4);
+        }
+        // SAFETY: второй процесс независимо отобразил страницу RW.
+        unsafe {
+            if (q as *const u8).read_volatile() != b'X' {
+                userland::exit(5);
+            }
+            (q as *mut u8).add(1).write_volatile(b'Y');
+        }
+        userland::exit(0);
+    }
+    close(rx);
+    if pid < 0 {
+        return expect("fork before mmap", false);
+    }
+    let base = mmap(0, 2 * PAGE, rw, MAP_SHARED, fd, 0);
+    if base <= 0 {
+        close(tx);
+        userland::wait(pid).ok();
+        return expect("parent two-page shared mmap", false);
+    }
+    let base = base as u64;
+    let second = base + PAGE;
+    let mut ok = expect("unaligned file offset rejected", mmap(0, PAGE, rw, MAP_SHARED, fd, 1) == -EINVAL);
+    ok &= expect("whole page past EOF rejected", mmap(0, PAGE, rw, MAP_SHARED, fd, PAGE * 2) == -EINVAL);
+    ok &= expect("map does not move fd", seek(fd, 0, userland::seek::SEEK_CUR) == 4099);
+    // SAFETY: обе страницы RW, хвост последней страницы доступен до её границы.
+    unsafe {
+        (second as *mut u8).write_volatile(b'X');
+        (second as *mut u8).add(511).write_volatile(b'!');
+    }
+    ok &= expect("signal child", write(tx, b"1") == 1);
+    close(tx);
+    ok &= expect("other process reads first write", userland::wait(pid) == Ok((pid, 0)));
+    // SAFETY: родитель сохраняет свою PTE после завершения потомка.
+    ok &= expect("child write immediately visible", unsafe { (second as *const u8).add(1).read_volatile() } == b'Y');
+    let ro = open(FILE, O_RDONLY);
+    if ro < 0 {
+        return expect("reopen twomaps", false);
+    }
+    let ro = ro as u64;
+    ok &= expect("read-only fd cannot map RW", mmap(0, PAGE, rw, MAP_SHARED, ro, PAGE) == -EPERM);
+    let alias = mmap(0, PAGE, PROT_READ, MAP_SHARED, ro, PAGE);
+    let private = mmap(0, PAGE, rw, MAP_PRIVATE, ro, PAGE);
+    close(ro);
+    if alias <= 0 || private <= 0 {
+        return expect("independent alias and private snapshot", false);
+    }
+    ok &= expect("alias cannot gain write", mprotect(alias as u64, PAGE, rw) == -EPERM);
+    ok &= expect("file busy while mapped", unlink(FILE) == -EBUSY && open(FILE, O_TRUNC | O_RDWR) == -EBUSY);
+    // SAFETY: независимая копия доступна на запись, alias и second на чтение.
+    unsafe {
+        (private as *mut u8).write_volatile(b'P');
+        (second as *mut u8).write_volatile(b'Z');
+        ok &= expect("private isolated", (private as *const u8).read_volatile() == b'P');
+        ok &= expect("alias sees write", (alias as *const u8).read_volatile() == b'Z');
+    }
+    let mut data = [0u8; 4];
+    ok &= expect("read sees unsynced map", seek(fd, 4096, SEEK_SET) == 4096
+        && read(fd, &mut data) == 3 && &data[..3] == b"ZYc");
+    ok &= expect("write through descriptor", seek(fd, 4098, SEEK_SET) == 4098 && write(fd, b"W") == 1);
+    // SAFETY: третий байт лежит внутри страницы alias с правом чтения.
+    ok &= expect("alias sees descriptor write", unsafe { (alias as *const u8).add(2).read_volatile() } == b'W');
+    ok &= expect("split shared vma", mprotect(base, PAGE, PROT_READ) == 0 && munmap(base, PAGE) == 0);
+    ok &= expect("sync shared tail", msync(second, PAGE) == 0);
+    ok &= expect("drop aliases", munmap(alias as u64, PAGE) == 0 && munmap(private as u64, PAGE) == 0);
+    ok &= expect("unmap last mapping", munmap(second, PAGE) == 0);
+    // Открываем заново без живых отображений, исключая ответ из общего кадра.
+    close(fd);
+    let fresh = open(FILE, O_RDONLY);
+    let fd = fresh as u64;
+    ok &= expect("sync preserves EOF", fresh >= 0 && seek(fd, 0, SEEK_END) == 4099);
+    ok &= expect("first page preserved", seek(fd, 0, SEEK_SET) == 0 && read(fd, &mut data) == 4 && data == [0x55; 4]);
+    ok &= expect("tail persisted at original offset", seek(fd, 4096, SEEK_SET) == 4096
+        && read(fd, &mut data) == 3 && &data[..3] == b"ZYW");
+    close(fd);
+    ok &= expect("last mapping released", unlink(FILE) == 0);
+    ok
 }
 
 /// WP5.4: MAP_SHARED файла — запись через отображение попадает в файл по msync.

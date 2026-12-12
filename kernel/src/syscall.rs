@@ -926,77 +926,27 @@ pub fn prot_bits(prot: u64) -> (u64, u64) {
 /// Снимает страницы [addr, addr + len) текущего процесса и вырезает их из VMA.
 /// WP5.7: после снятия всех страниц освобождает опустевшие таблицы PT/PD/PDPT.
 /// WP5.4: shared-файловые страницы сначала записываются обратно в файл.
-fn unmap_range(addr: u64, len: u64) {
-    // WP5.4: обратная запись shared-файловых страниц в файл ДО снятия отображения.
-    flush_shared_range(addr, len);
-    for i in 0..len / 4096 {
-        let v = addr + i * 4096;
+fn unmap_range(addr: u64, len: u64) -> Result<(), i64> {
+    flush_shared_range(addr, len, false)?;
+    for v in (addr..addr + len).step_by(CHUNK) {
         scheduler::with_current(|t| {
-            if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
-                space.unmap(v);
-            }
-        });
+            let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
+            space.unmap(v);
+            Ok::<_, i64>(())
+        })?;
     }
-    // WP5.7: освобождение пустых таблиц после снятия страниц
     scheduler::with_current(|t| {
-        if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
-            space.free_empty_tables(addr, addr + len);
-        }
-    });
-    scheduler::with_current(|t| t.vmas.carve(addr, addr + len));
+        let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
+        space.free_empty_tables(addr, addr + len);
+        t.vmas.carve(addr, addr + len);
+        Ok(())
+    })
 }
 
-/// WP5.4: записывает содержимое shared-файловых страниц диапазона обратно в файл.
-/// Работает вне замка планировщика для дисковых операций: сначала снимает данные
-/// через HHDM под замком, затем пишет в файл.
-fn flush_shared_range(addr: u64, len: u64) {
-    use crate::memory::phys_to_virt;
-    let page = 4096u64;
-    // Собираем страницы под замком: (путь, смещение в файле, байты страницы).
-    // Каждая страница берёт путь и смещение своей VMA — диапазон может задевать
-    // несколько отображений разных файлов.
-    let pages: Vec<(String, u64, Vec<u8>)> = scheduler::with_current(|t| {
-        let mut out = Vec::new();
-        for i in 0..len / page {
-            let v = addr + i * page;
-            let Some(vma) = t.vmas.find(v) else { continue };
-            if !vma.shared {
-                continue;
-            }
-            let Some(path) = vma.file_path.clone() else { continue };
-            let Some(space) = t.space.as_deref() else { continue };
-            let Some((phys, _)) = space.translate(v) else { continue };
-            // SAFETY: фрейм отображён в HHDM, принадлежит процессу.
-            let data = unsafe {
-                core::slice::from_raw_parts(phys_to_virt(phys) as *const u8, page as usize).to_vec()
-            };
-            out.push((path, vma.file_offset + (v - vma.start), data));
-        }
-        out
-    });
-    // Склеиваем соседние страницы одного файла и пишем их вне замка.
-    let mut i = 0;
-    while i < pages.len() {
-        let (path, offset, _) = &pages[i];
-        let mut run = pages[i].2.clone();
-        let mut j = i + 1;
-        while j < pages.len() && pages[j].0 == *path && pages[j].1 == offset + run.len() as u64 {
-            run.extend_from_slice(&pages[j].2);
-            j += 1;
-        }
-        if let Ok(mut file) = vfs::open("/", path, abi::sys::open_flags::O_RDWR) {
-            let _ = vfs::seek(&mut file, *offset as i64, 0);
-            let mut done = 0;
-            while done < run.len() {
-                match vfs::write(&mut file, &run[done..]) {
-                    Ok(0) => break,
-                    Ok(n) => done += n,
-                    Err(_) => break,
-                }
-            }
-        }
-        i = j;
-    }
+/// Ссылки берём под SCHED, весь ввод-вывод выполняем после освобождения замка.
+fn flush_shared_range(addr: u64, len: u64, explicit: bool) -> Result<(), i64> {
+    let pages = scheduler::with_current(|t| t.vmas.file_pages(addr, addr + len, explicit));
+    vfs::mapped::flush(&pages, explicit)
 }
 
 /// Прототип: `mmap(addr, len, prot, flags, fd, offset)`.
@@ -1013,29 +963,12 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
 
     let is_anon = flags & MAP_ANONYMOUS != 0;
 
-    // Файловое отображение: читаем файл в страницы и запоминаем путь
-    // для обратной записи разделяемых страниц при munmap (WP5.4).
-    let (file_data, file_path): (Option<Vec<u8>>, Option<String>) = if is_anon {
-        (None, None)
-    } else {
-        let fd = fd_arg;
-        let (data, path) = with_file(fd, |f| {
-            let saved_pos = f.pos;
-            f.pos = offset;
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            while buf.len() < aligned_len as usize {
-                let n = vfs::read(f, &mut tmp)?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            f.pos = saved_pos;
-            Ok((buf, f.path.clone()))
-        })?;
-        (Some(data), Some(path))
-    };
+    let shared = flags & MAP_SHARED != 0;
+    if shared == (flags & MAP_PRIVATE != 0)
+        || (!is_anon && (offset & (page - 1) != 0 || offset.checked_add(aligned_len).is_none()))
+    {
+        return Err(errno::EINVAL);
+    }
 
     // Выбираем адрес. MAP_FIXED — только внутри пространства пользователя;
     // подсказка вне его игнорируется (иначе addr + len в find_free переполнялся).
@@ -1048,9 +981,48 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
         if fixed { Some(addr & !(page - 1)) } else { t.vmas.find_free(aligned_len, hint) }
     })
     .ok_or(errno::ENOMEM)?;
-    // WP5.3: MAP_FIXED заменяет существующее отображение (раньше — ENOMEM).
+    // Нельзя изменять таблицы, когда ими владеет ещё один поток.
+    if !scheduler::with_current(|t| t.space.as_mut().and_then(Arc::get_mut).is_some()) {
+        return Err(errno::EBUSY);
+    }
+    let mut pages = Vec::new();
+    let mut read_only = false;
+    let mut private_file = None;
+    let lazy = is_anon && flags & MAP_POPULATE == 0 && !shared;
+    if !lazy && !fixed && !scheduler::memory_allow((aligned_len / page) as usize) {
+        return Err(errno::ENOMEM);
+    }
+    if !is_anon {
+        use open_flags::{O_ACCMODE, O_RDONLY, O_RDWR};
+        with_file(fd_arg, |f| {
+            let mode = f.flags & O_ACCMODE;
+            if mode != O_RDONLY && mode != O_RDWR {
+                return Err(errno::EBADF);
+            }
+            if shared {
+                if f.pseudo.is_some() {
+                    return Err(errno::EINVAL);
+                }
+                read_only = mode == O_RDONLY;
+                if read_only && prot & PROT_WRITE != 0 {
+                    return Err(errno::EPERM);
+                }
+                pages = vfs::mapped::acquire(&f.entry, offset, aligned_len)?;
+            } else {
+                // Частное смещение: mmap никогда не двигает позицию fd.
+                let mut file = f.clone();
+                file.pos = offset;
+                private_file = Some(file);
+            }
+            Ok(())
+        })?;
+    }
+    // Закрепляем файловые страницы до удаления прежнего отображения.
     if fixed {
-        unmap_range(virt, aligned_len);
+        unmap_range(virt, aligned_len)?;
+        if !lazy && !scheduler::memory_allow((aligned_len / page) as usize) {
+            return Err(errno::ENOMEM);
+        }
     }
 
     // Флаги страниц: отображаем с USER (промежуточные таблицы получают USER),
@@ -1058,83 +1030,73 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
     let (pg_set, pg_clear) = prot_bits(prot);
     let pg_flags = pg_set | flags::USER;
 
-    // WP5.2: анонимная область без MAP_POPULATE откладывается — страницы не
-    // выделяются, #PF внутри VMA выделит обнулённый фрейм (process::handle_demand_page_fault).
-    // Файловое отображение и MAP_POPULATE заполняются сразу.
-    // WP5.4: shared-анонимная область тоже заполняется сразу: страницы должны
-    // существовать до fork, иначе потомок получит собственные кадры и записи
-    // перестанут быть общими.
-    let lazy = is_anon && flags & MAP_POPULATE == 0 && flags & MAP_SHARED == 0;
-
+    // Анонимные MAP_SHARED заполняются до fork. Файловые общие
+    // страницы уже загружены и могут одновременно иметь другие PTE.
     if !lazy {
-        // WP5.8: проверка лимита памяти процесса до выделения страниц.
-        if !scheduler::memory_allow((aligned_len / page) as usize) {
-            return Err(errno::ENOMEM);
-        }
-        // Отображаем страницы немедленно.
-        let mut offset_in_file = 0usize;
-        for i in 0..(aligned_len / page) {
+        for i in 0..aligned_len / page {
             let v = virt + i * page;
-            let result = scheduler::with_current(|t| {
-                let space = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).ok_or(errno::ENOMEM)?;
-                let phys = crate::memory::frame::alloc_zeroed().ok_or(errno::ENOMEM)?;
-                if let Err(_e) = space.map(v, phys, pg_flags) {
-                    crate::memory::frame::free(phys);
-                    return Err(errno::ENOMEM);
-                }
-                if pg_clear & flags::USER != 0 {
-                    space.update_flags(v, 0, flags::USER);
-                }
-                // Копируем данные файла.
-                if let Some(ref data) = file_data {
-                    let remaining = data.len().saturating_sub(offset_in_file);
-                    let n = remaining.min(page as usize);
-                    if n > 0 {
-                        // SAFETY: phys отображён через HHDM.
-                        unsafe {
-                            let dst = crate::memory::phys_to_virt(phys) as *mut u8;
-                            core::ptr::copy_nonoverlapping(data[offset_in_file..].as_ptr(), dst, n);
-                        }
-                        offset_in_file += n;
-                    }
-                }
-                Ok(())
-            });
+            let result = if let Some(fp) = pages.get(i as usize) {
+                scheduler::with_current(|t| {
+                    let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
+                    space.map_shared(v, fp, pg_flags).map_err(|_| errno::ENOMEM)
+                })
+            } else {
+                map_private_page(v, pg_flags, private_file.as_mut())
+            };
             if let Err(e) = result {
-                // Откат: освобождаем уже отображённые.
-                for j in 0..i {
-                    let v = virt + j * page;
-                    scheduler::with_current(|t| {
-                        if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
-                            space.unmap(v);
+                // Откат не должен сбрасывать в файл незавершённое отображение.
+                scheduler::with_current(|t| {
+                    if let Some(space) = t.space.as_mut().and_then(Arc::get_mut) {
+                        for prev in (virt..v).step_by(CHUNK) {
+                            space.unmap(prev);
                         }
-                    });
-                }
+                        space.free_empty_tables(virt, v + page);
+                    }
+                });
                 return Err(e);
+            }
+            if pg_clear & flags::USER != 0 {
+                scheduler::with_current(|t| {
+                    if let Some(space) = t.space.as_mut().and_then(Arc::get_mut) {
+                        space.update_flags(v, 0, flags::USER);
+                    }
+                });
             }
         }
     }
-
-    // Регистрируем VMA.
-    let shared = flags & MAP_SHARED != 0;
-    let vma = Vma {
-        start: virt,
-        end: virt + aligned_len,
-        prot,
-        lazy,
-        shared,
-        file_path,
-        file_offset: offset,
-    };
+    let vma = Vma { start: virt, end: virt + aligned_len, prot, lazy, shared, pages, read_only };
     scheduler::with_current(|t| t.vmas.insert(vma));
     Ok(virt)
+}
+
+/// Новый кадр без файлового кэша. Анонимные MAP_SHARED разделят его
+/// при fork. Файловая MAP_PRIVATE получает независимый снимок данных.
+fn map_private_page(v: u64, pg_flags: u64, file: Option<&mut vfs::OpenFile>) -> Result<(), i64> {
+    use crate::memory::frame;
+    let phys = frame::alloc_zeroed().ok_or(errno::ENOMEM)?;
+    if let Some(file) = file {
+        // SAFETY: новый кадр принадлежит только этой функции, его нет в PTE.
+        let buf = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(phys) as *mut u8, CHUNK) };
+        if let Err(e) = vfs::read(file, buf) {
+            frame::free(phys);
+            return Err(e);
+        }
+    }
+    let result = scheduler::with_current(|t| {
+        let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
+        space.map(v, phys, pg_flags).map_err(|_| errno::ENOMEM)
+    });
+    if result.is_err() {
+        frame::free(phys);
+    }
+    result
 }
 
 fn sys_munmap(addr: u64, len: u64) -> SysResult {
     // Снимаются любые отображения диапазона (в том числе вне VMA); области,
     // задетые частично, обрезаются (WP5.3).
     let aligned_len = user_pages(addr, len)?;
-    unmap_range(addr, aligned_len);
+    unmap_range(addr, aligned_len)?;
     Ok(0)
 }
 
@@ -1142,7 +1104,7 @@ fn sys_munmap(addr: u64, len: u64) -> SysResult {
 /// (аналог MS_SYNC; для анонимной shared-области делать нечего).
 fn sys_msync(addr: u64, len: u64) -> SysResult {
     let aligned_len = user_pages(addr, len)?;
-    flush_shared_range(addr, aligned_len);
+    flush_shared_range(addr, aligned_len, true)?;
     Ok(0)
 }
 
@@ -1156,10 +1118,16 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     // правами из vma.prot, которые меняет vmas.protect ниже.
     for i in 0..(aligned_len / page) {
         let v = addr + i * page;
-        let mapped = scheduler::with_current(|t| t.vmas.find(v).is_some());
-        if !mapped {
-            return Err(errno::ENOMEM);
-        }
+        scheduler::with_current(|t| {
+            let vma = t.vmas.find(v).ok_or(errno::ENOMEM)?;
+            if vma.read_only && prot & mman::PROT_WRITE != 0 {
+                return Err(errno::EPERM);
+            }
+            if t.space.as_mut().and_then(Arc::get_mut).is_none() {
+                return Err(errno::EBUSY);
+            }
+            Ok(())
+        })?;
     }
     for i in 0..(aligned_len / page) {
         let v = addr + i * page;

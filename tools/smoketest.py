@@ -227,6 +227,7 @@ def main():
         "mmap/munmap/mprotect": {"ring3"},
         "mmap kernel range rejected": {"ring3"},
         "mmap vma split": {"ring3"},
+        "mmap independent shared files": {"ring3"},
         "userland heap": {"ring3"},
         "pipes and dup2": {"ring3"},
         "pipes after migration": {"ring3", "smp"},
@@ -395,6 +396,7 @@ def main():
         ("mmap kernel range rejected", None, "kernel range rejected: OK", 1),
         # WP5.3: частичные munmap/mprotect режут VMA; MAP_FIXED заменяет; PROT_NONE.
         ("mmap vma split", None, "vma split: OK", 1),
+        ("mmap independent shared files", None, "independent shared file mappings: OK", 1),
         # WP5.5: куча процесса (alloc) поверх mmap: рост, переиспользование, возврат ядру.
         ("userland heap", "heaptest\n", "HEAPTEST: ALL OK", 15),
         # WP6.6: каналы (блокировка без опроса, EOF, EPIPE) и dup2.
