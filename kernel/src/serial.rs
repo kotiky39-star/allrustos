@@ -67,6 +67,15 @@ fn put_raw(byte: u8) {
     UART.data.write(byte);
 }
 
+/// Последнее ограниченное сообщение по COM1 без замка и записи в журнал.
+pub(crate) fn crash_notice(bytes: &[u8]) {
+    if present() {
+        for &b in bytes { put_raw(b); }
+        put_raw(b'\r');
+        put_raw(b'\n');
+    }
+}
+
 /// Пишет строку (`\n` -> `\r\n`).
 pub fn write_str(s: &str) {
     write_bytes(s.as_bytes());

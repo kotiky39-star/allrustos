@@ -660,6 +660,8 @@ def main():
             steps_all = [(f"{label}: boot to shell prompt", None, "cos:/$", 90)] + script
             for name, keys, expect, timeout in steps_all:
                 if keys is not None:
+                    if name == "external NMI: kernel stays live":
+                        m.monitor("nmi")
                     m.mark()
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
@@ -831,7 +833,10 @@ def main():
 
     if should_run("crashdump"):
         crash_phase("crash-panic", [
+        ("external NMI: kernel stays live", "irq\n", "re:irq: external NMIs [1-9][0-9]*", 5),
+        *([("crash NMI: arm IF=0 check", "crash hang-ap\n", "IF=0 test armed for next fatal stop", 5)] if n > 1 else []),
         ("crash panic: dump saved", "crash panic\n", "crash dump: saved #1 to /crash.dmp", 30),
+        *([("crash NMI: target had IF=0", None, "crash NMI: parked test peer with IF=0", 5)] if n > 1 else []),
         ("crash panic: other CPUs halted, flushed", None, f"flush ok, {n - 1}/{n - 1} other CPU(s) halted", 5),
         ("panic backtrace symbolized", None, "re:^  #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
     ], expect_fatal=True)

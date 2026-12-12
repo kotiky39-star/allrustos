@@ -259,7 +259,7 @@ fn regs_of(f: &TrapFrame) -> [u64; 20] {
 }
 
 /// Паника ядра: регистры текущего места (RIP/RSP/RBP), сообщение и место.
-pub fn save_panic(info: &PanicInfo) {
+pub fn save_panic(info: &PanicInfo, stopped: crate::smp::CrashStop) {
     let (rip, rsp): (u64, u64);
     // SAFETY: чтение RIP (lea) и RSP без побочных эффектов.
     unsafe {
@@ -271,7 +271,7 @@ pub fn save_panic(info: &PanicInfo) {
     regs[6] = rbp;
     regs[7] = rsp;
     regs[16] = rip;
-    save(KIND_PANIC, 0, 0, regs, false, |msg, loc| {
+    save(stopped, KIND_PANIC, 0, 0, regs, false, |msg, loc| {
         let m = fixed_text(msg, format_args!("{}", info.message()));
         let l = match info.location() {
             Some(at) => fixed_text(loc, format_args!("{}:{}:{}", at.file(), at.line(), at.column())),
@@ -282,9 +282,9 @@ pub fn save_panic(info: &PanicInfo) {
 }
 
 /// Фатальное исключение в ядре: полный кадр регистров.
-pub fn save_exception(frame: &TrapFrame) {
+pub fn save_exception(frame: &TrapFrame, stopped: crate::smp::CrashStop) {
     let vector = frame.vector as usize;
-    save(KIND_EXCEPTION, vector as u32, frame.error_code, regs_of(frame), true, |msg, _| {
+    save(stopped, KIND_EXCEPTION, vector as u32, frame.error_code, regs_of(frame), true, |msg, _| {
         let m = if vector == 14 {
             fixed_text(msg, format_args!("#{} {}, CR2 {:#x}", vector, EXCEPTION_NAMES[vector], cpu::read_cr2()))
         } else {
@@ -297,6 +297,7 @@ pub fn save_exception(frame: &TrapFrame) {
 /// Сборка и запись дампа. Никаких замков, кроме принудительно освобождённых,
 /// и никакой кучи.
 fn save(
+    stopped: crate::smp::CrashStop,
     kind: u32,
     vector: u32,
     error_code: u64,
@@ -312,10 +313,12 @@ fn save(
         return;
     }
     let Some(mut disk) = vfs::raw_disk() else { return };
-    let (halted, halt_targets) = crate::smp::halt_others();
-    // SAFETY: остальные CPU остановлены (или не ответили за бюджет — тогда
-    // лучшее, что можно сделать, всё равно писать); этот CPU не вернётся к
-    // прерванному коду, поэтому владелец замков диска не продолжит работу.
+    if stopped.observed_masked_sample {
+        crate::println!("crash NMI: parked test peer with IF=0");
+    }
+    let (halted, halt_targets) = (stopped.acknowledged, stopped.targets);
+    // SAFETY: все другие CPU подтвердили остановку вне IRQ-off критических секций;
+    // инициатор в свой прерванный код также не вернётся.
     unsafe {
         crate::ahci::force_unlock_io();
         crate::ata::force_unlock_io();

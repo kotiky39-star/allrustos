@@ -1,6 +1,6 @@
 //! Обработка исключений процессора (векторы 0..=31).
 //!
-//! * #DB, NMI, #BP — диагностическое сообщение и продолжение работы;
+//! * #DB, #BP — диагностическое сообщение и продолжение работы;
 //! * исключение в ring 3 — сообщение и завершение процесса (ядро живёт дальше);
 //! * исключение в ядре — полный дамп (имя, код ошибки, CR2 для #PF, регистры,
 //!   трассировка по цепочке RBP, содержимое стека) и остановка системы.
@@ -57,10 +57,6 @@ pub fn handle(frame: &mut TrapFrame) {
             crate::println!("\x1b[33m[debug]\x1b[0m #DB at RIP={:#x}", frame.rip);
             return;
         }
-        2 => {
-            crate::println!("\x1b[33m[nmi]\x1b[0m non-maskable interrupt at RIP={:#x}", frame.rip);
-            return;
-        }
         3 => {
             crate::println!(
                 "\x1b[33m[breakpoint]\x1b[0m int3 at RIP={:#x} ({} mode), continuing",
@@ -113,7 +109,8 @@ pub fn describe_page_fault(error: u64) -> (&'static str, &'static str, &'static 
 /// Фатальное исключение в режиме ядра: дамп и остановка.
 fn kernel_fault(frame: &TrapFrame) -> ! {
     cpu::disable_interrupts();
-    // SAFETY: система останавливается; прерванный код больше не продолжится,
+    let stopped = crate::smp::halt_others();
+    // SAFETY: все остальные CPU подтвердили остановку; этот код не вернётся,
     // поэтому принудительное освобождение замков вывода безопасно.
     unsafe {
         crate::console::force_unlock();
@@ -152,7 +149,7 @@ fn kernel_fault(frame: &TrapFrame) -> ! {
     backtrace(frame.rbp, Some(frame.rip));
     dump_stack(frame.rsp);
     // WP3.3: дамп на диск (заголовок, регистры, трейс, стек, код, журнал).
-    crate::crashdump::save_exception(frame);
+    crate::crashdump::save_exception(frame, stopped);
     crate::println!("\x1b[1;31mSystem halted.\x1b[0m");
     cpu::halt_forever();
 }

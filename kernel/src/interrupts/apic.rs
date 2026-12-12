@@ -342,12 +342,18 @@ const ICR_DELIVERY_INIT: u32 = 0b101 << 8;
 const ICR_DELIVERY_STARTUP: u32 = 0b110 << 8;
 fn icr_send(apic_id: u32, low: u32) -> bool {
     let Some(apic) = lapic() else { return false };
-    for _ in 0..100_000 { if apic.read32(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 { break; } core::hint::spin_loop(); }
+    // Не перезаписываем ICR, если предыдущая команда ещё не принята.
+    let idle = || (0..100_000).any(|_| {
+        if apic.read32(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 { true }
+        else { core::hint::spin_loop(); false }
+    });
+    if !idle() { return false; }
     apic.write32(REG_ICR_HIGH, apic_id << 24);
     apic.write32(REG_ICR_LOW, low);
-    for _ in 0..100_000 { if apic.read32(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 { return true; } core::hint::spin_loop(); }
-    false
+    idle()
 }
+/// Аварийный NMI без вектора и EOI. Единственный вызывающий путь — терминальный дамп.
+pub(crate) fn send_crash_nmi(id: u32) -> bool { icr_send(id, DELIVERY_NMI | ICR_LEVEL_ASSERT) }
 /// INIT-IPI (delivery INIT, level assert).
 pub fn send_init(apic_id: u32) -> bool { icr_send(apic_id, ICR_DELIVERY_INIT | ICR_LEVEL_ASSERT) }
 /// SIPI: вектор = phys>>12 (страница трамплина).

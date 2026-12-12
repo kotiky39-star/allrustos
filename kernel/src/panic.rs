@@ -1,19 +1,13 @@
 //! Обработчик паники ядра.
 
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::{cpu, exceptions};
-
-static PANICKING: AtomicBool = AtomicBool::new(false);
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     cpu::disable_interrupts();
-    if PANICKING.swap(true, Ordering::SeqCst) {
-        crate::serial::write_str("\n*** nested kernel panic, halting ***\n");
-        cpu::halt_forever();
-    }
+    let stopped = crate::smp::halt_others();
     // SAFETY: система останавливается, владельцы замков вывода больше не продолжат работу.
     unsafe {
         crate::console::force_unlock();
@@ -27,7 +21,7 @@ fn panic(info: &PanicInfo) -> ! {
     crate::println!("Backtrace:");
     exceptions::backtrace(cpu::read_rbp(), None);
     // WP3.3: дамп на диск (заголовок, регистры, трейс, стек, журнал).
-    crate::crashdump::save_panic(info);
+    crate::crashdump::save_panic(info, stopped);
     crate::println!("\x1b[1;31mSystem halted.\x1b[0m");
     cpu::halt_forever();
 }

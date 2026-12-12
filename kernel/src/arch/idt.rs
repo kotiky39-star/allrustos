@@ -209,6 +209,12 @@ pub fn init() {
 extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     // WP10.1: AC мог выставить ring 3 (popf) — SMAP включается заново.
     crate::arch::cpu::clac();
+    // NMI может попасть в окно swapgs; этот путь вообще не обращается к GS
+    // и никогда не входит в планировщик с выделенного стека IST.
+    if frame.vector == 2 {
+        crate::smp::on_crash_nmi(frame);
+        return;
+    }
     crate::arch::percpu::current().interrupts.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match frame.vector {
         0..=31 => crate::arch::exceptions::handle(frame),

@@ -293,14 +293,18 @@ pub struct StopReport {
 /// выполнить probe. Без замков и печати; IF=0 (interrupt gate).
 pub fn on_stop_ipi(frame: &TrapFrame) {
     let me = (apic::id() as usize) & 31;
-    // WP3.3: паника на другом CPU — остановиться навсегда (как smp_send_stop).
-    if HALT_ALL.load(Ordering::Acquire) {
-        HALTED.fetch_add(1, Ordering::AcqRel);
+    // Отдельный терминальный запрос не участвует в протоколе livepatch.
+    let bit = 1u32 << me;
+    if CRASH_TARGETS.load(Ordering::Acquire) & bit != 0 {
         apic::eoi();
-        loop {
-            cpu::disable_interrupts();
-            cpu::hlt();
+        if CRASH_SAMPLE.load(Ordering::Relaxed) == bit {
+            // Исключительно после начала паники; замков и незаконченного I/O здесь нет:
+            // обычный IPI был принят с IF=1. Дальше ждём NMI с IF=0.
+            CRASH_ENTERED.store(bit, Ordering::Release);
+            loop { core::hint::spin_loop(); }
         }
+        CRASH_ACK.fetch_or(bit, Ordering::Release);
+        cpu::halt_forever();
     }
     let generation = STOP_GEN.load(Ordering::Acquire);
     STOP_RIP[me].store(frame.rip, Ordering::Relaxed);
@@ -385,27 +389,99 @@ pub fn stop_machine<R>(probe: Option<fn() -> u64>, f: impl FnOnce() -> R) -> Res
 
 // ─── WP3.3: остановка остальных CPU при панике ──────────────────────────────
 
-static HALT_ALL: AtomicBool = AtomicBool::new(false);
-static HALTED: AtomicU32 = AtomicU32::new(0);
+// Один владелец, одна терминальная эпоха. Никаких указателей на функции, EOI в
+// NMI, записи кода или возобновления остановленных процессоров.
+static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
+static CRASH_TARGETS: AtomicU32 = AtomicU32::new(0);
+static CRASH_ACK: AtomicU32 = AtomicU32::new(0);
+static CRASH_UNSAFE_IO: AtomicBool = AtomicBool::new(false);
+static SAMPLE_ARMED: AtomicBool = AtomicBool::new(false);
+static CRASH_SAMPLE: AtomicU32 = AtomicU32::new(0);
+static CRASH_ENTERED: AtomicU32 = AtomicU32::new(0);
+static SAMPLE_CONFIRMED: AtomicBool = AtomicBool::new(false);
+pub(crate) static EXTERNAL_NMIS: AtomicU64 = AtomicU64::new(0);
 
-/// Паника/фатальное исключение: остальные CPU навсегда останавливаются в
-/// обработчике VECTOR_STOP, чтобы не трогать диск и память во время записи
-/// дампа. Ждёт с бюджетом (CPU с IF=0 может не ответить). Возвращает
-/// (остановлено, всего целей).
-pub fn halt_others() -> (u32, u32) {
-    HALT_ALL.store(true, Ordering::Release);
+/// Команда только взводит пробу. Пока система не начала останавливаться,
+/// ни один CPU не зависает, прерывания не отключаются.
+pub(crate) fn arm_crash_sample() { SAMPLE_ARMED.store(true, Ordering::Release); }
+
+/// Вход NMI с IST: только MMIO LAPIC и атомики, без GS/замков/планировщика.
+/// У NMI нет метки отправителя: запрос определяется по терминальной маске целей.
+pub(crate) fn on_crash_nmi(frame: &TrapFrame) {
+    let targets = CRASH_TARGETS.load(Ordering::Acquire);
+    let bit = if targets == 0 { 0 } else { 1u32.checked_shl(apic::id()).unwrap_or(0) };
+    if targets & bit == 0 {
+        EXTERNAL_NMIS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if CRASH_ACK.load(Ordering::Acquire) & bit != 0 { return; }
+    if CRASH_ENTERED.load(Ordering::Acquire) == bit && frame.rflags & (1 << 9) == 0 {
+        SAMPLE_CONFIRMED.store(true, Ordering::Relaxed);
+    } else {
+        // NMI мог прервать команду диска или владельца её очереди. Нельзя
+        // принудительно открыть замок и повторно использовать буферы DMA.
+        CRASH_UNSAFE_IO.store(true, Ordering::Relaxed);
+    }
+    CRASH_ACK.fetch_or(bit, Ordering::Release);
+    cpu::halt_forever();
+}
+
+/// Доказательство полной остановки перед принудительным освобождением замков.
+pub(crate) struct CrashStop {
+    pub acknowledged: u32,
+    pub targets: u32,
+    pub observed_masked_sample: bool,
+}
+
+/// Только паника/фатальное исключение, с IF=0. Цели считаются по готовым CPU,
+/// а не по удачным отправкам; при неполном подтверждении замки не вскрываются.
+pub(crate) fn halt_others() -> CrashStop {
+    if CRASH_OWNER.swap(true, Ordering::AcqRel) { cpu::halt_forever(); }
     let me = apic::id();
     let bsp = BSP_ID.load(Ordering::Relaxed);
-    let mut targets = 0u32;
-    for id in (0..32u32).filter(|&id| id != me && (id == bsp || is_ap_irq_ready(id))) {
-        if apic::send_ipi(id, crate::interrupts::VECTOR_STOP) {
-            targets += 1;
-        }
+    let targets = (0..32u32)
+        .filter(|&id| id != me && (id == bsp || is_ap_irq_ready(id)))
+        .fold(0u32, |mask, id| mask | (1 << id));
+    let sample = if SAMPLE_ARMED.load(Ordering::Acquire) {
+        let aps = targets & !1u32.checked_shl(bsp).unwrap_or(0);
+        // Если shell мигрировал на единственный AP, доступна только пара с BSP.
+        let peers = if aps != 0 { aps } else { targets };
+        peers & peers.wrapping_neg()
+    } else { 0 };
+    CRASH_SAMPLE.store(sample, Ordering::Relaxed);
+    CRASH_TARGETS.store(targets, Ordering::Release);
+    for id in (0..32).filter(|id| targets & (1 << id) != 0) {
+        let _ = apic::send_ipi(id, crate::interrupts::VECTOR_STOP);
     }
-    let mut spins = 0u64;
-    while HALTED.load(Ordering::Acquire) < targets && spins < STOP_SPINS {
+    // Для обычных CPU сохраняем кооперативную остановку вне IRQ-off секций.
+    for _ in 0..1_000_000 {
+        let arrived = CRASH_ACK.load(Ordering::Acquire) | CRASH_ENTERED.load(Ordering::Acquire);
+        if arrived == targets { break; }
         core::hint::spin_loop();
-        spins += 1;
     }
-    (HALTED.load(Ordering::Acquire), targets)
+    let pending = targets & !CRASH_ACK.load(Ordering::Acquire);
+    for id in (0..32).filter(|id| pending & (1 << id) != 0) {
+        let _ = apic::send_crash_nmi(id);
+    }
+    for _ in 0..STOP_SPINS {
+        let acknowledged = CRASH_ACK.load(Ordering::Acquire);
+        if acknowledged == targets {
+            if CRASH_UNSAFE_IO.load(Ordering::Relaxed) {
+                // На неизвестной инструкции могли остановиться владельцы не
+                // только диска, но и замков обычного диагностического вывода.
+                crate::serial::crash_notice(b"crash: CPUs parked by NMI; disk state uncertain; dump not written");
+                cpu::halt_forever();
+            }
+            return CrashStop {
+                acknowledged: acknowledged.count_ones(),
+                targets: targets.count_ones(),
+                observed_masked_sample: SAMPLE_CONFIRMED.load(Ordering::Relaxed),
+            };
+        }
+        core::hint::spin_loop();
+    }
+    // Мы не можем доказать неподвижность всех владельцев замков. Останавливаем
+    // инициатора без вывода через общие замки и без сырой записи на диск.
+    crate::serial::crash_notice(b"crash: not all CPUs acknowledged; dump not written");
+    cpu::halt_forever();
 }

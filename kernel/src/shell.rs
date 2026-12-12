@@ -73,7 +73,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("lsmod", "list loaded kernel modules"),
     ("modcall", "modcall <module> <symbol>: call a u64 fn() exported by a module"),
     ("livepatch", "livepatch [status|test|apply <fn> <mod>:<sym>|revert <fn>]: hot-swap kernel code"),
-    ("crash", "crash <bp|ud|pf|df|panic>: deliberate kernel exception/panic (all but bp halt, dump saved)"),
+    ("crash", "crash <bp|ud|pf|df|panic|hang-ap>: exception/panic; hang-ap arms an IF=0 test for the next fatal stop"),
     ("dumpcat", "dumpcat [clear]: show (or clear) the crash dump saved on disk"),
     ("diskbench", "read 512 KiB with multi-sector commands and 64 KiB sector by sector"),
     ("ktest", "ktest [name|all]: run kernel self-tests"),
@@ -1159,6 +1159,10 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
             Some("ud") => unsafe { core::arch::asm!("ud2") },
             // WP3.3: паника ядра — проверка пути дампа (panic.rs -> crashdump).
             Some("panic") => panic!("deliberate panic from the shell (crash panic)"),
+            Some("hang-ap") => {
+                crate::smp::arm_crash_sample();
+                outln!(self, "crash NMI: IF=0 test armed for next fatal stop");
+            }
             Some("pf") => {
                 // SAFETY: намеренное чтение неотображённого адреса ядра — #PF с CR2 и остановка.
                 let v = unsafe { core::ptr::read_volatile(0xFFFF_9000_DEAD_0000 as *const u64) };
@@ -1171,7 +1175,7 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
                 }
                 time::sleep_ms(1000);
             }
-            _ => errln!("usage: crash <bp|ud|pf|df|panic>"),
+            _ => errln!("usage: crash <bp|ud|pf|df|panic|hang-ap>"),
         }
     }
 
@@ -1508,6 +1512,7 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
                        route.name, dest, route.vector, cpu, count);
             }
         }
+        outln!(self, "irq: external NMIs {}", crate::smp::EXTERNAL_NMIS.load(Ordering::Relaxed));
         outln!(self, "irq: per-CPU external IRQs:");
         crate::arch::percpu::for_each_cpu(|pc| {
             outln!(
