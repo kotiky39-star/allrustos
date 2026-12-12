@@ -25,6 +25,64 @@
 //! [7:0]   vector
 //! ```
 
+use core::sync::atomic::{AtomicU32, Ordering};
+use crate::arch::pci::{self, PciDevice};
+use crate::sync::Once;
+
+/// Включение на BSP до запуска AP и перенос после подтверждения готовности
+/// их LAPIC. В обработчиках прерываний нет доступа к конфигурации PCI.
+pub struct Route {
+    pub name: &'static str,
+    pub vector: u8,
+    dev: Once<PciDevice>,
+    dest: AtomicU32,
+}
+
+pub static AHCI: Route = Route::new("ahci", super::VECTOR_AHCI);
+pub static E1000: Route = Route::new("e1000", super::VECTOR_E1000);
+pub const ROUTES: [&Route; 2] = [&AHCI, &E1000];
+
+impl Route {
+    const fn new(name: &'static str, vector: u8) -> Self {
+        Self { name, vector, dev: Once::new(), dest: AtomicU32::new(u32::MAX) }
+    }
+
+    pub fn enable(&self, dev: PciDevice) -> bool {
+        let dest = super::apic::id();
+        let msg = MsiMessage::xapic(MsiTarget { dest, vector: self.vector });
+        if !pci::enable_msi(&dev, msg) {
+            return false;
+        }
+        self.dev.call_once(|| dev);
+        self.dest.store(dest, Ordering::Release);
+        true
+    }
+
+    pub fn destination(&self) -> Option<u32> {
+        let dest = self.dest.load(Ordering::Acquire);
+        (dest != u32::MAX).then_some(dest)
+    }
+}
+
+/// Ранние обращения к диску обслуживает BSP. После запуска AP назначаем
+/// диску первый AP, сетевому контроллеру следующий, если доступен.
+pub fn distribute(aps: &[u32]) {
+    if aps.is_empty() {
+        return;
+    }
+    for (i, route) in ROUTES.iter().enumerate() {
+        let Some(dev) = route.dev.get() else { continue };
+        let dest = aps[i % aps.len()];
+        let msg = MsiMessage::xapic(MsiTarget { dest, vector: route.vector });
+        if dest < 255 && pci::retarget_msi(dev, msg) {
+            route.dest.store(dest, Ordering::Release);
+            crate::log_ok!("msi: {} vector {:#x} -> APIC {}", route.name, route.vector, dest);
+        } else {
+            crate::log_warn!("msi: {} cannot route to APIC {}", route.name, dest);
+        }
+    }
+}
+
 /// Параметры доставки MSI-сообщения.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsiTarget {

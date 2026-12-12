@@ -1472,23 +1472,46 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
         }
     }
 
-    /// WP8.4: таблица маршрутизации IRQ и счётчики по CPU.
+    /// Показываем отдельно назначение и число доставок именно этого
+    /// вектора на назначенный CPU. Значения не суммируются с другими IRQ.
     fn cmd_irq(&mut self) {
-        if crate::interrupts::apic::ioapic_active() {
+        use crate::interrupts::{IRQ_BASE, apic, msi};
+        let mut ids = [0; 32];
+        crate::smp::apic_ids(&mut ids);
+        let received = |dest: u32, vector: u8| {
+            let mut count = 0;
+            let cpu = if dest == ids[0] { 0 } else { dest };
+            crate::arch::percpu::for_each_cpu(|pc| {
+                if pc.cpu_id == cpu {
+                    count = pc.irq_vectors[(vector - IRQ_BASE) as usize].load(Ordering::Relaxed);
+                }
+            });
+            (cpu, count)
+        };
+        if apic::ioapic_active() {
             outln!(self, "irq: IOAPIC routing (irq -> apic id):");
             for irq in 0..16u8 {
-                if let Some(dest) = crate::interrupts::apic::irq_dest(irq) {
-                    outln!(self, "  irq {:2} -> apic {}", irq, dest);
+                if let Some(dest) = apic::irq_dest(irq) {
+                    let vector = IRQ_BASE + irq;
+                    let (cpu, count) = received(dest, vector);
+                    outln!(self, "  irq {:2} -> apic {} vector {:#x} cpu {} handled {}", irq, dest, vector, cpu, count);
                 }
             }
         } else {
             outln!(self, "irq: IOAPIC inactive (8259A virtual wire)");
         }
+        for route in msi::ROUTES {
+            if let Some(dest) = route.destination() {
+                let (cpu, count) = received(dest, route.vector);
+                outln!(self, "  msi {} -> apic {} vector {:#x} cpu {} handled {}",
+                       route.name, dest, route.vector, cpu, count);
+            }
+        }
         outln!(self, "irq: per-CPU external IRQs:");
         crate::arch::percpu::for_each_cpu(|pc| {
             outln!(
                 self,
-                "  cpu {}: {} irqs (last {})",
+                "  cpu {}: {} irqs (last vector {:#x})",
                 pc.cpu_id,
                 pc.irqs.load(Ordering::Relaxed),
                 pc.last_irq.load(Ordering::Relaxed)

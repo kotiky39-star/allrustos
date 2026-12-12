@@ -223,6 +223,23 @@ pub fn enable_msi(dev: &PciDevice, msg: crate::interrupts::msi::MsiMessage) -> b
     true
 }
 
+/// WP8.4: перенос активного MSI. Меняем только младшее слово адреса
+/// одним обращением к PCI, не выключая прерывания устройства и не меняя
+/// его вектор. После записи читаем адрес обратно, чтобы проверить маршрут.
+pub fn retarget_msi(dev: &PciDevice, msg: crate::interrupts::msi::MsiMessage) -> bool {
+    let Some(cap) = find_capability(dev, 0x05) else { return false };
+    let (b, d, f) = (dev.bus, dev.dev, dev.func);
+    let control = read32(b, d, f, cap) >> 16;
+    let wide = control & (1 << 7) != 0;
+    let Some(data) = cap.checked_add(if wide { 12 } else { 8 }) else { return false };
+    if control & 1 == 0 || read32(b, d, f, data) & 0xFFFF != msg.data {
+        return false;
+    }
+    let reg = cap + 4;
+    write32(b, d, f, reg, msg.address as u32);
+    read32(b, d, f, reg) == msg.address as u32
+}
+
 /// Счётчик найденных устройств (для лога загрузки).
 pub fn count() -> u32 {
     let mut n = 0;

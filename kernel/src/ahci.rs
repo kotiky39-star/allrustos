@@ -420,16 +420,14 @@ pub fn flush_cache() -> bool {
 /// WP8.1: прерываний AHCI (MSI) принято.
 static IRQS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// WP8.1: включает MSI контроллера на BSP и прерывания порта. Возвращает
-/// (vendor, device) контроллера; драйвер пока опрашивает PxCI — прерывание
-/// подтверждает завершение команд (переход на ожидание прерывания — WP6.2).
+/// Первоначальный адресат MSI — BSP. После запуска AP маршрут
+/// обновляет interrupts::msi::distribute, не прерывая ожидание команд.
 pub fn enable_msi() -> core::result::Result<(u16, u16), &'static str> {
     if !READY.load(Ordering::Relaxed) {
         return Err("no AHCI controller");
     }
     let dev = pci::find(0x01, 0x06).ok_or("no AHCI controller")?;
-    let target = crate::interrupts::msi::MsiTarget { dest: crate::interrupts::apic::id(), vector: crate::interrupts::VECTOR_AHCI };
-    if !pci::enable_msi(&dev, crate::interrupts::msi::MsiMessage::xapic(target)) {
+    if !crate::interrupts::msi::AHCI.enable(dev) {
         return Err("controller has no MSI capability");
     }
     let _io = IO.lock();

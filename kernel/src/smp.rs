@@ -20,13 +20,16 @@ static AP_GS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 static AP_IRQ: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
 pub fn online_cpus() -> u32 { 1 + AP_COUNT.load(Ordering::Relaxed) }
 
-/// WP8.4: APIC ID онлайн CPU (BSP первым) в `out`; возвращает число.
+/// WP8.4: APIC ID процессоров с готовым LAPIC (BSP первым).
+/// AP, не дошедшие до включения прерываний, не получают внешние IRQ.
 pub fn apic_ids(out: &mut [u32; 32]) -> usize {
     let bsp = BSP_ID.load(Ordering::Relaxed);
     out[0] = bsp;
     let mut n = 1;
     for (id, on) in ONLINE.iter().enumerate() {
-        if on.load(Ordering::Acquire) == 1 && id as u32 != bsp && n < out.len() {
+        if on.load(Ordering::Acquire) == 1 && id as u32 != bsp
+            && is_ap_irq_ready(id as u32) && n < out.len()
+        {
             out[n] = id as u32;
             n += 1;
         }

@@ -339,6 +339,7 @@ match interrupts::self_test_ipi() {
     if moved > 0 {
         log_ok!("IOAPIC: {} ISA IRQs distributed across {} CPUs", moved, cpu_n);
     }
+    interrupts::msi::distribute(&apic_ids[1..cpu_n]);
     // WP1.1f-b: когерентность TLB проверяется ПОСЛЕ запуска AP.
     match tlb::self_test() {
         Ok(msg) => log_ok!("{}", msg),

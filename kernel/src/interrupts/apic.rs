@@ -185,7 +185,7 @@ unsafe fn ioapic_write_rte(addr: u64, rte_i: u32, low: u32, high: u32) {
 /// Программирует ISA IRQ `irq` на fixed-delivery в LAPIC `dest` с вектором
 /// `IRQ_BASE + irq`. Полярность/триггер берутся из MADT ISO-оверрайдов
 /// (иначе active-high/edge). Возвращает GSI, на который маршрутизирован IRQ.
-fn ioapic_route_isa(irq: u8, dest: u32) -> Option<u32> {
+fn ioapic_route_isa(irq: u8, dest: u32, entries: u32) -> Option<u32> {
     let info = crate::acpi::info()?;
     if info.ioapic_addr == 0 {
         return None;
@@ -203,7 +203,18 @@ fn ioapic_route_isa(irq: u8, dest: u32) -> Option<u32> {
         }
     }
     // Индекс входа в таблице перенаправления = GSI - база.
+    // ISO имеет приоритет над неявным соответствием IRQ == GSI.
+    // В QEMU таймер IRQ0 занимает GSI 2. Запись RTE для IRQ2 поверх
+    // него изменила бы и вектор таймера, и его адресата.
+    if gsi == u32::from(irq) && info.overrides.iter().take(info.irq_overrides as usize)
+        .any(|ov| ov.source != irq && u32::from(ov.gsi) == gsi)
+    {
+        return None;
+    }
     let rte_i = gsi.checked_sub(base)?;
+    if rte_i >= entries {
+        return None;
+    }
     let mut low = u32::from(super::IRQ_BASE) + u32::from(irq); // fixed delivery (поле 8..10 = 0)
     if active_low { low |= RTE_ACTIVE_LOW; }
     if level { low |= RTE_LEVEL; }
@@ -221,7 +232,7 @@ fn ioapic_route_isa(irq: u8, dest: u32) -> Option<u32> {
 /// Разрешает ISA IRQ в IOAPIC: снимает бит маски у его RTE.
 /// Если IOAPIC не настроен — no-op (режим virtual wire / PIC не трогается).
 pub fn ioapic_unmask(irq: u8) {
-    if !IOAPIC_ACTIVE.load(Ordering::Relaxed) {
+    if !IOAPIC_ACTIVE.load(Ordering::Relaxed) || irq_dest(irq).is_none() {
         return;
     }
     let Some(info) = crate::acpi::info() else { return };
@@ -240,16 +251,16 @@ pub fn ioapic_unmask(irq: u8) {
 fn ioapic_set_dest(irq: u8, dest: u32) -> bool {
     let Some(info) = crate::acpi::info() else { return false };
     let Some(rte_i) = ioapic_rte_index(irq) else { return false };
-    // SAFETY: окно IOAPIC отображено как MMIO (см. ioapic_write_rte); читаем
-    // текущий low (вектор/полярность/маска), меняем только destination.
-    let low = unsafe {
-        let io = Mmio::new(HHDM_BASE + info.ioapic_addr);
-        io.write32(0x00, 0x10 + 2 * rte_i);
-        io.read32(0x10)
-    };
-    // SAFETY: см. ioapic_write_rte.
-    unsafe {
-        ioapic_write_rte(info.ioapic_addr, rte_i, low, dest << 24);
+    if irq_dest(irq).is_none() || dest >= 255 {
+        return false;
+    }
+    // SAFETY: этот вход проверен и настроен при ioapic_init, окно
+    // отображено в HHDM. Меняем только старшую половину RTE.
+    let io = unsafe { Mmio::new(HHDM_BASE + info.ioapic_addr) };
+    io.write32(0x00, 0x10 + 2 * rte_i + 1);
+    io.write32(0x10, dest << 24);
+    if io.read32(0x10) >> 24 != dest {
+        return false;
     }
     IRQ_DEST[irq as usize].store(dest, Ordering::Relaxed);
     true
@@ -305,7 +316,7 @@ pub fn ioapic_init() -> u32 {
     let mut routed = 0u32;
     let bsp = id();
     for irq in 0..16u8 {
-        if ioapic_route_isa(irq, bsp).is_some() {
+        if ioapic_route_isa(irq, bsp, entries).is_some() {
             routed += 1;
         }
     }

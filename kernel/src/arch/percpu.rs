@@ -47,11 +47,16 @@ pub struct PerCpu {
     /// WP1.1f-d: сколько ленивых полных сбросов TLB сделал ИМЕННО этот CPU.
     /// per-CPU, чтобы самотест `sync` был детерминирован при задачах на AP.
     pub lazy_syncs: AtomicU64,
-    /// WP8.4: сколько внешних IRQ (IOAPIC/PIC) обработал ИМЕННО этот CPU.
+    /// Внешние векторы от IRQ_BASE до последнего MSI. Приращение
+    /// только своим CPU, чтение из диагностической команды irq.
+    pub irq_vectors: [AtomicU64; IRQ_SLOTS],
+    /// WP8.4: общее число внешних прерываний (IOAPIC/PIC и MSI).
     pub irqs: AtomicU64,
     /// WP8.4: последний обработанный внешний IRQ.
     pub last_irq: AtomicU32,
 }
+
+const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_E1000 - crate::interrupts::IRQ_BASE + 1) as usize;
 
 impl PerCpu {
     pub const fn new() -> Self {
@@ -68,6 +73,7 @@ impl PerCpu {
             ipi_received: AtomicU64::new(0),
             tlb_epoch: AtomicU64::new(0),
             lazy_syncs: AtomicU64::new(0),
+            irq_vectors: [const { AtomicU64::new(0) }; IRQ_SLOTS],
             irqs: AtomicU64::new(0),
             last_irq: AtomicU32::new(0),
             }
@@ -94,22 +100,7 @@ pub fn alloc_ap(cpu_id: u32) -> Option<&'static PerCpu> {
     }
     Some(pc)
 }
-static BSP: PerCpu = PerCpu {
-    self_ptr: AtomicU64::new(0),
-    cpu_id: 0,
-    current_pid: AtomicU32::new(0),
-    idle_pid: AtomicU32::new(0),
-    need_resched: AtomicBool::new(false),
-    kernel_stack_top: AtomicU64::new(0),
-    interrupts: AtomicU64::new(0),
-    syscalls: AtomicU64::new(0),
-    context_switches: AtomicU64::new(0),
-    ipi_received: AtomicU64::new(0),
-    tlb_epoch: AtomicU64::new(0),
-    lazy_syncs: AtomicU64::new(0),
-    irqs: AtomicU64::new(0),
-    last_irq: AtomicU32::new(0),
-    };
+static BSP: PerCpu = PerCpu::new();
 
 /// Устанавливает GS базу на структуру BSP. Вызывать после `gdt::init`
 /// (загрузка селектора GS обнуляет базу).

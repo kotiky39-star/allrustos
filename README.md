@@ -125,6 +125,11 @@ make test           # или make test KVM=1; make test SMP=4 — проверк
    - `screenshot shot.bmp`, `mouse 150`, `theme light`, `meminfo`, `uptime`, `date`, `df`, `cpuinfo`,
      `irq`, `ktest all`, `colors`, `history`, `reboot`, `shutdown`.
 
+Команда `irq` показывает маршруты IOAPIC и MSI, номера векторов и счётчики
+на процессорах-получателях. После запуска дополнительных CPU таймер IRQ0
+остаётся на загрузочном CPU, прерывания диска AHCI переходят на первый
+готовый AP. В QEMU `e1000` использует INTx, у `e1000e` доступен MSI.
+
 ## Управление
 
 - **Оболочка**: ←/→, Home/End, Backspace/Delete, история ↑/↓, Tab-автодополнение, Ctrl+C/L/U/A/E;

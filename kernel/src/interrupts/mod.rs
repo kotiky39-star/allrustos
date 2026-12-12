@@ -160,11 +160,13 @@ pub fn dispatch(frame: &mut TrapFrame) {
             VECTOR_STOP => crate::smp::on_stop_ipi(frame),
             // WP8.1: MSI AHCI — без замков и печати.
             VECTOR_AHCI => {
+                count_irq(VECTOR_AHCI);
                 crate::ahci::on_irq();
                 apic::eoi();
             }
             // WP7.4: MSI E1000 — без замков и печати.
             VECTOR_E1000 => {
+                count_irq(VECTOR_E1000);
                 crate::net::e1000::on_irq();
                 apic::eoi();
             }
@@ -182,11 +184,16 @@ pub fn dispatch(frame: &mut TrapFrame) {
     }
 }
 
-fn handle_irq(irq: u8) {
-    // WP8.4: счётчик именно этого CPU доказывает, кто обработал IRQ.
+/// Считаем на принявшем CPU, независимо от запрошенного адресата.
+fn count_irq(vector: u8) {
     let pc = crate::arch::percpu::current();
+    pc.irq_vectors[(vector - IRQ_BASE) as usize].fetch_add(1, Ordering::Relaxed);
     pc.irqs.fetch_add(1, Ordering::Relaxed);
-    pc.last_irq.store(u32::from(irq), Ordering::Relaxed);
+    pc.last_irq.store(u32::from(vector), Ordering::Relaxed);
+}
+
+fn handle_irq(irq: u8) {
+    count_irq(IRQ_BASE + irq);
     // WP1.2: при активном IOAPIC прерывание пришло как fixed-delivery в LAPIC,
     // и EOI идёт в LAPIC. В режиме virtual wire (нет IOAPIC) — 8259A + проверка
     // ложного IRQ7/15.

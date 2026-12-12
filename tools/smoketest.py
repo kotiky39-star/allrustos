@@ -171,6 +171,8 @@ def main():
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     args = ap.parse_args()
     n = args.smp
+    if n < 2:
+        ap.error("SMP tests require at least two CPUs")
     aps = range(1, n)
     # Проверки каждого прикладного CPU (раньше был захардкожен только AP 1).
     ap_steps = []
@@ -205,6 +207,9 @@ def main():
         "affinity mask": {"smp"},
         "lockbench mcs vs ticket": {"smp"},
         "irq routed to AP": {"smp"},
+        "irq timer remains on bsp": {"smp"},
+        "irq ahci msi on ap": {"smp"},
+        "msi route active": {"boot"},
         "smap self-test": {"boot"},
         "ioapic routing": {"boot"},
         "msi message format": {"boot"},
@@ -286,7 +291,7 @@ def main():
         "demo threads": {"ring3"},
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
-        "disk bench": {"fs"},
+        "disk bench": {"fs", "smp"},
         "disk irq completion": {"fs"},
         "data cache": {"fs"},
         "fsck clean volume": {"fs"},
@@ -357,7 +362,7 @@ def main():
         ("reschedule ipi ack", None, "reschedule IPI: AP ack OK", 5),
         ("tlb sync self-test", None, "fresh no-op", 5),
         # WP1.2: ISA IRQ маршрутизируются через IOAPIC вместо virtual wire.
-        ("ioapic routing", None, "IOAPIC: 16 ISA IRQs routed", 5),
+        ("ioapic routing", None, "re:IOAPIC: (15|16) ISA IRQs routed to BSP LAPIC", 5),
         # WP1.2: формат MSI/MSI-X сообщения (вычислительный самотест).
         ("msi message format", None, "msi: xAPIC MSI/MSI-X message", 5),
         # WP3.1: область модулей ядра подготовлена при загрузке.
@@ -371,6 +376,7 @@ def main():
         ("ahci volume", None, "Storage: ahci0", 5),
         # WP8.1: AHCI на MSI (вектор 0x46 на BSP).
         ("ahci msi enabled", None, "msi: AHCI", 5),
+        ("msi route active", None, "msi: ahci vector 0x46 -> APIC 1", 5),
         # WP1.4: E1000, ARP/IPv4/ICMP и UDP-сокеты из ring 3.
         ("e1000 link", None, "e1000: MAC", 5),
         # WP7.2: адрес, маска, шлюз и DNS получены по DHCP (QEMU slirp).
@@ -473,14 +479,17 @@ def main():
         ("affinity mask", "affinity\n", "re:affinity: pid \\d+ mask 0x[0-9a-f]+", 10),
         # WP8.3: MCS-замок под нагрузкой не хуже ticket-замка.
         ("lockbench mcs vs ticket", "lockbench\n", "re:lockbench: \\d+ CPU x \\d+ iters: mcs \\d+ ticks, ticket \\d+ ticks \\(mcs <= ticket: (yes|no)\\)", 180),
-        # WP8.4: IRQ раздаются по CPU, счётчик AP доказывает обработку на AP.
-        ("irq routed to AP", "irq\n", "re:irq\\s+1 -> apic [1-9]\\d*[\\s\\S]*cpu [1-9]\\d*: [1-9]\\d* irqs", 10),
+        # WP8.4: QEMU нумерует AP последовательно. Требуем счётчик
+        # конкретного вектора на CPU назначения, а не любой IRQ на любом AP.
+        ("irq routed to AP", "irq\n", rf"re:irq\s+1 -> apic {1 + 1 % (n-1)} vector 0x21 cpu {1 + 1 % (n-1)} handled [1-9]\d*", 10),
+        ("irq timer remains on bsp", None, "re:irq\\s+0 -> apic 0 vector 0x20 cpu 0 handled", 5),
     ] + [
         ("tlb runtime shootdown", "cpuinfo\n", "re:tlb: AP shootdown active", 15),
         ("ahci msi interrupts", "cpuinfo\n", "re:ahci msi: vector 0x46, [1-9][0-9]* interrupts", 5),
         # WP6.2: многосекторное чтение и завершение команд по прерыванию (без опроса).
         ("disk bench", "diskbench\n", "disk bench: 512 KiB in", 60),
         ("disk irq completion", None, "re:[1-9][0-9]* irq-completed commands", 15),
+        ("irq ahci msi on ap", "irq\n", r"re:msi ahci -> apic 1 vector 0x46 cpu 1 handled [1-9]\d*", 10),
         # WP6.1: повторное чтение файла попадает в кэш секторов данных (счётчик df).
         ("data cache", "cat /readme.txt\ncat /readme.txt\ndf\n", "re:data cache: [1-9][0-9]* hits", 15),
         ("ctrl-c", "spin 30\n", "busy loop", 20),

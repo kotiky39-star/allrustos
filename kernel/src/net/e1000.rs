@@ -13,7 +13,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::pci;
-use crate::interrupts::msi::{MsiMessage, MsiTarget};
 use crate::memory::{frame, phys_to_virt};
 use crate::sync::SpinLock;
 use crate::volatile::Mmio;
@@ -293,8 +292,7 @@ pub fn enable_irq() -> core::result::Result<(u16, u16, IrqMode), &'static str> {
         return Err("no E1000 controller");
     }
     let dev = pci::find(0x02, 0x00).ok_or("no E1000 controller")?;
-    let target = MsiTarget { dest: crate::interrupts::apic::id(), vector: crate::interrupts::VECTOR_E1000 };
-    let mode = if pci::enable_msi(&dev, MsiMessage::xapic(target)) {
+    let mode = if crate::interrupts::msi::E1000.enable(dev) {
         IrqMode::Msi
     } else {
         // INTx: линию назначает прошивка (Interrupt Line); если она не задана,
