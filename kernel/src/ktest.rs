@@ -32,6 +32,29 @@ static TESTS: &[TestEntry] = &[
     TestEntry { name: "livepatch",run: wrap_livepatch },
 ];
 
+// У ядра нет хостового тестового запуска. Проверяем реестр при каждой сборке:
+// он не пуст, и каждое имя однозначно выбирает один самотест.
+const _: () = {
+    assert!(!TESTS.is_empty());
+    let mut i = 0;
+    while i < TESTS.len() {
+        let a = TESTS[i].name.as_bytes();
+        let mut j = 0;
+        while j < i {
+            let b = TESTS[j].name.as_bytes();
+            if a.len() == b.len() {
+                let mut k = 0;
+                while k < a.len() && a[k] == b[k] {
+                    k += 1;
+                }
+                assert!(k < a.len(), "повтор имени самотеста ядра");
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
 // ── обёртки на одинаковую сигнатуру (разные самотесты возвращают разные типы) ──
 
 fn wrap_sync() -> TestResult {
@@ -89,20 +112,4 @@ pub fn run_all() -> (usize, usize, Option<&'static str>) {
 /// Запуск одного самотеста по имени.
 pub fn run_one(name: &str) -> Option<TestResult> {
     TESTS.iter().find(|t| t.name == name).map(|t| (t.run)())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn ktest_has_tests() {
-        assert!(!TESTS.is_empty());
-    }
-    #[test]
-    fn ktest_names_unique() {
-        let mut names: alloc::vec::Vec<_> = TESTS.iter().map(|t| t.name).collect();
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len(), TESTS.len());
-    }
 }
