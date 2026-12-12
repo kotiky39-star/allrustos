@@ -1,0 +1,453 @@
+//! WP6.4: драйвер NVMe (PCIe SSD).
+//!
+//! Контроллер NVMe (PCI 01:08) управляется через регистры BAR0 (MMIO) и
+//! две пары очередей в памяти: admin (команды IDENTIFY, создание очередей)
+//! и одна IO-очередь фиксированной глубины [`QSIZE`]. Каждая очередь —
+//! кольцо 64-байтных записей (SQ) и 16-байтных завершений (CQE) с фазовым
+//! битом; драйвер пишет «дверной звонок» (tail SQ / head CQ) в BAR0 и
+//! опрашивает завершения.
+//!
+//! Данные ходят через непрерывный DMA-буфер ([`DATA_FRAMES`] кадров) и
+//! страницу списка PRP: запрос копирует сектора в буфер и обратно, поэтому
+//! всё монтируется как обычное `fat::BlockDevice` (`vfs::Disk::Nvme`).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use fat::{BlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
+
+use crate::arch::pci;
+use crate::memory::{frame, paging};
+use crate::sync::Mutex;
+
+// ---- Регистры контроллера (смещения от BAR0) ----
+const CAP: u64 = 0x00;
+const CC: u64 = 0x14;
+const CSTS: u64 = 0x1C;
+const AQA: u64 = 0x24;
+const ASQ: u64 = 0x28;
+const ACQ: u64 = 0x30;
+/// Базовый адрес дверных звонков: SQ tail q, CQ head q.
+const DOORBELL: u64 = 0x1000;
+
+const CC_EN: u32 = 1;
+/// Размер командной записи SQ — 64 Б (2^6), записи завершения CQ — 16 Б (2^4).
+const CC_SQES: u32 = 6 << 16;
+const CC_CQES: u32 = 4 << 20;
+const CSTS_RDY: u32 = 1;
+
+// Опкоды admin-очереди.
+const OP_CREATE_SQ: u8 = 0x01;
+const OP_CREATE_CQ: u8 = 0x05;
+const OP_IDENTIFY: u8 = 0x06;
+
+// Опкоды IO-очереди.
+const OP_FLUSH: u8 = 0x00;
+const OP_WRITE: u8 = 0x01;
+const OP_READ: u8 = 0x02;
+
+/// Глубина очередей (команд).
+const QSIZE: u16 = 16;
+/// Кадров данных в одном запросе.
+const DATA_FRAMES: usize = 2;
+/// Секторов в одном запросе.
+const MAX_SECTORS: usize = DATA_FRAMES * 4096 / SECTOR_SIZE;
+/// Предел опроса завершения команды.
+const WAIT_LIMIT: u32 = 10_000_000;
+/// Окно BAR0, отображаемое в HHDM (регистры и дверные звонки).
+const BAR_WINDOW: u64 = 64 * 1024;
+
+static READY: AtomicBool = AtomicBool::new(false);
+
+/// Состояние контроллера: адреса очередей, индексы и фазовые биты.
+struct Nvme {
+    bar: u64,
+    stride: u64,
+    qsize: u16,
+    admin_sq: u64,
+    admin_cq: u64,
+    admin_tail: u16,
+    admin_head: u16,
+    admin_phase: bool,
+    io_sq: u64,
+    io_cq: u64,
+    io_tail: u16,
+    io_head: u16,
+    io_phase: bool,
+    cid: u16,
+    /// DMA-буфер данных (непрерывный) и страница списка PRP.
+    data: u64,
+    prp: u64,
+    /// Ёмкость пространства имён, секторов по 512 Б.
+    capacity: u64,
+}
+
+/// Замок сериализует доступ к регистрам и очередям контроллера.
+static NVME: Mutex<Option<Nvme>> = Mutex::new("nvme", None);
+
+#[inline]
+fn hhdm(phys: u64) -> u64 {
+    abi::boot::HHDM_BASE + phys
+}
+
+/// Отображает окно BAR0 в HHDM: 64-битный BAR NVMe может лежать выше
+/// отображённой загрузчиком памяти, тогда страницы отображаем сами (UC).
+fn map_bar(bar: u64) -> bool {
+    let base = bar & !0xFFF;
+    let flags = paging::flags::PRESENT
+        | paging::flags::WRITABLE
+        | paging::flags::NO_CACHE
+        | paging::flags::WRITE_THROUGH
+        | paging::flags::GLOBAL
+        | paging::nx();
+    let mut off = 0;
+    while off < BAR_WINDOW {
+        let virt = hhdm(base + off);
+        if paging::translate(virt).is_none() && paging::kernel_map(virt, base + off, flags).is_err() {
+            return false;
+        }
+        off += 4096;
+    }
+    true
+}
+
+fn read32(st: &Nvme, off: u64) -> u32 {
+    // SAFETY: off лежит в BAR0 контроллера NVMe, доступ сериализован замком NVME.
+    unsafe { core::ptr::read_volatile((hhdm(st.bar) + off) as *const u32) }
+}
+
+fn write32(st: &Nvme, off: u64, value: u32) {
+    // SAFETY: см. read32.
+    unsafe { core::ptr::write_volatile((hhdm(st.bar) + off) as *mut u32, value) }
+}
+
+fn read64(st: &Nvme, off: u64) -> u64 {
+    // SAFETY: см. read32; регистр 8-байтный и выровнен.
+    unsafe { core::ptr::read_volatile((hhdm(st.bar) + off) as *const u64) }
+}
+
+fn write64(st: &Nvme, off: u64, value: u64) {
+    // SAFETY: см. read64.
+    unsafe { core::ptr::write_volatile((hhdm(st.bar) + off) as *mut u64, value) }
+}
+
+/// Ждёт установки/снятия CSTS.RDY.
+fn wait_ready(st: &Nvme, want: bool) -> bool {
+    for _ in 0..WAIT_LIMIT {
+        if (read32(st, CSTS) & CSTS_RDY != 0) == want {
+            return true;
+        }
+        core::hint::spin_loop();
+    }
+    false
+}
+
+/// Записывает 64-байтную командную запись в кольцо SQ.
+fn write_sqe(sq: u64, index: u16, dw: &[u32; 16]) {
+    // SAFETY: index < qsize, запись кольца выделена драйверу; видимость
+    // устройству обеспечивает барьер перед дверным звонком.
+    unsafe {
+        let p = (hhdm(sq) + u64::from(index) * 64) as *mut u32;
+        for (i, value) in dw.iter().enumerate() {
+            core::ptr::write_volatile(p.add(i), *value);
+        }
+    }
+}
+
+/// Ждёт завершения команды `cid` в очереди, сдвигает head и звонит в CQ.
+/// Возвращает командный результат (dw0) или ошибку статуса.
+fn wait_cq(st: &mut Nvme, admin: bool, cid: u16) -> Result<u32> {
+    let qsize = st.qsize;
+    let cq = if admin { st.admin_cq } else { st.io_cq };
+    let mut head = if admin { st.admin_head } else { st.io_head };
+    let mut phase = if admin { st.admin_phase } else { st.io_phase };
+    let mut out = Err(FatError::Io);
+    for _ in 0..WAIT_LIMIT {
+        let cqe = hhdm(cq) + u64::from(head) * 16;
+        // SAFETY: head < qsize, CQE пишет устройство в выделенную очередь.
+        let dw0 = unsafe { core::ptr::read_volatile(cqe as *const u32) };
+        // SAFETY: см. выше; dw3 лежит по смещению 12 в той же записи.
+        let dw3 = unsafe { core::ptr::read_volatile((cqe + 12) as *const u32) };
+        // DW3: CID (15:0), статус (31:16): бит 0 статуса — фаза, 15:1 — код.
+        let status = dw3 >> 16;
+        // Готовая запись: фаза совпала и это ответ именно нашей команде
+        // (нулевая память CQ имеет фазу 0 и CID 0, поэтому CID проверяем тоже).
+        if (status & 1 != 0) == phase && (dw3 & 0xFFFF) == u32::from(cid) {
+            head = (head + 1) % qsize;
+            if head == 0 {
+                phase = !phase;
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let hdbl = DOORBELL + if admin { 4 } else { 3 * st.stride };
+            write32(st, hdbl, u32::from(head));
+            if status >> 1 == 0 {
+                out = Ok(dw0);
+            } else {
+                crate::log_warn!("nvme: command failed (status {:#x})", status >> 1);
+            }
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    if out.is_err() {
+        crate::log_warn!("nvme: command timeout (admin {}, cid {})", admin, cid);
+    }
+    if admin {
+        st.admin_head = head;
+        st.admin_phase = phase;
+    } else {
+        st.io_head = head;
+        st.io_phase = phase;
+    }
+    out
+}
+
+/// Выдаёт admin-команду и ждёт её завершения.
+fn admin_cmd(st: &mut Nvme, opcode: u8, nsid: u32, cdw10: u32, cdw11: u32, prp1: u64) -> Result<u32> {
+    st.cid = st.cid % 0xFFF + 1;
+    let cid = st.cid;
+    let mut dw = [0u32; 16];
+    dw[0] = u32::from(opcode) | (u32::from(cid) << 16);
+    dw[1] = nsid;
+    dw[6] = prp1 as u32;
+    dw[7] = (prp1 >> 32) as u32;
+    dw[10] = cdw10;
+    dw[11] = cdw11;
+    write_sqe(st.admin_sq, st.admin_tail, &dw);
+    st.admin_tail = (st.admin_tail + 1) % st.qsize;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    write32(st, DOORBELL, u32::from(st.admin_tail));
+    wait_cq(st, true, cid)
+}
+
+/// Выдаёт IO-команду над `buf` (для FLUSH буфер пуст).
+fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
+    let flush = opcode == OP_FLUSH;
+    let sectors = buf.len() / SECTOR_SIZE;
+    if !flush && (buf.len() % SECTOR_SIZE != 0 || sectors == 0 || sectors > MAX_SECTORS) {
+        return Err(FatError::Io);
+    }
+    if opcode == OP_WRITE {
+        // SAFETY: DMA-буфер драйвера вмещает DATA_FRAMES кадров, buf не длиннее.
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), hhdm(st.data) as *mut u8, buf.len());
+        }
+    }
+    let prp2 = if buf.len() > 4096 { st.prp } else { 0 };
+    st.cid = st.cid % 0xFFF + 1;
+    let cid = st.cid;
+    let mut dw = [0u32; 16];
+    dw[0] = u32::from(opcode) | (u32::from(cid) << 16);
+    dw[1] = 1; // NSID
+    dw[6] = st.data as u32;
+    dw[7] = (st.data >> 32) as u32;
+    dw[8] = prp2 as u32;
+    dw[9] = (prp2 >> 32) as u32;
+    dw[10] = lba as u32;
+    dw[11] = (lba >> 32) as u32;
+    dw[12] = if flush { 0 } else { sectors as u32 - 1 };
+    write_sqe(st.io_sq, st.io_tail, &dw);
+    st.io_tail = (st.io_tail + 1) % st.qsize;
+    core::sync::atomic::fence(Ordering::SeqCst);
+    write32(st, DOORBELL + 2 * st.stride, u32::from(st.io_tail));
+    wait_cq(st, false, cid)?;
+    if opcode == OP_READ {
+        // SAFETY: устройство записало данные в DMA-буфер драйвера.
+        unsafe {
+            core::ptr::copy_nonoverlapping(hhdm(st.data) as *const u8, buf.as_mut_ptr(), buf.len());
+        }
+    }
+    Ok(())
+}
+
+/// Выделяет DMA-буферы: данные ([`DATA_FRAMES`] кадров), список PRP.
+fn alloc_dma(st: &mut Nvme) -> bool {
+    let Some(data) = frame::alloc_contiguous(DATA_FRAMES) else { return false };
+    let Some(prp) = frame::alloc_zeroed() else { return false };
+    st.data = data;
+    st.prp = prp;
+    // Первая страница идёт в PRP1, остальные — в список PRP2.
+    // SAFETY: страница списка выделена драйверу, записей не больше страницы.
+    unsafe {
+        let p = hhdm(prp) as *mut u64;
+        for i in 1..DATA_FRAMES {
+            core::ptr::write_volatile(p.add(i - 1), data + i as u64 * 4096);
+        }
+    }
+    true
+}
+
+/// Инициализация: найти NVMe, поднять admin- и IO-очереди, узнать ёмкость.
+/// Возвращает число найденных дисков (0 или 1).
+pub fn init() -> usize {
+    let Some(dev) = pci::find(0x01, 0x08) else { return 0 };
+    pci::enable_device(&dev);
+    let Some(bar) = pci::mmio_bar(&dev, 0) else {
+        crate::log_warn!("nvme: BAR0 is not a memory BAR");
+        return 0;
+    };
+    if !map_bar(bar) {
+        crate::log_warn!("nvme: cannot map BAR {:#x}", bar);
+        return 0;
+    }
+    let mut st = Nvme {
+        bar,
+        stride: 4,
+        qsize: QSIZE,
+        admin_sq: 0,
+        admin_cq: 0,
+        admin_tail: 0,
+        admin_head: 0,
+        admin_phase: true,
+        io_sq: 0,
+        io_cq: 0,
+        io_tail: 0,
+        io_head: 0,
+        io_phase: true,
+        cid: 0,
+        data: 0,
+        prp: 0,
+        capacity: 0,
+    };
+    let cap = read64(&st, CAP);
+    let mqes = (cap & 0xFFFF) as u16 + 1;
+    st.stride = 4 << ((cap >> 32) & 0xF);
+    st.qsize = QSIZE.min(mqes);
+    // Сброс и выключение контроллера.
+    write32(&st, CC, 0);
+    if !wait_ready(&st, false) {
+        crate::log_warn!("nvme: controller did not stop");
+        return 0;
+    }
+    let qsize = st.qsize;
+    let page = |bytes: usize| bytes.div_ceil(4096);
+    let Some(admin_sq) = frame::alloc_contiguous(page(qsize as usize * 64)) else {
+        crate::log_warn!("nvme: no memory for admin queues");
+        return 0;
+    };
+    let Some(admin_cq) = frame::alloc_contiguous(page(qsize as usize * 16)) else {
+        crate::log_warn!("nvme: no memory for admin queues");
+        return 0;
+    };
+    st.admin_sq = admin_sq;
+    st.admin_cq = admin_cq;
+    if !alloc_dma(&mut st) {
+        crate::log_warn!("nvme: no DMA memory");
+        return 0;
+    }
+    // Admin-очереди: размер 0-based в AQA, адреса в ASQ/ACQ.
+    let aqa = u32::from(qsize - 1) | (u32::from(qsize - 1) << 16);
+    write32(&st, AQA, aqa);
+    write64(&st, ASQ, admin_sq);
+    write64(&st, ACQ, admin_cq);
+    // Включаем контроллер: CSS=NVM, страницы 4 КиБ, размеры записей 64/16 Б.
+    write32(&st, CC, CC_EN | CC_SQES | CC_CQES);
+    if !wait_ready(&st, true) {
+        crate::log_warn!("nvme: controller did not start");
+        return 0;
+    }
+    // IDENTIFY controller (CNS=1) — проверка связи с очередью.
+    let data = st.data;
+    if admin_cmd(&mut st, OP_IDENTIFY, 0, 1, 0, data).is_err() {
+        crate::log_warn!("nvme: IDENTIFY controller failed");
+        return 0;
+    }
+    // IDENTIFY namespace 1 (CNS=0): ёмкость и размер сектора.
+    if admin_cmd(&mut st, OP_IDENTIFY, 1, 0, 0, data).is_err() {
+        crate::log_warn!("nvme: IDENTIFY namespace failed");
+        return 0;
+    }
+    // SAFETY: страница идентификации заполнена контроллером.
+    let (nsze, lbaf) = unsafe {
+        (
+            core::ptr::read_volatile(hhdm(data) as *const u64),
+            core::ptr::read_volatile((hhdm(data) + 128) as *const u32),
+        )
+    };
+    let lbads = (lbaf >> 16) & 0xFF;
+    if lbads != 9 {
+        crate::log_warn!("nvme: unsupported LBA size 2^{}", lbads);
+        return 0;
+    }
+    st.capacity = nsze;
+    // IO-очередь 1: CQ (16-байтные записи), затем SQ (64-байтные).
+    let Some(io_sq) = frame::alloc_contiguous(page(qsize as usize * 64)) else {
+        crate::log_warn!("nvme: no memory for IO queues");
+        return 0;
+    };
+    let Some(io_cq) = frame::alloc_contiguous(page(qsize as usize * 16)) else {
+        crate::log_warn!("nvme: no memory for IO queues");
+        return 0;
+    };
+    st.io_sq = io_sq;
+    st.io_cq = io_cq;
+    let qd = u32::from(qsize - 1) << 16 | 1;
+    // PC=1 (память физ. непрерывна), IEN=0 (опрос); размер записи CQ задан в CC.
+    if admin_cmd(&mut st, OP_CREATE_CQ, 0, qd, 1, io_cq).is_err() {
+        crate::log_warn!("nvme: CREATE IO CQ failed");
+        return 0;
+    }
+    // PC=1, CQID=1; размер записи SQ задан в CC.
+    if admin_cmd(&mut st, OP_CREATE_SQ, 0, qd, 1 | (1 << 16), io_sq).is_err() {
+        crate::log_warn!("nvme: CREATE IO SQ failed");
+        return 0;
+    }
+    let capacity = st.capacity;
+    let stride = st.stride;
+    *NVME.lock() = Some(st);
+    READY.store(true, Ordering::Release);
+    crate::log_ok!(
+        "nvme: BAR {:#x}, {} MiB, queue {}, doorbell stride {}",
+        bar,
+        capacity * SECTOR_SIZE as u64 / (1024 * 1024),
+        qsize,
+        stride
+    );
+    1
+}
+
+/// WP3.3: сброс кэша записи контроллера (для дампа при панике).
+pub fn flush() -> bool {
+    if !READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    let mut guard = NVME.lock();
+    let Some(st) = guard.as_mut() else { return true };
+    io_cmd(st, OP_FLUSH, 0, &mut []).is_ok()
+}
+
+/// Дескриптор диска.
+pub fn disk() -> Option<NvmeDisk> {
+    READY.load(Ordering::Relaxed).then_some(NvmeDisk)
+}
+
+/// Диск NVMe — копируемый дескриптор (состояние контроллера глобальное).
+#[derive(Clone, Copy)]
+pub struct NvmeDisk;
+
+impl BlockDevice for NvmeDisk {
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<()> {
+        self.read_sectors(lba, buf)
+    }
+
+    /// До [`MAX_SECTORS`] секторов одной командой; буфер режется на запросы.
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        let mut guard = NVME.lock();
+        let st = guard.as_mut().ok_or(FatError::Io)?;
+        for (i, chunk) in buf.chunks_mut(MAX_SECTORS * SECTOR_SIZE).enumerate() {
+            io_cmd(st, OP_READ, lba + (i * MAX_SECTORS) as u64, chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<()> {
+        let mut sector = *buf;
+        let mut guard = NVME.lock();
+        let st = guard.as_mut().ok_or(FatError::Io)?;
+        io_cmd(st, OP_WRITE, lba, &mut sector)
+    }
+
+    fn timestamp(&self) -> FatTimestamp {
+        let t = crate::rtc::now();
+        FatTimestamp::new(t.year, t.month, t.day, t.hour, t.minute, t.second)
+    }
+}

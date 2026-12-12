@@ -1,0 +1,1346 @@
+//! Системные вызовы (`int 0x80`).
+//!
+//! Номер — в rax, аргументы — rdi, rsi, rdx, r10; результат — в rax
+//! (отрицательный = -errno). Все указатели из ring 3 проверяются по таблицам
+//! страниц текущего процесса (диапазон, бит USER, для записи — WRITABLE)
+//! до обращения; ядро не доверяет ни одному адресу пользователя.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+use abi::sys::*;
+
+use crate::arch::idt::TrapFrame;
+use crate::arch::{cpu, percpu};
+use crate::memory::{phys_to_virt, paging::{self, flags}};
+use crate::process;
+use crate::scheduler::{self, Pid};
+use crate::vma::Vma;
+use crate::desktop;
+use crate::log_info;
+use crate::vfs::{self, Handle};
+use crate::window;
+use crate::{time, tty};
+
+/// Порция копирования между ядром и пользователем.
+const CHUNK: usize = 4096;
+/// Предел длины пути.
+const MAX_PATH: usize = 1024;
+
+type SysResult = Result<u64, i64>;
+
+/// Проверяет, что [ptr, ptr+len) — отображённая память пользователя (и доступна на запись, если `write`).
+fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = ptr.checked_add(len).ok_or(errno::EFAULT)?;
+    if ptr < USER_MIN_ADDR || end > USER_END_ADDR {
+        return Err(errno::EFAULT);
+    }
+    let mut page = ptr & !0xFFF;
+    while page < end {
+        let (_, f) = paging::translate(page).ok_or(errno::EFAULT)?;
+        if f & flags::USER == 0 || (write && f & flags::WRITABLE == 0) {
+            return Err(errno::EFAULT);
+        }
+        page += 0x1000;
+    }
+    Ok(())
+}
+
+/// Копирует данные пользователя в буфер ядра.
+fn copy_from_user(ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
+    check_user(ptr, len as u64, false)?;
+    let mut data = vec![0u8; len];
+    // SAFETY: диапазон проверен check_user (отображён, доступен ring 3) в текущем
+    // адресном пространстве; доступ к нему открыт окном STAC/CLAC (WP10.1);
+    // однопоточный процесс не может снять отображение во время вызова.
+    cpu::with_user_access(|| unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, data.as_mut_ptr(), len) });
+    Ok(data)
+}
+
+/// Копирует данные ядра в память пользователя.
+fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {
+    check_user(ptr, data.len() as u64, true)?;
+    // SAFETY: см. copy_from_user; дополнительно проверено право записи.
+    cpu::with_user_access(|| unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) });
+    Ok(())
+}
+
+/// Строка UTF-8 из памяти пользователя (указатель + длина).
+fn user_string(ptr: u64, len: u64) -> Result<String, i64> {
+    if len as usize > MAX_PATH {
+        return Err(errno::ENAMETOOLONG);
+    }
+    let bytes = copy_from_user(ptr, len as usize)?;
+    String::from_utf8(bytes).map_err(|_| errno::EINVAL)
+}
+
+fn current_cwd() -> String {
+    scheduler::with_current(|t| t.cwd.clone())
+}
+
+/// Точка входа из `trap_dispatch` (вектор 0x80).
+pub fn dispatch(frame: &mut TrapFrame) {
+    percpu::current().syscalls.fetch_add(1, Ordering::Relaxed);
+    // Системный вызов может работать долго (диск) — разрешаем вытеснение.
+    cpu::enable_interrupts();
+    let (a1, a2, a3, a4) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
+    let result: SysResult = match frame.rax {
+        SYS_EXIT => process::exit_current(a1 as i32),
+        SYS_WRITE => sys_write(a1, a2, a3),
+        SYS_READ => sys_read(a1, a2, a3),
+        SYS_OPEN => sys_open(a1, a2, a3),
+        SYS_CLOSE => sys_close(a1),
+        SYS_YIELD => {
+            scheduler::yield_now();
+            Ok(0)
+        }
+        SYS_FORK => process::fork(frame).map(u64::from),
+        SYS_GETPID => Ok(u64::from(scheduler::current_pid())),
+        SYS_GETPPID => Ok(u64::from(scheduler::with_current(|t| t.parent))),
+        SYS_SLEEP => {
+            time::sleep_ms(a1.min(86_400_000));
+            if scheduler::current_killed() { Err(errno::EINTR) } else { Ok(0) }
+        }
+        SYS_WAIT => sys_wait(a1 as i64, a2),
+        SYS_UPTIME => Ok(time::uptime_ms()),
+        SYS_EXEC => sys_exec(frame, a1, a2, a3, a4),
+        SYS_UNLINK => user_string(a1, a2).and_then(|p| vfs::unlink(&current_cwd(), &p)).map(|_| 0),
+        SYS_SEEK => sys_seek(a1, a2 as i64, a3),
+        SYS_SET_TLS => sys_set_tls(a1),
+        SYS_KILL => process::kill(a1 as Pid).map(|_| 0),
+        SYS_CREATE_WINDOW => sys_create_window(a1, a2, a3, a4),
+        SYS_WINDOW_FILL => sys_window_fill(a1, a2, a3, a4),
+        SYS_DESTROY_WINDOW => sys_destroy_window(a1),
+        SYS_GET_EVENT => sys_get_event(a1),
+        SYS_WINDOW_TEXT => sys_window_text(a1, a2, a3, a4),
+        SYS_SYSINFO => sys_sysinfo(a1, a2),
+        SYS_WINDOW_RESIZE => sys_window_resize(a1, a2),
+        SYS_CLIPBOARD_SET => sys_clipboard_set(a1, a2),
+        SYS_CLIPBOARD_GET => sys_clipboard_get(a1, a2),
+        SYS_READDIR => sys_readdir(a1, a2, a3, a4),
+        SYS_SPAWN => sys_spawn(a1, a2, a3, a4),
+        SYS_SETTINGS_SET => sys_settings_set(a1, a2),
+        SYS_SETTINGS_GET => sys_settings_get(a1),
+        SYS_SOCKET => sys_socket(a1, a2, a3),
+        SYS_BIND => sys_bind(a1, a2),
+        SYS_SENDTO => sys_sendto(a1, a2, a3, a4),
+        SYS_RECVFROM => sys_recvfrom(a1, a2, a3, a4),
+        SYS_SIGACTION => crate::signal::set_action(a1 as u32, a2, a3, a4).map(|_| 0),
+        SYS_SIGPROCMASK => crate::signal::set_mask(a1, a2).map(|_| 0),
+        SYS_SIGRETURN => match crate::signal::sigreturn(frame) {
+            // Кадр полностью восстановлен — не трогаем rax.
+            Ok(()) => return,
+            Err(e) => Err(e),
+        },
+        SYS_SIGSEND => process::signal(a1 as Pid, a2 as u32).map(|_| 0),
+        SYS_MMAP => sys_mmap(frame, a1, a2, a3, a4),
+        SYS_MUNMAP => sys_munmap(a1, a2),
+        SYS_MPROTECT => sys_mprotect(a1, a2, a3),
+        SYS_LOAD_SO => sys_load_so(a1, a2),
+        SYS_DLSYM => sys_dlsym(a1, a2, a3),
+        SYS_PIPE => sys_pipe(a1),
+        SYS_DUP2 => sys_dup2(a1, a2),
+        SYS_NOTIFY => sys_notify(a1, a2),
+        SYS_CLONE => process::clone(frame).map(u64::from),
+        SYS_FUTEX_WAIT => sys_futex_wait(a1, a2),
+        SYS_FUTEX_WAKE => sys_futex_wake(a1, a2),
+        SYS_THREAD_EXIT => sys_thread_exit(),
+        SYS_SET_MEM_LIMIT => sys_set_mem_limit(a1),
+        SYS_POLL => sys_poll(a1, a2, a3),
+        SYS_MSYNC => sys_msync(a1, a2),
+        SYS_CONNECT => sys_connect(a1, a2),
+        SYS_LISTEN => sys_listen(a1, a2),
+        SYS_ACCEPT => sys_accept(a1, a2),
+        SYS_SEND => sys_send(a1, a2, a3),
+        SYS_RECV => sys_recv(a1, a2, a3),
+        _ => Err(errno::ENOSYS),
+    };
+    frame.rax = match result {
+        Ok(value) => value,
+        Err(code) => (-code) as u64,
+    };
+}
+
+/// Вид дескриптора без клонирования его содержимого.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Input,
+    Output,
+    File,
+    Socket,
+    /// WP7.1: TCP-поток.
+    Stream,
+    Pipe,
+}
+
+fn handle_kind(fd: u64) -> Option<Kind> {
+    scheduler::with_current(|t| {
+        t.files.get(fd).map(|h| match h {
+            Handle::Stdin => Kind::Input,
+            Handle::Stdout | Handle::Stderr => Kind::Output,
+            Handle::File(_) => Kind::File,
+            Handle::Socket(_) => Kind::Socket,
+            Handle::Stream(_) => Kind::Stream,
+            Handle::Pipe(_) => Kind::Pipe,
+        })
+    })
+}
+
+/// Выполняет `f` над файлом дескриптора `fd`, временно изъяв его из таблицы
+/// (дисковая операция идёт без удержания замка планировщика).
+fn with_file<R>(fd: u64, f: impl FnOnce(&mut vfs::OpenFile) -> Result<R, i64>) -> Result<R, i64> {
+    let mut handle = scheduler::with_current(|t| t.files.take(fd))?;
+    let result = match &mut handle {
+        Handle::File(file) => f(file),
+        _ => Err(errno::EBADF),
+    };
+    scheduler::with_current(|t| t.files.put_back(fd, handle));
+    result
+}
+
+
+/// E1: создание окна из userland. Возвращает WindowId или -errno.
+fn sys_create_window(title_ptr: u64, title_len: u64, pos: u64, size: u64) -> SysResult {
+    let title = user_string(title_ptr, title_len)?;
+    let x = (pos & 0xFFFFFFFF) as i32;
+    let y = (pos >> 32) as i32;
+    let w = (size & 0xFFFFFFFF) as usize;
+    let h = (size >> 32) as usize;
+    let pid = scheduler::current_pid();
+    let fb = crate::framebuffer::get().ok_or(errno::ENOMEM)?;
+    let fmt = crate::gfx::PixelFormat::from_device_bgr(fb.is_bgr());
+    window::create_for_pid(&title, x, y, w, h, fmt, pid).ok_or(errno::ENOMEM).map(u64::from)
+}
+
+/// E1: заливка прямоугольника в поверхности окна.
+fn sys_window_fill(id: u64, pos: u64, size: u64, rgb: u64) -> SysResult {
+    let x = (pos & 0xFFFFFFFF) as usize;
+    let y = (pos >> 32) as usize;
+    let w = (size & 0xFFFFFFFF) as usize;
+    let h = (size >> 32) as usize;
+    let rgb = rgb as u32;
+    let pid = scheduler::current_pid();
+    let owner = window::with_window(id as u32, |win| win.owner_pid);
+    match owner {
+        Some(0) => {}
+        Some(o) if o == pid => {}
+        _ => return Err(errno::EPERM),
+    }
+    window::with_surface_mut(id as u32, |surface| {
+        surface.fill_rect(x, y, w, h, rgb);
+    })
+    .ok_or(errno::EINVAL)?;
+    window::bump();
+    Ok(0)
+}
+
+/// E1: уничтожение окна (только владельцем).
+fn sys_destroy_window(id: u64) -> SysResult {
+    let pid = scheduler::current_pid();
+    if window::destroy_if_owner(id as u32, pid) {
+        Ok(0)
+    } else {
+        Err(errno::EPERM)
+    }
+}
+fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
+    let len = len as usize;
+    check_user(ptr, len as u64, false)?;
+    match handle_kind(fd) {
+        Some(Kind::Output) => {
+            let mut done = 0;
+            while done < len {
+                let n = CHUNK.min(len - done);
+                crate::console::write_bytes(&copy_from_user(ptr + done as u64, n)?);
+                done += n;
+            }
+            Ok(len as u64)
+        }
+        Some(Kind::File) => with_file(fd, |file| {
+            let mut done = 0;
+            while done < len {
+                let n = CHUNK.min(len - done);
+                let chunk = copy_from_user(ptr + done as u64, n)?;
+                done += vfs::write(file, &chunk)?;
+            }
+            Ok(done as u64)
+        }),
+        Some(Kind::Pipe) => {
+            let pipe = pipe_of(fd, true)?;
+            let mut done = 0;
+            while done < len {
+                let n = CHUNK.min(len - done);
+                let chunk = copy_from_user(ptr + done as u64, n)?;
+                match crate::pipe::write(&pipe, &chunk) {
+                    Ok(w) => {
+                        done += w;
+                        if w < n {
+                            break;
+                        }
+                    }
+                    Err(e) if done == 0 => return Err(e),
+                    Err(_) => break,
+                }
+            }
+            Ok(done as u64)
+        }
+        _ => Err(errno::EBADF),
+    }
+}
+
+fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
+    let len = (len as usize).min(1 << 20);
+    check_user(ptr, len as u64, true)?;
+    match handle_kind(fd) {
+        Some(Kind::Input) => {
+            let mut buf = vec![0u8; len.min(CHUNK)];
+            let n = tty::read(&mut buf)?;
+            copy_to_user(ptr, &buf[..n])?;
+            Ok(n as u64)
+        }
+        Some(Kind::Pipe) => {
+            let pipe = pipe_of(fd, false)?;
+            let mut buf = vec![0u8; len.min(crate::pipe::CAPACITY)];
+            let n = crate::pipe::read(&pipe, &mut buf)?;
+            copy_to_user(ptr, &buf[..n])?;
+            Ok(n as u64)
+        }
+        Some(Kind::File) => with_file(fd, |file| {
+            let mut buf = vec![0u8; CHUNK];
+            let mut done = 0;
+            while done < len {
+                let want = CHUNK.min(len - done);
+                let n = vfs::read(file, &mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                copy_to_user(ptr + done as u64, &buf[..n])?;
+                done += n;
+            }
+            Ok(done as u64)
+        }),
+        _ => Err(errno::EBADF),
+    }
+}
+
+fn sys_open(path_ptr: u64, path_len: u64, open_flags: u64) -> SysResult {
+    let path = user_string(path_ptr, path_len)?;
+    let file = vfs::open(&current_cwd(), &path, open_flags)?;
+    scheduler::with_current(|t| t.files.insert(Handle::File(file)))
+}
+
+fn sys_seek(fd: u64, offset: i64, whence: u64) -> SysResult {
+    match handle_kind(fd) {
+        Some(Kind::File) => with_file(fd, |file| vfs::seek(file, offset, whence)),
+        Some(_) => Err(errno::ESPIPE),
+        None => Err(errno::EBADF),
+    }
+}
+
+fn sys_wait(pid: i64, status_ptr: u64) -> SysResult {
+    if status_ptr != 0 {
+        check_user(status_ptr, 4, true)?;
+    }
+    let filter = if pid < 0 { None } else { Some(pid as Pid) };
+    let (child, code) = process::wait(filter)?;
+    if status_ptr != 0 {
+        copy_to_user(status_ptr, &code.to_le_bytes())?;
+    }
+    Ok(u64::from(child))
+}
+
+fn sys_exec(frame: &mut TrapFrame, path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
+    let path = user_string(path_ptr, path_len)?;
+    let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
+    let abs = vfs::resolve(&current_cwd(), &path);
+    let mut argv = vec![process::program_name(&abs)];
+    argv.extend(args.split_whitespace().map(String::from));
+    process::exec(frame, &abs, &argv)?;
+    Ok(0)
+}
+
+fn sys_set_tls(addr: u64) -> SysResult {
+    if addr >= USER_END_ADDR {
+        return Err(errno::EINVAL);
+    }
+    cpu::write_fs_base(addr);
+    scheduler::with_current(|t| t.fs_base = addr);
+    Ok(0)
+}
+
+
+/// E2a: poll события окна. 0 = пусто; EV_CLOSED = окно уничтожено; чужое = EINVAL.
+fn sys_get_event(arg: u64) -> SysResult {
+    let id = arg as u32;
+    let pid = scheduler::current_pid();
+    match window::with_window(id, |w| w.owner_pid) {
+        None => return Ok(abi::sys::EV_CLOSED << 56),
+        Some(o) if o == pid => {}
+        _ => return Err(errno::EINVAL),
+    }
+    Ok(window::pop_event(id).unwrap_or(0))
+}
+
+
+/// E3: рисование текста в поверхности окна. a4 = len | (fg << 32); fg=0 -> theme::TEXT.
+fn sys_window_text(id: u64, pos: u64, ptr: u64, len_fg: u64) -> SysResult {
+    let x = (pos & 0xFFFFFFFF) as usize;
+    let y = (pos >> 32) as usize;
+    let len = (len_fg & 0xFFFFFFFF) as usize;
+    let fg_raw = (len_fg >> 32) as u32;
+    // A2: бит 31 цвета = инверсия (выделение): fg/bg меняются местами.
+    let reverse = fg_raw & 0x8000_0000 != 0;
+    let color = fg_raw & 0x00FF_FFFF;
+    let color = if color == 0 { crate::theme::text() } else { color };
+    let (fg, bg) = if reverse { (crate::theme::bg(), color) } else { (color, crate::theme::bg()) };
+    let s = user_string(ptr, len as u64)?;
+    let pid = scheduler::current_pid();
+    let owner = window::with_window(id as u32, |win| win.owner_pid);
+    match owner {
+        Some(0) => {}
+        Some(o) if o == pid => {}
+        _ => return Err(errno::EPERM),
+    }
+    window::with_surface_mut(id as u32, |surface| {
+        for (j, b) in s.bytes().enumerate() {
+            surface.draw_char(x.saturating_add(j * 8), y, b, fg, bg);
+        }
+    })
+    .ok_or(errno::EINVAL)?;
+    window::bump();
+    Ok(0)
+}
+
+/// E3: текстовый снимок системы в буфер пользователя.
+fn sys_sysinfo(ptr: u64, len: u64) -> SysResult {
+    let len = (len as usize).min(8192);
+    check_user(ptr, len as u64, true)?;
+    let mut buf = vec![0u8; len];
+    let n = crate::sysinfo::snapshot_text(&mut buf);
+    copy_to_user(ptr, &buf[..n])?;
+    Ok(n as u64)
+}
+
+
+/// E3-fix: пересоздать поверхность окна под новый размер (только владелец).
+fn sys_window_resize(id: u64, size: u64) -> SysResult {
+    let w = (size & 0xFFFFFFFF) as usize;
+    let h = (size >> 32) as usize;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err(errno::EINVAL);
+    }
+    let pid = scheduler::current_pid();
+    match window::with_window(id as u32, |win| win.owner_pid) {
+        Some(0) => {}
+        Some(o) if o == pid => {}
+        _ => return Err(errno::EPERM),
+    }
+    let fb = crate::framebuffer::get().ok_or(errno::ENOMEM)?;
+    let fmt = crate::gfx::PixelFormat::from_device_bgr(fb.is_bgr());
+    let Some(new_surf) = crate::gfx::Surface::new(w, h, fmt) else {
+        return Err(errno::ENOMEM);
+    };
+    window::with_window_mut(id as u32, |win| {
+        win.surface = new_surf;
+        win.w = w;
+        win.h = h;
+    })
+    .ok_or(errno::EINVAL)?;
+    Ok(0)
+}
+
+fn sys_clipboard_set(ptr: u64, len: u64) -> SysResult {
+    let len = (len as usize).min(crate::clipboard::MAX_CLIPBOARD);
+    if len == 0 { crate::clipboard::set(&[]); return Ok(0); }
+    let data = copy_from_user(ptr, len)?;
+    crate::clipboard::set(&data);
+    Ok(0)
+}
+fn sys_clipboard_get(ptr: u64, len: u64) -> SysResult {
+    let len = (len as usize).min(crate::clipboard::MAX_CLIPBOARD);
+    check_user(ptr, len as u64, true)?;
+    let mut buf = vec![0u8; len];
+    let n = crate::clipboard::get(&mut buf);
+    if n > 0 { copy_to_user(ptr, &buf[..n])?; }
+    Ok(n as u64)
+}
+fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysResult {
+    let path = user_string(path_ptr, path_len)?;
+    let entries = vfs::list(&current_cwd(), &path)?;
+    let cap = (buf_len as usize).min(64 * 1024);
+    check_user(buf_ptr, cap as u64, true)?;
+    let mut out = vec![0u8; cap];
+    let mut n = 0usize;
+    for e in entries {
+        let line = format!("{}\t{}\t{}\n", if e.is_dir() { 'D' } else { 'F' }, e.size, e.name);
+        let b = line.as_bytes();
+        if n + b.len() > cap { break; }
+        out[n..n + b.len()].copy_from_slice(b);
+        n += b.len();
+    }
+    if n > 0 { copy_to_user(buf_ptr, &out[..n])?; }
+    Ok(n as u64)
+}
+fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
+    let path = user_string(path_ptr, path_len)?;
+    let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
+    let abs = vfs::resolve(&current_cwd(), &path);
+    let mut argv = vec![process::program_name(&abs)];
+    argv.extend(args.split_whitespace().map(String::from));
+    let cwd = current_cwd();
+    process::spawn(&abs, &argv, &cwd).map(u64::from)
+}
+fn sys_settings_set(key: u64, value: u64) -> SysResult {
+    match key {
+        0 => { crate::mouse::set_sensitivity(value as u32); Ok(0) }
+        1 => { crate::mouse::set_wheel_gain(value as u32); Ok(0) }
+        10..=17 => {
+            let mut p = crate::theme::palette();
+            let v = (value as u32) & 0xFFFFFF;
+            match key { 10 => p.bg = v, 11 => p.panel = v, 12 => p.accent = v, 13 => p.accent_hover = v,
+                14 => p.text = v, 15 => p.text_dim = v, 16 => p.error = v, _ => p.border = v }
+            crate::theme::set_palette(p);
+            Ok(0)
+        }
+        _ => Err(errno::EINVAL),
+    }
+}
+fn sys_settings_get(key: u64) -> SysResult {
+    match key {
+        0 => Ok(crate::mouse::sensitivity() as u64),
+        1 => Ok(crate::mouse::wheel_gain() as u64),
+        10..=17 => {
+            let p = crate::theme::palette();
+            Ok((match key { 10 => p.bg, 11 => p.panel, 12 => p.accent, 13 => p.accent_hover,
+                14 => p.text, 15 => p.text_dim, 16 => p.error, _ => p.border }) as u64)
+        }
+        _ => Err(errno::EINVAL),
+    }
+}
+
+// ---- WP1.4: UDP-сокеты ----
+
+/// Идентификатор сокета по дескриптору.
+fn socket_id(fd: u64) -> Result<u32, i64> {
+    scheduler::with_current(|t| match t.files.get(fd) {
+        Some(Handle::Socket(id)) => Ok(*id),
+        _ => Err(errno::EBADF),
+    })
+}
+
+/// Закрывает файл или сокет.
+fn sys_close(fd: u64) -> SysResult {
+    let handle = scheduler::with_current(|t| t.files.take(fd))?;
+    match handle {
+        Handle::Socket(id) => crate::net::socket::close(id),
+        Handle::Stream(id) => crate::net::tcp::close(id),
+        _ => {}
+    }
+    Ok(0)
+}
+
+fn sys_socket(domain: u64, ty: u64, _proto: u64) -> SysResult {
+    if domain != abi::sys::socket::AF_INET {
+        return Err(errno::EINVAL);
+    }
+    if ty == abi::sys::socket::SOCK_STREAM {
+        let id = crate::net::tcp::open().ok_or(errno::EMFILE)?;
+        return scheduler::with_current(|t| t.files.insert(Handle::Stream(id)));
+    }
+    if ty != abi::sys::socket::SOCK_DGRAM {
+        return Err(errno::EINVAL);
+    }
+    let id = crate::net::socket::open().ok_or(errno::EMFILE)?;
+    scheduler::with_current(|t| t.files.insert(Handle::Socket(id)))
+}
+
+fn sys_bind(fd: u64, port: u64) -> SysResult {
+    let stream = scheduler::with_current(|t| matches!(t.files.get(fd), Some(Handle::Stream(_))));
+    if stream {
+        let id = stream_id(fd)?;
+        return crate::net::tcp::bind(id, port as u16).map(u64::from);
+    }
+    let id = socket_id(fd)?;
+    crate::net::socket::bind(id, port as u16).map(u64::from)
+}
+
+fn sys_sendto(fd: u64, ptr: u64, len: u64, packed: u64) -> SysResult {
+    let id = socket_id(fd)?;
+    let len = (len as usize).min(65_507);
+    let dst_ip = [packed as u8, (packed >> 8) as u8, (packed >> 16) as u8, (packed >> 24) as u8];
+    let dst_port = (packed >> 32) as u16;
+    let data = copy_from_user(ptr, len)?;
+    crate::net::socket::send(id, dst_ip, dst_port, &data).map(|n| n as u64)
+}
+
+fn sys_recvfrom(fd: u64, ptr: u64, len: u64, src_ptr: u64) -> SysResult {
+    let id = socket_id(fd)?;
+    let len = (len as usize).min(65_507);
+    check_user(ptr, len as u64, true)?;
+    if src_ptr != 0 {
+        check_user(src_ptr, 8, true)?;
+    }
+    let key = crate::net::socket::wait_key(id).ok_or(errno::EBADF)?;
+    // WP7.5: до 2 секунд ждём датаграмму во сне на счётчике слота, а не опросом.
+    let deadline = time::ticks() + time::ms_to_ticks(2000);
+    loop {
+        // Счётчик читается ДО попытки: датаграмма между ними меняет его и
+        // не даёт заснуть (пробуждение не теряется).
+        let seen = crate::net::socket::generation(id);
+        if let Some((ip, port, data)) = crate::net::socket::recv(id) {
+            let n = data.len().min(len);
+            copy_to_user(ptr, &data[..n])?;
+            if src_ptr != 0 {
+                let packed = u64::from(u32::from_le_bytes(ip)) | (u64::from(port) << 32);
+                copy_to_user(src_ptr, &packed.to_le_bytes())?;
+            }
+            return Ok(n as u64);
+        }
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        if time::ticks() >= deadline {
+            return Err(errno::EAGAIN);
+        }
+        scheduler::wait_on_timeout(key, deadline, || crate::net::socket::generation(id) == seen);
+    }
+}
+
+// ---- WP7.1: TCP-потоки ----
+
+/// Идентификатор TCP-соединения по дескриптору.
+fn stream_id(fd: u64) -> Result<u32, i64> {
+    scheduler::with_current(|t| match t.files.get(fd) {
+        Some(Handle::Stream(id)) => Ok(*id),
+        _ => Err(errno::EBADF),
+    })
+}
+
+/// Упакованный адрес (`ip | port << 32`), как у `sendto`.
+fn unpack_addr(packed: u64) -> ([u8; 4], u16) {
+    let ip = [packed as u8, (packed >> 8) as u8, (packed >> 16) as u8, (packed >> 24) as u8];
+    (ip, (packed >> 32) as u16)
+}
+
+/// `connect(fd, packed)`: SYN и сон до установления соединения (или ошибки).
+fn sys_connect(fd: u64, packed: u64) -> SysResult {
+    let id = stream_id(fd)?;
+    let (ip, port) = unpack_addr(packed);
+    crate::net::tcp::connect(id, ip, port)?;
+    let key = crate::net::tcp::wait_key(id).ok_or(errno::EBADF)?;
+    let deadline = time::ticks() + time::ms_to_ticks(crate::net::tcp::CONNECT_TIMEOUT_MS);
+    loop {
+        let seen = crate::net::tcp::generation(id);
+        let state = crate::net::tcp::state(id);
+        let err = crate::net::tcp::error(id);
+        if err != 0 {
+            return Err(err);
+        }
+        if state == Some(crate::net::tcp::State::Established) {
+            return Ok(0);
+        }
+        if state.is_none() || state == Some(crate::net::tcp::State::Closed) {
+            return Err(errno::ECONNREFUSED);
+        }
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        if time::ticks() >= deadline {
+            return Err(errno::ETIMEDOUT);
+        }
+        scheduler::wait_on_timeout(key, deadline, || crate::net::tcp::generation(id) == seen);
+    }
+}
+
+/// `listen(fd, backlog)`.
+fn sys_listen(fd: u64, backlog: u64) -> SysResult {
+    let id = stream_id(fd)?;
+    crate::net::tcp::listen(id, backlog as u16).map(u64::from)
+}
+
+/// `accept(fd, src_ptr)`: новый дескриптор принятого соединения.
+fn sys_accept(fd: u64, src_ptr: u64) -> SysResult {
+    let id = stream_id(fd)?;
+    if src_ptr != 0 {
+        check_user(src_ptr, 8, true)?;
+    }
+    let key = crate::net::tcp::wait_key(id).ok_or(errno::EBADF)?;
+    let deadline = time::ticks() + time::ms_to_ticks(crate::net::tcp::CONNECT_TIMEOUT_MS);
+    loop {
+        let seen = crate::net::tcp::generation(id);
+        match crate::net::tcp::accept(id) {
+            Ok((child, ip, port)) => {
+                if src_ptr != 0 {
+                    let packed = u64::from(u32::from_le_bytes(ip)) | (u64::from(port) << 32);
+                    copy_to_user(src_ptr, &packed.to_le_bytes())?;
+                }
+                return scheduler::with_current(|t| t.files.insert(Handle::Stream(child)));
+            }
+            Err(e) if e == errno::EAGAIN => {}
+            Err(e) => return Err(e),
+        }
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        if time::ticks() >= deadline {
+            return Err(errno::ETIMEDOUT);
+        }
+        scheduler::wait_on_timeout(key, deadline, || crate::net::tcp::generation(id) == seen);
+    }
+}
+
+/// `send(fd, ptr, len)`.
+fn sys_send(fd: u64, ptr: u64, len: u64) -> SysResult {
+    let id = stream_id(fd)?;
+    let len = (len as usize).min(crate::net::tcp::MAX_SEND);
+    let data = copy_from_user(ptr, len)?;
+    crate::net::tcp::send(id, &data).map(|n| n as u64)
+}
+
+/// `recv(fd, ptr, len)` — 0 при EOF, `EAGAIN` по таймауту.
+fn sys_recv(fd: u64, ptr: u64, len: u64) -> SysResult {
+    let id = stream_id(fd)?;
+    let len = (len as usize).min(crate::net::tcp::MAX_SEND);
+    check_user(ptr, len as u64, true)?;
+    let key = crate::net::tcp::wait_key(id).ok_or(errno::EBADF)?;
+    let deadline = time::ticks() + time::ms_to_ticks(2000);
+    let mut buf = alloc::vec![0u8; len];
+    loop {
+        let seen = crate::net::tcp::generation(id);
+        match crate::net::tcp::recv(id, &mut buf) {
+            Ok(n) => {
+                copy_to_user(ptr, &buf[..n])?;
+                return Ok(n as u64);
+            }
+            Err(e) if e == errno::EAGAIN => {}
+            Err(e) => return Err(e),
+        }
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        if time::ticks() >= deadline {
+            return Err(errno::EAGAIN);
+        }
+        scheduler::wait_on_timeout(key, deadline, || crate::net::tcp::generation(id) == seen);
+    }
+}
+
+/// Что опрашивает `poll` для дескриптора (собрано под замком планировщика).
+enum PollTarget {
+    Stdin,
+    Output,
+    File,
+    Socket(u32),
+    /// WP7.1: TCP-поток.
+    Stream(u32),
+    /// Конец канала и направление (true — запись).
+    Pipe(Arc<crate::pipe::Pipe>, bool),
+}
+
+impl PollTarget {
+    /// Готовность сейчас: биты POLLIN/POLLOUT/POLLERR.
+    fn revents(&self) -> i16 {
+        use abi::sys::poll::{POLLERR, POLLIN, POLLOUT};
+        match self {
+            PollTarget::Stdin => {
+                if crate::tty::readable() {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
+            PollTarget::Output | PollTarget::File => POLLOUT | POLLIN,
+            PollTarget::Socket(id) => {
+                let mut r = POLLOUT;
+                if crate::net::socket::has_data(*id) {
+                    r |= POLLIN;
+                }
+                r
+            }
+            PollTarget::Stream(id) => {
+                let mut r = 0;
+                if crate::net::tcp::has_data(*id) {
+                    r |= POLLIN;
+                }
+                if crate::net::tcp::writable(*id) {
+                    r |= POLLOUT;
+                }
+                r
+            }
+            PollTarget::Pipe(pipe, write) => {
+                if *write {
+                    if !pipe.has_readers() {
+                        POLLERR
+                    } else if pipe.writable() {
+                        POLLOUT
+                    } else {
+                        0
+                    }
+                } else if pipe.readable() {
+                    POLLIN
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Ключ очереди ожидания (нет — событие разбудит только таймер).
+    fn wait_key(&self) -> Option<u64> {
+        match self {
+            PollTarget::Socket(id) => crate::net::socket::wait_key(*id),
+            PollTarget::Stream(id) => crate::net::tcp::wait_key(*id),
+            PollTarget::Pipe(pipe, _) => Some(Arc::as_ptr(pipe) as u64),
+            _ => None,
+        }
+    }
+}
+
+/// WP7.5: `poll(fds_ptr, nfds, timeout_ms) -> число готовых дескрипторов`.
+/// Ждёт во сне (очередь сокета/канала + дедлайн таймера), а не опросом.
+fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: u64) -> SysResult {
+    use abi::sys::poll::{PollFd, POLLERR, POLLNVAL};
+    let n = (nfds as usize).min(64);
+    let timeout = timeout_ms as i64;
+    if n == 0 {
+        if timeout > 0 {
+            time::sleep_ms(timeout as u64);
+        }
+        return Ok(0);
+    }
+    let entry = core::mem::size_of::<PollFd>() as u64;
+    let raw = copy_from_user(fds_ptr, n * entry as usize)?;
+    let mut fds: Vec<PollFd> = raw
+        .chunks_exact(entry as usize)
+        .map(|c| PollFd {
+            fd: i32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+            events: i16::from_le_bytes([c[4], c[5]]),
+            revents: 0,
+        })
+        .collect();
+    let targets: Vec<Option<PollTarget>> = fds
+        .iter()
+        .map(|e| {
+            if e.fd < 0 {
+                return None;
+            }
+            scheduler::with_current(|t| match t.files.get(e.fd as u64) {
+                Some(Handle::Stdin) => Some(PollTarget::Stdin),
+                Some(Handle::Stdout | Handle::Stderr) => Some(PollTarget::Output),
+                Some(Handle::File(_)) => Some(PollTarget::File),
+                Some(Handle::Socket(id)) => Some(PollTarget::Socket(*id)),
+                Some(Handle::Stream(id)) => Some(PollTarget::Stream(*id)),
+                Some(Handle::Pipe(end)) => {
+                    let (pipe, write) = end.channel();
+                    Some(PollTarget::Pipe(pipe, write))
+                }
+                None => None,
+            })
+        })
+        .collect();
+    let deadline = if timeout < 0 { u64::MAX } else { time::ticks() + time::ms_to_ticks(timeout as u64) };
+    let ready = loop {
+        let mut ready = 0u64;
+        for (e, target) in fds.iter_mut().zip(&targets) {
+            let rev = match target {
+                Some(t) => t.revents(),
+                None if e.fd < 0 => 0,
+                None => POLLNVAL,
+            };
+            e.revents = rev & (e.events | POLLERR | POLLNVAL);
+            if e.revents != 0 {
+                ready += 1;
+            }
+        }
+        if ready > 0 || timeout == 0 || time::ticks() >= deadline || scheduler::current_interrupted() {
+            break ready;
+        }
+        let key = targets.iter().flatten().find_map(PollTarget::wait_key).unwrap_or(0);
+        scheduler::wait_on_timeout(key, deadline, || {
+            targets.iter().flatten().all(|t| t.revents() == 0)
+        });
+    };
+    let mut out = Vec::with_capacity(fds.len() * entry as usize);
+    for e in &fds {
+        out.extend_from_slice(&e.fd.to_le_bytes());
+        out.extend_from_slice(&e.events.to_le_bytes());
+        out.extend_from_slice(&e.revents.to_le_bytes());
+    }
+    copy_to_user(fds_ptr, &out)?;
+    Ok(ready)
+}
+
+// ─── WP2.2: mmap / munmap / mprotect ─────────────────────────────────────────
+
+/// WP2.2-fix: длина, выровненная до страницы, если [addr, addr + len) целиком
+/// лежит в пространстве пользователя. Без этой проверки ring 3 через общие
+/// с ядром таблицы страниц мог снять страницу кучи ядра (`munmap`), отобразить
+/// свою страницу в область ядра (`mmap` + `MAP_FIXED`) или сменить права кода
+/// ядра (`mprotect`).
+fn user_pages(addr: u64, len: u64) -> Result<u64, i64> {
+    const PAGE: u64 = 4096;
+    if len == 0 || addr & (PAGE - 1) != 0 {
+        return Err(errno::EINVAL);
+    }
+    let aligned = len.checked_add(PAGE - 1).ok_or(errno::EINVAL)? & !(PAGE - 1);
+    let end = addr.checked_add(aligned).ok_or(errno::EINVAL)?;
+    if addr < USER_MIN_ADDR || end > USER_END_ADDR {
+        return Err(errno::EINVAL);
+    }
+    Ok(aligned)
+}
+
+/// WP5.3: биты страницы для прав `prot` — (поставить, снять).
+/// `PROT_NONE` — снятый USER при сохранённом PRESENT: фрейм остаётся в учёте
+/// и освобождается `munmap`/выходом. Раньше снимался PRESENT — фрейм терялся
+/// (обход таблиц видит только присутствующие страницы), а вернуть права было
+/// нельзя. Бит NX — только если процессор его поддерживает (`paging::nx`).
+pub fn prot_bits(prot: u64) -> (u64, u64) {
+    use abi::sys::mman::*;
+    let mut set = flags::PRESENT;
+    let mut clear = 0;
+    if prot & (PROT_READ | PROT_WRITE | PROT_EXEC) != 0 {
+        set |= flags::USER;
+    } else {
+        clear |= flags::USER;
+    }
+    if prot & PROT_WRITE != 0 {
+        set |= flags::WRITABLE;
+    } else {
+        clear |= flags::WRITABLE;
+    }
+    if prot & PROT_EXEC != 0 {
+        clear |= flags::NO_EXECUTE;
+    } else {
+        set |= paging::nx();
+    }
+    (set, clear)
+}
+
+/// Снимает страницы [addr, addr + len) текущего процесса и вырезает их из VMA.
+/// WP5.7: после снятия всех страниц освобождает опустевшие таблицы PT/PD/PDPT.
+/// WP5.4: shared-файловые страницы сначала записываются обратно в файл.
+fn unmap_range(addr: u64, len: u64) {
+    // WP5.4: обратная запись shared-файловых страниц в файл ДО снятия отображения.
+    flush_shared_range(addr, len);
+    for i in 0..len / 4096 {
+        let v = addr + i * 4096;
+        scheduler::with_current(|t| {
+            if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
+                space.unmap(v);
+            }
+        });
+    }
+    // WP5.7: освобождение пустых таблиц после снятия страниц
+    scheduler::with_current(|t| {
+        if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
+            space.free_empty_tables(addr, addr + len);
+        }
+    });
+    scheduler::with_current(|t| t.vmas.carve(addr, addr + len));
+}
+
+/// WP5.4: записывает содержимое shared-файловых страниц диапазона обратно в файл.
+/// Работает вне замка планировщика для дисковых операций: сначала снимает данные
+/// через HHDM под замком, затем пишет в файл.
+fn flush_shared_range(addr: u64, len: u64) {
+    use crate::memory::phys_to_virt;
+    let page = 4096u64;
+    // Собираем страницы под замком: (путь, смещение в файле, байты страницы).
+    // Каждая страница берёт путь и смещение своей VMA — диапазон может задевать
+    // несколько отображений разных файлов.
+    let pages: Vec<(String, u64, Vec<u8>)> = scheduler::with_current(|t| {
+        let mut out = Vec::new();
+        for i in 0..len / page {
+            let v = addr + i * page;
+            let Some(vma) = t.vmas.find(v) else { continue };
+            if !vma.shared {
+                continue;
+            }
+            let Some(path) = vma.file_path.clone() else { continue };
+            let Some(space) = t.space.as_deref() else { continue };
+            let Some((phys, _)) = space.translate(v) else { continue };
+            // SAFETY: фрейм отображён в HHDM, принадлежит процессу.
+            let data = unsafe {
+                core::slice::from_raw_parts(phys_to_virt(phys) as *const u8, page as usize).to_vec()
+            };
+            out.push((path, vma.file_offset + (v - vma.start), data));
+        }
+        out
+    });
+    // Склеиваем соседние страницы одного файла и пишем их вне замка.
+    let mut i = 0;
+    while i < pages.len() {
+        let (path, offset, _) = &pages[i];
+        let mut run = pages[i].2.clone();
+        let mut j = i + 1;
+        while j < pages.len() && pages[j].0 == *path && pages[j].1 == offset + run.len() as u64 {
+            run.extend_from_slice(&pages[j].2);
+            j += 1;
+        }
+        if let Ok(mut file) = vfs::open("/", path, abi::sys::open_flags::O_RDWR) {
+            let _ = vfs::seek(&mut file, *offset as i64, 0);
+            let mut done = 0;
+            while done < run.len() {
+                match vfs::write(&mut file, &run[done..]) {
+                    Ok(0) => break,
+                    Ok(n) => done += n,
+                    Err(_) => break,
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+/// Прототип: `mmap(addr, len, prot, flags, fd, offset)`.
+/// Аргументы: rdi=addr, rsi=len, rdx=prot, r10=flags, r8=fd, r9=offset.
+fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> SysResult {
+    use abi::sys::mman::*;
+    let fd_arg = frame.r8;
+    let offset = frame.r9;
+    if len == 0 || len > 0x4000_0000 {
+        return Err(errno::EINVAL);
+    }
+    let page: u64 = 4096;
+    let aligned_len = (len + page - 1) & !(page - 1);
+
+    let is_anon = flags & MAP_ANONYMOUS != 0;
+
+    // Файловое отображение: читаем файл в страницы и запоминаем путь
+    // для обратной записи разделяемых страниц при munmap (WP5.4).
+    let (file_data, file_path): (Option<Vec<u8>>, Option<String>) = if is_anon {
+        (None, None)
+    } else {
+        let fd = fd_arg;
+        let (data, path) = with_file(fd, |f| {
+            let saved_pos = f.pos;
+            f.pos = offset;
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while buf.len() < aligned_len as usize {
+                let n = vfs::read(f, &mut tmp)?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            f.pos = saved_pos;
+            Ok((buf, f.path.clone()))
+        })?;
+        (Some(data), Some(path))
+    };
+
+    // Выбираем адрес. MAP_FIXED — только внутри пространства пользователя;
+    // подсказка вне его игнорируется (иначе addr + len в find_free переполнялся).
+    let fixed = flags & MAP_FIXED != 0 && addr != 0;
+    if fixed {
+        user_pages(addr & !(page - 1), aligned_len)?;
+    }
+    let hint = if user_pages(addr & !(page - 1), aligned_len).is_ok() { addr } else { 0 };
+    let virt = scheduler::with_current(|t| {
+        if fixed { Some(addr & !(page - 1)) } else { t.vmas.find_free(aligned_len, hint) }
+    })
+    .ok_or(errno::ENOMEM)?;
+    // WP5.3: MAP_FIXED заменяет существующее отображение (раньше — ENOMEM).
+    if fixed {
+        unmap_range(virt, aligned_len);
+    }
+
+    // Флаги страниц: отображаем с USER (промежуточные таблицы получают USER),
+    // для PROT_NONE лист затем лишается USER.
+    let (pg_set, pg_clear) = prot_bits(prot);
+    let pg_flags = pg_set | flags::USER;
+
+    // WP5.2: анонимная область без MAP_POPULATE откладывается — страницы не
+    // выделяются, #PF внутри VMA выделит обнулённый фрейм (process::handle_demand_page_fault).
+    // Файловое отображение и MAP_POPULATE заполняются сразу.
+    // WP5.4: shared-анонимная область тоже заполняется сразу: страницы должны
+    // существовать до fork, иначе потомок получит собственные кадры и записи
+    // перестанут быть общими.
+    let lazy = is_anon && flags & MAP_POPULATE == 0 && flags & MAP_SHARED == 0;
+
+    if !lazy {
+        // WP5.8: проверка лимита памяти процесса до выделения страниц.
+        if !scheduler::memory_allow((aligned_len / page) as usize) {
+            return Err(errno::ENOMEM);
+        }
+        // Отображаем страницы немедленно.
+        let mut offset_in_file = 0usize;
+        for i in 0..(aligned_len / page) {
+            let v = virt + i * page;
+            let result = scheduler::with_current(|t| {
+                let space = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).ok_or(errno::ENOMEM)?;
+                let phys = crate::memory::frame::alloc_zeroed().ok_or(errno::ENOMEM)?;
+                if let Err(_e) = space.map(v, phys, pg_flags) {
+                    crate::memory::frame::free(phys);
+                    return Err(errno::ENOMEM);
+                }
+                if pg_clear & flags::USER != 0 {
+                    space.update_flags(v, 0, flags::USER);
+                }
+                // Копируем данные файла.
+                if let Some(ref data) = file_data {
+                    let remaining = data.len().saturating_sub(offset_in_file);
+                    let n = remaining.min(page as usize);
+                    if n > 0 {
+                        // SAFETY: phys отображён через HHDM.
+                        unsafe {
+                            let dst = crate::memory::phys_to_virt(phys) as *mut u8;
+                            core::ptr::copy_nonoverlapping(data[offset_in_file..].as_ptr(), dst, n);
+                        }
+                        offset_in_file += n;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                // Откат: освобождаем уже отображённые.
+                for j in 0..i {
+                    let v = virt + j * page;
+                    scheduler::with_current(|t| {
+                        if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
+                            space.unmap(v);
+                        }
+                    });
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    // Регистрируем VMA.
+    let shared = flags & MAP_SHARED != 0;
+    let vma = Vma {
+        start: virt,
+        end: virt + aligned_len,
+        prot,
+        lazy,
+        shared,
+        file_path,
+        file_offset: offset,
+    };
+    scheduler::with_current(|t| t.vmas.insert(vma));
+    Ok(virt)
+}
+
+fn sys_munmap(addr: u64, len: u64) -> SysResult {
+    // Снимаются любые отображения диапазона (в том числе вне VMA); области,
+    // задетые частично, обрезаются (WP5.3).
+    let aligned_len = user_pages(addr, len)?;
+    unmap_range(addr, aligned_len);
+    Ok(0)
+}
+
+/// WP5.4: msync(addr, len) — записывает shared-файловые страницы диапазона в файл
+/// (аналог MS_SYNC; для анонимной shared-области делать нечего).
+fn sys_msync(addr: u64, len: u64) -> SysResult {
+    let aligned_len = user_pages(addr, len)?;
+    flush_shared_range(addr, aligned_len);
+    Ok(0)
+}
+
+fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
+    let page: u64 = 4096;
+    let aligned_len = user_pages(addr, len)?;
+    let (pg_set, pg_clear) = prot_bits(prot);
+    // WP5.3: сначала весь диапазон обязан быть отображён — иначе ENOMEM без
+    // частичных изменений (раньше права менялись до первой дыры). WP5.2: для
+    // lazy-VMA достаточно наличия самой VMA — страница отобразится по #PF с
+    // правами из vma.prot, которые меняет vmas.protect ниже.
+    for i in 0..(aligned_len / page) {
+        let v = addr + i * page;
+        let mapped = scheduler::with_current(|t| t.vmas.find(v).is_some());
+        if !mapped {
+            return Err(errno::ENOMEM);
+        }
+    }
+    for i in 0..(aligned_len / page) {
+        let v = addr + i * page;
+        scheduler::with_current(|t| {
+            if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
+                space.update_flags(v, pg_set, pg_clear);
+            }
+        });
+    }
+    scheduler::with_current(|t| t.vmas.protect(addr, addr + aligned_len, prot));
+    Ok(0)
+}
+
+// ─── WP2.3: динамическая загрузка .so ────────────────────────────────────────
+
+/// `load_so(path) -> base`: загружает разделяемый объект в текущий процесс.
+/// Повторная загрузка того же пути возвращает ту же базу (как dlopen).
+fn sys_load_so(path_ptr: u64, path_len: u64) -> SysResult {
+    let path = user_string(path_ptr, path_len)?;
+    let abs = vfs::resolve(&current_cwd(), &path);
+    if let Some(base) = scheduler::with_current(|t| t.libs.iter().find(|l| l.path == abs).map(|l| l.base)) {
+        return Ok(base);
+    }
+    // Диск читаем ДО замка планировщика: with_current держит SCHED с IF=0.
+    let data = vfs::read_all("/", &abs)?;
+    let (base, start, end, pages, relocs, relro) = scheduler::with_current(|t| {
+        let space = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).ok_or(errno::EINVAL)?;
+        let lib = crate::ld::load_shared_object(&data, space, &mut t.vmas, &abs)?;
+        let summary = (lib.base, lib.start, lib.end, lib.pages, lib.relocs, lib.relro_pages);
+        t.libs.push(lib);
+        Ok::<_, i64>(summary)
+    })?;
+    crate::println!(
+        "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s)",
+        abs,
+        start,
+        end,
+        pages,
+        relocs,
+        relro
+    );
+    Ok(base)
+}
+
+/// `dlsym(base, name) -> addr`: адрес экспорта; base = 0 — поиск во всех библиотеках.
+fn sys_dlsym(handle: u64, name_ptr: u64, name_len: u64) -> SysResult {
+    let name = user_string(name_ptr, name_len)?;
+    scheduler::with_current(|t| {
+        let space = t.space.as_deref().ok_or(errno::EINVAL)?;
+        if handle != 0 && !t.libs.iter().any(|l| l.base == handle) {
+            return Err(errno::EINVAL);
+        }
+        crate::ld::dlsym(&t.libs, space, handle, &name).ok_or(errno::ESRCH)
+    })
+}
+
+// ─── WP6.6: каналы и dup2 ────────────────────────────────────────────────────
+
+/// Канал дескриптора `fd` нужного направления (без изменения счётчиков концов).
+fn pipe_of(fd: u64, write: bool) -> Result<alloc::sync::Arc<crate::pipe::Pipe>, i64> {
+    scheduler::with_current(|t| match t.files.get(fd) {
+        Some(Handle::Pipe(end)) => {
+            let (pipe, is_write) = end.channel();
+            if is_write == write { Ok(pipe) } else { Err(errno::EBADF) }
+        }
+        _ => Err(errno::EBADF),
+    })
+}
+
+/// `pipe(fds_ptr)`: создаёт канал, пишет номера (чтение, запись) как два u64.
+fn sys_pipe(out: u64) -> SysResult {
+    check_user(out, 16, true)?;
+    // Места проверяются заранее: неудачная вставка уничтожила бы конец канала
+    // под замком планировщика (Drop конца берёт тот же замок).
+    if scheduler::with_current(|t| t.files.free_slots()) < 2 {
+        return Err(errno::EMFILE);
+    }
+    let (read_end, write_end) = crate::pipe::create();
+    let (rfd, wfd) = scheduler::with_current(|t| {
+        let rfd = t.files.insert(Handle::Pipe(read_end)).expect("fd slot checked");
+        let wfd = t.files.insert(Handle::Pipe(write_end)).expect("fd slot checked");
+        (rfd, wfd)
+    });
+    let mut fds = [0u8; 16];
+    fds[..8].copy_from_slice(&rfd.to_le_bytes());
+    fds[8..].copy_from_slice(&wfd.to_le_bytes());
+    copy_to_user(out, &fds)?;
+    Ok(0)
+}
+
+/// `dup2(oldfd, newfd)`: копия дескриптора под заданным номером.
+fn sys_dup2(old: u64, new: u64) -> SysResult {
+    if new as usize >= vfs::MAX_FDS {
+        return Err(errno::EBADF);
+    }
+    if old == new {
+        return scheduler::with_current(|t| t.files.get(old).map(|_| new).ok_or(errno::EBADF));
+    }
+    // Прежний дескриптор под `new` возвращается из замка и уничтожается вне его.
+    let replaced = scheduler::with_current(|t| {
+        let handle = t.files.get(old).ok_or(errno::EBADF)?.clone();
+        t.files.set(new, handle)
+    })?;
+    if let Some(Handle::Socket(id)) = &replaced {
+        crate::net::socket::close(*id);
+    }
+    if let Some(Handle::Stream(id)) = &replaced {
+        crate::net::tcp::close(*id);
+    }
+    drop(replaced);
+    Ok(new)
+}
+
+/// `notify(text_ptr, text_len)`: показать уведомление-капсулу (WP15.8).
+/// Текст копируется из памяти пользователя (max 32 Б); ядро хранит свою копию.
+fn sys_notify(text_ptr: u64, text_len: u64) -> SysResult {
+    let text = user_string(text_ptr, text_len.min(1024))?;
+    desktop::push_notification(&text);
+    log_info!("notification: {}", text);
+    Ok(0)
+}
+
+/// WP5.6: futex_wait(addr, expected). Если *addr == expected, засыпает без опроса
+/// на ключе addr до futex_wake(addr), сигнала или kill. Возвращает 0 при успехе.
+fn sys_futex_wait(addr: u64, expected: u64) -> SysResult {
+    // Проверяем, что адрес отображён и доступен пользователю на чтение.
+    let (phys, f) = paging::translate(addr).ok_or(errno::EFAULT)?;
+    if f & flags::USER == 0 {
+        return Err(errno::EFAULT);
+    }
+    // Читаем текущее значение futex.
+    // SAFETY: адрес прошёл проверку через paging::translate (строка 975), флаг USER установлен,
+    // phys — физический кадр пользовательской страницы, отображённый через HHDM.
+    let mut value = unsafe { (phys_to_virt(phys) as *const u32).read_volatile() };
+    if u64::from(value) != expected {
+        return Err(errno::EAGAIN);
+    }
+    loop {
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        // Условие проверяется под замком планировщика — будящий берёт тот же замок,
+        // поэтому пробуждение не теряется.
+        let expected32 = expected as u32;
+        scheduler::wait_on(addr, || {
+            let (p, _) = paging::translate(addr).unwrap_or_default();
+            // SAFETY: адрес прошёл проверку через paging::translate, флаг USER установлен,
+            // phys — физический кадр пользовательской страницы через HHDM.
+            let v = unsafe { (phys_to_virt(p) as *const u32).read_volatile() };
+            v == expected32
+        });
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        // Проверяем значение ещё раз — если изменилось, условие больше не выполняется.
+        let (p, _) = paging::translate(addr).ok_or(errno::EFAULT)?;
+        // SAFETY: адрес прошёл проверку через paging::translate (строка 1000), флаг USER установлен,
+        // phys — физический кадр пользовательской страницы через HHDM.
+        value = unsafe { (phys_to_virt(p) as *const u32).read_volatile() };
+        if u64::from(value) != expected {
+            return Ok(0);
+        }
+    }
+}
+
+/// WP5.6: futex_wake(addr, n). Будит до n задач, спящих на futex по адресу addr.
+/// Возвращает число разбуженных.
+fn sys_futex_wake(addr: u64, _n: u64) -> SysResult {
+    // Проверяем, что адрес валиден.
+    let _ = paging::translate(addr).ok_or(errno::EFAULT)?;
+    Ok(scheduler::wake_on_count(addr) as u64)
+}
+
+/// WP5.6: thread_exit(). Завершает только текущий поток (задачу).
+fn sys_thread_exit() -> SysResult {
+    process::thread_exit();
+}
+
+/// WP5.8: `set_mem_limit(pages)` — лимит пользовательских страниц процесса.
+/// 0 — снять лимит. Меньше уже занятых страниц задать нельзя (`ENOMEM`).
+fn sys_set_mem_limit(pages: u64) -> SysResult {
+    scheduler::set_mem_limit(pages as usize).map(|_| 0)
+}

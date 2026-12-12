@@ -1,0 +1,1 @@
+Hello from FAT! This file was read by the COS kernel's own FAT driver over ATA PIO.

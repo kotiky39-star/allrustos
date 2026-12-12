@@ -1,0 +1,12 @@
+[package]
+name = "fat"
+description = "Собственный драйвер FAT16/FAT32 (no_std + alloc): чтение, запись, LFN, mkdir/rm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true

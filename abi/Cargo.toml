@@ -1,0 +1,12 @@
+[package]
+name = "abi"
+description = "Общий ABI: BootInfo (загрузчик -> ядро), ELF64, номера системных вызовов (ядро <-> userland)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+bench = false
+
+[lints]
+workspace = true

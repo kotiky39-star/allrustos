@@ -1,0 +1,76 @@
+[package]
+name = "userland"
+description = "Пользовательские ELF-программы COS (ring 3, int 0x80)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+test = false
+bench = false
+
+[[bin]]
+name = "hello"
+test = false
+bench = false
+
+[[bin]]
+name = "greet"
+test = false
+bench = false
+
+[[bin]]
+name = "spin"
+test = false
+bench = false
+
+[[bin]]
+name = "fault"
+test = false
+bench = false
+
+[[bin]]
+name = "filetest"
+test = false
+bench = false
+
+[[bin]]
+name = "guidemo"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+
+[[bin]]
+name = "eventdemo"
+test = false
+bench = false
+
+[[bin]]
+name = "paint"
+test = false
+bench = false
+
+[[bin]]
+name = "notes"
+test = false
+bench = false
+
+[[bin]]
+name = "sysinfo"
+test = false
+bench = false
+
+
+[[bin]]
+name = "files"
+test = false
+bench = false
+[[bin]]
+name = "settings"
+test = false
+bench = false
+
+[lints]
+workspace = true

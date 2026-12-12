@@ -1,0 +1,364 @@
+//! Ядро COS.
+#![no_std]
+#![no_main]
+// WP3.2: 5-байтовый NOP на входе патчабельных функций (live patching).
+#![feature(patchable_function_entry)]
+extern crate alloc;
+
+mod acpi;
+mod arch;
+mod ata;
+mod ahci;
+mod clipboard;
+mod compositor;
+mod console;
+mod crashdump;
+mod desktop;
+mod window;
+mod font;
+mod framebuffer;
+mod gfx;
+mod icons;
+mod deskicons;
+mod input;
+mod theme;
+mod interrupts;
+mod kallsyms;
+mod ktest;
+mod keyboard;
+mod ld;
+mod livepatch;
+mod lkm;
+mod memory;
+mod mouse;
+mod net;
+mod nvme;
+mod panic;
+mod pipe;
+mod process;
+mod rtc;
+mod scheduler;
+mod serial;
+mod shell;
+mod signal;
+mod smp;
+mod sysinfo;
+mod status;
+mod sync;
+mod syscall;
+mod time;
+mod tlb;
+mod tty;
+mod vfs;
+mod vma;
+mod virtio;
+mod volatile;
+
+use abi::boot::{BOOT_INFO_MAGIC, BootInfo, HHDM_BASE};
+use arch::cpu::{self, Feature};
+use arch::pci;
+use sync::{Once, StaticCell};
+
+/// Размер стека загрузки (становится стеком задачи idle).
+const BOOT_STACK_SIZE: usize = 128 * 1024;
+
+#[repr(C, align(16))]
+struct BootStack([u8; BOOT_STACK_SIZE]);
+
+static BOOT_STACK: StaticCell<BootStack> = StaticCell::new(BootStack([0; BOOT_STACK_SIZE]));
+static BOOT_INFO: Once<BootInfo> = Once::new();
+
+/// Копия BootInfo, переданной загрузчиком.
+pub fn boot_info() -> &'static BootInfo {
+    BOOT_INFO.get().expect("boot info is not initialised")
+}
+
+/// Точка входа: загрузчик прыгает сюда с `rdi` = физический адрес BootInfo.
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".text.boot")]
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!(
+        "cli",
+        "cld",
+        "lea rsp, [rip + {stack} + {size}]",
+        "xor ebp, ebp",
+        "call {main}",
+        "2:",
+        "hlt",
+        "jmp 2b",
+        stack = sym BOOT_STACK,
+        size = const BOOT_STACK_SIZE,
+        main = sym kernel_main,
+    )
+}
+
+fn cpu_brand() -> ([u8; 48], usize) {
+    let brand = cpu::brand().unwrap_or([b' '; 48]);
+    let len = brand.iter().rposition(|&b| b != 0 && b != b' ').map(|p| p + 1).unwrap_or(0);
+    (brand, len)
+}
+
+extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
+    serial::init();
+    serial_println!("\n[cos] kernel entry, BootInfo at phys {:#x}", boot_info_phys);
+
+    // SAFETY: загрузчик передаёт физический адрес BootInfo в EfiLoaderData;
+    // его таблицы страниц отображают всю физическую память в HHDM.
+    let raw = unsafe { core::ptr::read((HHDM_BASE + boot_info_phys) as *const BootInfo) };
+    if raw.magic != BOOT_INFO_MAGIC {
+        serial_println!("[cos] invalid BootInfo magic {:#x}, halting", raw.magic);
+        cpu::halt_forever();
+    }
+
+    let info = BOOT_INFO.call_once(|| raw);
+    let fb_present = framebuffer::init(&info.framebuffer);
+    // WP1.1e: самотест замков ДО первого потребителя (frame::init берёт FRAMES).
+    // Вывод только в serial: консоль ещё не инициализирована.
+    match sync::self_test() {
+        Ok(msg) => crate::serial_println!("[ OK ] sync: {}", msg),
+        Err(e) => crate::serial_println!("[WARN] sync self-test failed: {}", e),
+    }
+    // Куча должна быть готова до аллокации offscreen-поверхности консоли.
+    memory::init(info);
+    // WP5.1: инициализация счётчиков ссылок на фреймы (COW fork, MAP_SHARED).
+    memory::frame::init_refcounts();
+    // Самотест каркаса окон: ДО console::init, потому что self_test clear-ит
+    // реестр, а console::init регистрирует в нём окно консоли. Вывод идёт
+    // только в serial (консоль ещё не инициализирована) — для самотеста приемлемо.
+    match window::self_test() {
+        Ok(msg) => crate::serial_println!("[ OK ] window: {}", msg),
+        Err(e) => crate::serial_println!("[WARN] window self-test failed: {}", e),
+    }
+    match input::self_test() {
+        Ok(msg) => crate::serial_println!("[ OK ] input: {}", msg),
+        Err(e) => crate::serial_println!("[WARN] input self-test failed: {}", e),
+    }
+
+    let graphics = fb_present && console::init();
+
+    println!("\x1b[1;36mCOS\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
+    println!();
+
+    if graphics {
+        log_ok!(
+            "Framebuffer {}x{} stride {} {} at {:#x}, console {}x{} (8x16 font)",
+            info.framebuffer.width,
+            info.framebuffer.height,
+            info.framebuffer.stride,
+            if info.framebuffer.pixel_format == abi::boot::PIXEL_FORMAT_BGR { "BGR" } else { "RGB" },
+            info.framebuffer.base,
+            console::size().0,
+            console::size().1
+        );
+    } else {
+        log_warn!("No usable framebuffer, serial console only");
+    }
+
+    log_ok!("Serial COM1 115200 8N1 (mirror of the console)");
+    arch::gdt::init();
+    log_ok!("GDT: kernel/user code+data, TSS with IST stacks (#DF, NMI, #MC)");
+    arch::percpu::init();
+    log_ok!("Per-CPU storage through GS base (swapgs on ring transitions)");
+    arch::idt::init();
+    log_ok!("IDT: 256 vectors, 32 CPU exception handlers, int 0x80 gate DPL3");
+
+    cpu::init_features();
+    let (brand, brand_len) = cpu_brand();
+    log_ok!(
+        "CPU: {} {} | NX {} SMEP {} SMAP {} PGE {} APIC {}",
+        core::str::from_utf8(&cpu::vendor()).unwrap_or("?"),
+        core::str::from_utf8(&brand[..brand_len]).unwrap_or("?").trim(),
+        cpu::has(Feature::Nx),
+        cpu::has(Feature::Smep),
+        cpu::has(Feature::Smap),
+        cpu::has(Feature::Pge),
+        cpu::has(Feature::Apic)
+    );
+
+    // WP10.1: SMAP проверяется до планировщика (проба меняет CR3 на время теста).
+    match memory::paging::smap_self_test() {
+        Ok(msg) => log_ok!("{}", msg),
+        Err(e) => log_warn!("{}", e),
+    }
+
+    let frames = memory::frame::stats();
+    log_ok!(
+        "Physical memory: {} MiB usable, {} MiB free (bitmap frame allocator)",
+        frames.usable * 4 / 1024,
+        frames.free * 4 / 1024
+    );
+    log_ok!(
+        "Paging: own PML4 at {:#x}, HHDM {:#x} ({} GiB), kernel W^X, guard-paged stacks",
+        memory::paging::kernel_pml4(),
+        HHDM_BASE,
+        info.hhdm_size >> 30
+    );
+
+    // WP4.8: таблица символов для бэктрейсов (встроена tools/kallsyms.py).
+    match kallsyms::init() {
+        Ok((count, bytes)) => log_ok!("kallsyms: {} symbols, {} KiB (names in backtraces)", count, bytes / 1024),
+        Err(e) => log_warn!("kallsyms: {}", e),
+    }
+    match memory::heap::self_test() {
+        Ok(()) => {
+            let heap = memory::heap::stats();
+            log_ok!(
+                "Heap: bump arena {} KiB used -> free-list at {:#x}, {} KiB mapped (aligned alloc + realloc self-test passed)",
+                heap.bump_used / 1024,
+                memory::heap::HEAP_START,
+                heap.mapped / 1024
+            );
+        }
+        Err(e) => panic!("heap self-test failed: {}", e),
+    }
+
+    // Самотест графического слоя: куча инициализирована (heap::self_test выше),
+    // Surface аллоцируется через Vec.
+    match gfx::self_test() {
+        Ok(msg) => log_ok!("gfx: {}", msg),
+        Err(e) => log_warn!("gfx self-test failed: {}", e),
+    }
+    match gfx::rounded_self_test() {
+        Ok(msg) => log_ok!("gfx rounded: {}", msg),
+        Err(e) => log_warn!("gfx rounded self-test failed: {}", e),
+    }
+    // WP15.3: маска тени (blur по сырым покрытиям + смешивание).
+    match gfx::shadow_self_test() {
+        Ok(msg) => log_ok!("gfx shadow: {}", msg),
+        Err(e) => log_warn!("gfx shadow self-test failed: {}", e),
+    }
+    match theme::self_test() {
+        Ok(msg) => log_ok!("theme: {}", msg),
+        Err(e) => log_warn!("theme self-test failed: {}", e),
+    }
+
+    match acpi::init(info.rsdp_addr) {
+        Some(a) => log_ok!(
+            "ACPI rev {}: OEM '{}', {} tables, {} CPU(s), S5 {}",
+            a.revision,
+            core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
+            a.table_count,
+            a.cpu_count,
+            if a.s5_found { "found" } else { "missing" }
+        ),
+        None => log_warn!("ACPI tables not found"),
+    }
+
+    interrupts::init(time::HZ as u32);
+    match interrupts::msi::self_test() {
+        Ok(msg) => log_ok!("{}", msg),
+        Err(e) => log_warn!("msi self-test failed: {}", e),
+    }
+    match keyboard::init() {
+        Ok(state) => log_ok!("PS/2 keyboard on IRQ1: {}", state),
+        Err(e) => log_warn!("PS/2 keyboard: {}", e),
+    }
+    serial::enable_rx_interrupts();
+    interrupts::unmask_irq(interrupts::IRQ_COM1);
+
+    let now = rtc::now();
+    log_ok!(
+        "RTC: {:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        now.year,
+        now.month,
+        now.day,
+        now.hour,
+        now.minute,
+        now.second
+    );
+
+    pci::init();
+    match pci::self_test() {
+        Ok(msg) => log_ok!("{}", msg),
+        Err(e) => log_warn!("{}", e),
+    }
+
+    // WP1.4: E1000 (PCI 0x02/0x00) — сеть QEMU user-mode (10.0.2.15/24).
+    if net::init() {
+        log_ok!(
+            "e1000: MAC {} link {}, RX {}",
+            net::mac_str(&net::mac()),
+            if net::e1000::link_up() { "up" } else { "down" },
+            if net::e1000::irq_enabled() { "on IRQ" } else { "polled" }
+        );
+    } else {
+        log_warn!("network: E1000 not found");
+    }
+
+    match vfs::init() {
+        Ok((disk, volume)) => {
+            log_info!("Storage: {}", disk);
+            log_ok!("Mounted {}", volume);
+        }
+        Err(e) => log_warn!("File system unavailable: {}", e),
+    }
+    // WP3.3: резерв файла дампа и LBA его секторов (до любой возможной паники задач).
+    match crashdump::init() {
+        Ok(msg) => log_ok!("{}", msg),
+        Err(e) => log_warn!("{}", e),
+    }
+
+    scheduler::init();
+    log_ok!("Scheduler: preemptive round-robin (30 ms slices at {} Hz)", time::HZ);
+
+    // Запускаем композитор (он перехватит фреймбуфер и нарисует обои + панель задач + курсор)
+    compositor::start();
+    input::start();
+deskicons::start();
+
+    // Запускаем оболочку и статусную строку
+    let shell = scheduler::spawn_kernel("shell", shell::shell_main, 0).expect("cannot start the shell");
+    // WP0.4-fix: сироты усыновляются реальной оболочкой, а не задачей с PID 1.
+    process::set_shell_pid(shell);
+    let status = scheduler::spawn_kernel("statusd", status::statusd, 0).expect("cannot start statusd");
+    log_ok!("Shell started (pid {}), statusd started (pid {})", shell, status);
+    if net::is_ready() {
+        let netd = scheduler::spawn_kernel("netd", net::netd, 0).expect("cannot start netd");
+        log_ok!("netd started (pid {})", netd);
+    }
+
+    log_ok!("System calls: int 0x80 ({} calls), user programs run in ring 3", abi::sys::SYSCALL_COUNT);
+    // WP3.1: область модулей ядра (PD создаётся здесь и общая для всех слотов).
+    match lkm::init() {
+        Ok((region, slots, exports)) => {
+            log_ok!("LKM: module region {:#x}, {} slots x 2 MiB, {} kernel exports", region, slots, exports)
+        }
+        Err(e) => log_warn!("LKM: {}", e),
+    }
+
+    cpu::enable_interrupts();
+match interrupts::self_test_ipi() {
+        true => log_ok!("IPI self-test: OK (fixed IPI via ICR 0x300/0x310 to BSP, vector {:#x})", interrupts::VECTOR_IPI),
+        false => log_warn!("IPI self-test failed or LAPIC unavailable"),
+    }
+
+    smp::init();
+    // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
+    let mut apic_ids = [0u32; 32];
+    let cpu_n = smp::apic_ids(&mut apic_ids);
+    let moved = interrupts::apic::ioapic_distribute(&apic_ids[..cpu_n]);
+    if moved > 0 {
+        log_ok!("IOAPIC: {} ISA IRQs distributed across {} CPUs", moved, cpu_n);
+    }
+    // WP1.1f-b: когерентность TLB проверяется ПОСЛЕ запуска AP.
+    match tlb::self_test() {
+        Ok(msg) => log_ok!("{}", msg),
+        Err(e) => log_warn!("tlb self-test failed: {}", e),
+    }
+    // WP1.1f-c: доставка reschedule-IPI на прикладной CPU.
+    if smp::self_test_resched() {
+        log_ok!("reschedule IPI: AP ack OK (vector {:#x})", interrupts::VECTOR_RESCHED);
+    } else {
+        log_warn!("reschedule IPI: no AP ack");
+    }
+    match tlb::self_test_sync() {
+        Ok(msg) => log_ok!("{}", msg),
+        Err(e) => log_warn!("tlb sync self-test failed: {}", e),
+    }
+    // Задача idle: отдаёт процессор готовым задачам, иначе спим до прерывания.
+    loop {
+        scheduler::schedule();
+        cpu::enable_and_hlt();
+    }
+}

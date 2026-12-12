@@ -1,0 +1,18 @@
+[package]
+name = "uefi-stub"
+description = "UEFI-загрузчик COS: GOP, карта памяти, чтение kernel.elf, таблицы страниц, ExitBootServices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "uefi-stub"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+
+[lints]
+workspace = true

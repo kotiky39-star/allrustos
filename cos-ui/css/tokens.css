@@ -1,0 +1,166 @@
+/* СГЕНЕРИРОВАНО tools/build.py из tokens.json — не редактировать руками. */
+:root {
+  --r-xs: 5px; --r-sm: 8px; --r-md: 10px; --r-lg: 12px; --r-xl: 14px; --r-pill: 999px;
+  --grid: 4px;
+  --s-title-bar: 40px;
+  --s-caption-button: 24px;
+  --s-caption-group: 28px;
+  --s-island: 48px;
+  --s-island-radius: 14px;
+  --s-island-gap: 12px;
+  --s-edge-margin: 16px;
+  --s-puck: 56px;
+  --s-task-tile: 44px;
+  --s-task-tile-height: 40px;
+  --s-window-radius: 12px;
+  --s-panel-radius: 14px;
+  --s-control: 32px;
+  --s-control-sm: 24px;
+  --s-control-lg: 40px;
+  --s-field: 32px;
+  --s-row: 32px;
+  --s-row-lg: 40px;
+  --s-menu-item: 32px;
+  --s-menu-width: 240px;
+  --s-switch-w: 40px;
+  --s-switch-h: 22px;
+  --s-switch-knob: 16px;
+  --s-slider-track: 4px;
+  --s-slider-thumb: 16px;
+  --s-checkbox: 18px;
+  --s-radio: 18px;
+  --s-segment-h: 32px;
+  --s-icon: 20px;
+  --s-icon-lg: 24px;
+  --s-icon-sm: 16px;
+  --s-scrollbar: 12px;
+  --s-scrollbar-thumb: 8px;
+  --s-ray-w: 44px;
+  --s-ray-h: 3px;
+  --s-launcher-tile: 120px;
+  --s-launcher-tile-h: 100px;
+  --s-tooltip-pad: 8px;
+}
+
+[data-theme="dark"] {
+  --bg: #0B0D14;
+  --surface: #141722;
+  --elevated: #1C2030;
+  --raised: #262B3D;
+  --border: #2A3044;
+  --border-strong: #676F8A;
+  --text: #E8EAF2;
+  --text-muted: #B4BACB;
+  --text-faint: #99A1B6;
+  --danger: #FF6B6B;
+  --success: #5BD98A;
+  --warning: #E8B84B;
+  --shadow-color: #000000;
+  --slab-shadow: #05060A;
+  --slab-edge: #39415A;
+  --draft-line: #1B2133;
+  --wallpaper: linear-gradient(180deg, #0B0D14 0%, #141A2C 55%, #0B0D14 100%);
+  --wallpaper-dot: rgba(255, 255, 255, 0.065);
+  --shadow-sm: 0px 2px 8px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0px 8px 24px rgba(0, 0, 0, 0.42);
+  --shadow-lg: 0px 18px 48px rgba(0, 0, 0, 0.55);
+}
+
+[data-theme="light"] {
+  --bg: #EEF1F6;
+  --surface: #FFFFFF;
+  --elevated: #FFFFFF;
+  --raised: #F1F4F9;
+  --border: #D7DDE8;
+  --border-strong: #828BA0;
+  --text: #12161F;
+  --text-muted: #4E5668;
+  --text-faint: #666E80;
+  --danger: #C0392B;
+  --success: #1B6E42;
+  --warning: #8A5A00;
+  --shadow-color: #1B2130;
+  --slab-shadow: #B9C2D4;
+  --slab-edge: #FFFFFF;
+  --draft-line: #D3DBE8;
+  --wallpaper: linear-gradient(180deg, #F7F9FD 0%, #E3E9F5 55%, #F7F9FD 100%);
+  --wallpaper-dot: rgba(11, 13, 20, 0.09);
+  --shadow-sm: 0px 2px 8px rgba(27, 33, 48, 0.1);
+  --shadow-md: 0px 8px 24px rgba(27, 33, 48, 0.13);
+  --shadow-lg: 0px 18px 48px rgba(27, 33, 48, 0.17);
+}
+
+[data-theme="light"][data-accent="aurora"] {
+  --accent: #0B8570;
+  --accent-hover: #096B5A;
+  --accent-on: #FFFFFF;
+  --accent-wash: rgba(11, 133, 112, 0.16);
+  --accent-wash-strong: rgba(11, 133, 112, 0.28);
+}
+
+[data-theme="dark"][data-accent="aurora"] {
+  --accent: #4FD1B5;
+  --accent-hover: #7BE3CD;
+  --accent-on: #06231E;
+  --accent-wash: rgba(79, 209, 181, 0.16);
+  --accent-wash-strong: rgba(79, 209, 181, 0.28);
+}
+
+[data-theme="light"][data-accent="ochre"] {
+  --accent: #8A5A00;
+  --accent-hover: #6E4700;
+  --accent-on: #FFFFFF;
+  --accent-wash: rgba(138, 90, 0, 0.16);
+  --accent-wash-strong: rgba(138, 90, 0, 0.28);
+}
+
+[data-theme="dark"][data-accent="ochre"] {
+  --accent: #E2A33C;
+  --accent-hover: #F0BC68;
+  --accent-on: #241703;
+  --accent-wash: rgba(226, 163, 60, 0.16);
+  --accent-wash-strong: rgba(226, 163, 60, 0.28);
+}
+
+[data-theme="light"][data-accent="indigo"] {
+  --accent: #3F4FB0;
+  --accent-hover: #32409A;
+  --accent-on: #FFFFFF;
+  --accent-wash: rgba(63, 79, 176, 0.16);
+  --accent-wash-strong: rgba(63, 79, 176, 0.28);
+}
+
+[data-theme="dark"][data-accent="indigo"] {
+  --accent: #9AA8FF;
+  --accent-hover: #B7C1FF;
+  --accent-on: #12173A;
+  --accent-wash: rgba(154, 168, 255, 0.16);
+  --accent-wash-strong: rgba(154, 168, 255, 0.28);
+}
+
+[data-theme="light"][data-accent="magenta"] {
+  --accent: #A62A6B;
+  --accent-hover: #8C2259;
+  --accent-on: #FFFFFF;
+  --accent-wash: rgba(166, 42, 107, 0.16);
+  --accent-wash-strong: rgba(166, 42, 107, 0.28);
+}
+
+[data-theme="dark"][data-accent="magenta"] {
+  --accent: #F07FBE;
+  --accent-hover: #F7A3D0;
+  --accent-on: #33101F;
+  --accent-wash: rgba(240, 127, 190, 0.16);
+  --accent-wash-strong: rgba(240, 127, 190, 0.28);
+}
+
+:root {
+  --font-ui: "Onest", "Noto Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Noto Sans Mono", ui-monospace, monospace;
+  --fs-ui: 16px; --lh-ui: 24px;
+  --fs-sm: 12px; --lh-sm: 16px;
+  --fs-lg: 20px; --lh-lg: 28px;
+  --fs-mono: 8px; --lh-mono: 16px;
+  --dur-state: 120ms; --dur-enter: 180ms; --dur-exit: 90ms;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+}

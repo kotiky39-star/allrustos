@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark" data-accent="aurora">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COS — дизайн-система</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/cos.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-apps" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.3"/></symbol>
+<symbol id="i-search" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.8" cy="8.8" r="5.2"/><path d="M12.7 12.7 17 17"/></symbol>
+<symbol id="i-settings" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3"/><path d="M10 2.4v2.2M10 15.4v2.2M2.4 10h2.2M15.4 10h2.2M4.6 4.6 6.1 6.1M13.9 13.9l1.5 1.5M15.4 4.6 13.9 6.1M6.1 13.9l-1.5 1.5"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M6 8.2l2.4 2.3L6 12.8"/><path d="M10.8 12.8h3.6"/></symbol>
+<symbol id="i-notes" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 2.6h6l4 4v10.8H5.4z"/><path d="M11.4 2.6v4h4"/><path d="M8 11h4.4M8 14h3"/></symbol>
+<symbol id="i-brush" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 9.6 14.7 4.5a1.6 1.6 0 0 1 2.3 2.3l-5.1 5.1"/><path d="M9.6 9.6 6.2 13l1 1 3.4-3.4"/><path d="M6.2 14c-1.1.3-1.8 1.3-2.2 3.2 1.9-.4 2.9-1.1 3.2-2.2"/></symbol>
+<symbol id="i-files" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.4h4.9l1.6 2h8.3v7.6a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 14.6a8 8 0 1 1 13.6 0"/><path d="M10 13.2 13.2 8.4"/><circle cx="10" cy="13.2" r="1.1"/></symbol>
+<symbol id="i-bell" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.9a4.6 4.6 0 0 0-4.6 4.6c0 3.6-1.4 4.8-1.4 4.8h12s-1.4-1.2-1.4-4.8A4.6 4.6 0 0 0 10 2.9z"/><path d="M8.4 15.3a1.8 1.8 0 0 0 3.2 0"/></symbol>
+<symbol id="i-wifi" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.9 8.3a11 11 0 0 1 14.2 0"/><path d="M5.5 11.3a7 7 0 0 1 9 0"/><path d="M8.1 14.3a2.9 2.9 0 0 1 3.8 0"/><circle cx="10" cy="16.7" r="0.85"/></symbol>
+<symbol id="i-bluetooth" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7.2 13 12.8 10 16V4l3 3.2-6 5.6"/></symbol>
+<symbol id="i-volume" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l4-3.4v10.8L7 12H4z"/><path d="M13.8 7.7a4.1 4.1 0 0 1 0 4.6"/><path d="M16 5.6a7.5 7.5 0 0 1 0 8.8"/></symbol>
+<symbol id="i-battery" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="6" width="12.8" height="8" rx="1.8"/><path d="M17.4 9.2v1.6"/><path d="M5.2 8.4v3.2"/></symbol>
+<symbol id="i-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 12.6A7 7 0 0 1 7.4 3.9a7 7 0 1 0 8.8 8.7z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3.8"/><path d="M10 2.3v1.8M10 15.9v1.8M2.3 10h1.8M15.9 10h1.8M4.6 4.6l1.3 1.3M14.1 14.1l1.3 1.3M15.4 4.6l-1.3 1.3M5.9 14.1l-1.3 1.3"/></symbol>
+<symbol id="i-power" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v6.4"/><path d="M5.7 5.9a7 7 0 1 0 8.6 0"/></symbol>
+<symbol id="i-restart" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.1 10a6.1 6.1 0 1 1-2-4.5"/><path d="M16.5 3.4v3.4h-3.4"/></symbol>
+<symbol id="i-user" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="3.2"/><path d="M4.3 17c0-3.2 2.6-5 5.7-5s5.7 1.8 5.7 5"/></symbol>
+<symbol id="i-network" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M2.6 10h14.8"/><ellipse cx="10" cy="10" rx="3.2" ry="7.4"/></symbol>
+<symbol id="i-display" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.8" width="15" height="9.4" rx="2"/><path d="M7 17h6"/><path d="M10 13.2V17"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5.4" width="16" height="9.2" rx="2"/><path d="M5.6 9h.01M8.3 9h.01M11 9h.01M13.7 9h.01M15.6 9h.01M6.2 11.8h7.6"/></symbol>
+<symbol id="i-mouse" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.8" width="8" height="14.4" rx="4"/><path d="M10 6v3"/></symbol>
+<symbol id="i-lock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.6" y="9" width="10.8" height="8" rx="2"/><path d="M7.4 9V6.6a2.6 2.6 0 0 1 5.2 0V9"/></symbol>
+<symbol id="i-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10.4 8 13.9l7.4-8"/></symbol>
+<symbol id="i-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.8 4.6 13.4 10l-5.6 5.4"/></symbol>
+<symbol id="i-close" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/></symbol>
+<symbol id="i-plus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.6v10.8M4.6 10h10.8"/></symbol>
+<symbol id="i-minus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10h10.8"/></symbol>
+<symbol id="i-clock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 5.8V10l3.1 2"/></symbol>
+<symbol id="i-camera" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.4h3.3L7.7 5.2h4.6l1.4 2.2H17v9H3z"/><circle cx="10" cy="11.9" r="3.1"/></symbol>
+<symbol id="i-trash" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12"/><path d="M6.6 6V4.4h6.8V6"/><path d="M5.6 6l.9 11h7l.9-11"/><path d="M8.6 9v5M11.4 9v5"/></symbol>
+<symbol id="i-info" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 9.2v4.6"/><path d="M10 6.3h.01"/></symbol>
+<symbol id="i-window" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="3.6" width="14.8" height="12.8" rx="2"/><path d="M2.6 8.2h14.8"/><path d="M6 6h.01M8.4 6h.01"/></symbol>
+<symbol id="i-disk" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="15" height="12" rx="2"/><circle cx="10" cy="10" r="3.3"/><path d="M10 6.7V10l2.3 1.5"/></symbol>
+<symbol id="i-folder" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 5.6h5.1l1.6 2h8.1v8.8a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-paste" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.4 4.2H5.2A1.6 1.6 0 0 0 3.6 5.8v10.6a1.6 1.6 0 0 0 1.6 1.6h9.6a1.6 1.6 0 0 0 1.6-1.6V5.8a1.6 1.6 0 0 0-1.6-1.6h-2.2"/><rect x="7.4" y="2.6" width="5.2" height="3.2" rx="1"/></symbol>
+</svg>
+<main class="page">
+
+<h1 class="page__h1">COS — дизайн-система</h1>
+<p class="page__lead">Визуальный язык и экраны небольшой ОС на Rust с собственным программным композитором. Всё — исполняемая спецификация: экраны в HTML/CSS без внешних библиотек, токены в JSON, иконки в SVG. Выбрана концепция «Орбита-2»: острова вместо панели задач, луч фокуса на верхней кромке окна, круглый регулятор в углу.</p>
+
+<div class="comp__states" style="grid-template-columns:repeat(2, 1fr); margin-bottom:40px;">
+  <div class="comp__cell" style="padding:0; overflow:hidden; border-radius:12px;">
+    <img src="shots/screens-01.png" alt="Рабочий стол COS" style="width:100%; display:block;">
+  </div>
+  <div class="comp__cell" style="padding:0; overflow:hidden; border-radius:12px;">
+    <img src="shots/screens-06.png" alt="Настройки COS" style="width:100%; display:block;">
+  </div>
+</div>
+
+<h2 class="page__h2">Что внутри</h2>
+<div class="comp__states" style="grid-template-columns:repeat(2, 1fr);">
+  <div class="comp__cell" style="grid-column: span 2; flex-direction:row; align-items:center; gap:16px; min-height:0;">
+    <div style="flex:1 1 auto;">
+      <div class="comp__name" style="margin:0;">Экраны выбранной концепции</div>
+      <div class="comp__note" style="margin:4px 0 0;">8 экранов 1024×768: рабочий стол, лаунчер, быстрые настройки, файловый менеджер, консоль, настройки, уведомления, аварийный экран ядра. Тёмная и светлая темы.</div>
+    </div>
+    <a class="btn btn--primary" href="screens.html">Тёмная тема</a>
+    <a class="btn" href="screens-light.html">Светлая тема</a>
+  </div>
+
+  <div class="comp__cell" style="flex-direction:row; align-items:center; gap:16px; min-height:0;">
+    <div style="flex:1 1 auto;">
+      <div class="comp__name" style="margin:0;">Четыре концепции</div>
+      <div class="comp__note" style="margin:4px 0 0;">«Орбита-2», «Край», «Чертёж», «Плита» — с обоснованием.</div>
+    </div>
+    <a class="btn" href="concepts.html">Открыть</a>
+  </div>
+
+  <div class="comp__cell" style="flex-direction:row; align-items:center; gap:16px; min-height:0;">
+    <div style="flex:1 1 auto;">
+      <div class="comp__name" style="margin:0;">Компоненты</div>
+      <div class="comp__note" style="margin:4px 0 0;">15 компонентов × 5 состояний.</div>
+    </div>
+    <a class="btn" href="components.html">Открыть</a>
+  </div>
+
+  <div class="comp__cell" style="flex-direction:row; align-items:center; gap:16px; min-height:0;">
+    <div style="flex:1 1 auto;">
+      <div class="comp__name" style="margin:0;">Иконки</div>
+      <div class="comp__note" style="margin:4px 0 0;">36 линейных глифов в сетке 20×20, SVG.</div>
+    </div>
+    <a class="btn" href="icons.html">Открыть</a>
+  </div>
+
+  <div class="comp__cell" style="flex-direction:row; align-items:center; gap:16px; min-height:0;">
+    <div style="flex:1 1 auto;">
+      <div class="comp__name" style="margin:0;">Спецификация</div>
+      <div class="comp__note" style="margin:4px 0 0;">Размеры в целых пикселях, измеренный контраст, отличия от Win11, macOS и GNOME.</div>
+    </div>
+    <a class="btn" href="README.md">README</a>
+  </div>
+</div>
+
+</main>
+</body>
+</html>

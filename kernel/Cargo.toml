@@ -1,0 +1,19 @@
+[package]
+name = "kernel"
+description = "Ядро COS: x86_64, higher-half, вытесняющий планировщик, ring 3, FAT на ATA PIO"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kernel"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+fat = { path = "../fat" }
+
+[lints]
+workspace = true

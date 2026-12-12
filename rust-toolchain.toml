@@ -1,0 +1,7 @@
+# Точная версия компилятора: custom target JSON ядра зависит от формата
+# target-spec конкретного nightly (data-layout, rustc-abi, target-pointer-width).
+[toolchain]
+channel = "nightly-2026-11-14"
+components = ["rust-src", "llvm-tools"]
+targets = ["x86_64-unknown-uefi", "x86_64-unknown-none"]
+profile = "minimal"

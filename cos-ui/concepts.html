@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark" data-accent="aurora">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COS — четыре концепции</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/cos.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-apps" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.3"/></symbol>
+<symbol id="i-search" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.8" cy="8.8" r="5.2"/><path d="M12.7 12.7 17 17"/></symbol>
+<symbol id="i-settings" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3"/><path d="M10 2.4v2.2M10 15.4v2.2M2.4 10h2.2M15.4 10h2.2M4.6 4.6 6.1 6.1M13.9 13.9l1.5 1.5M15.4 4.6 13.9 6.1M6.1 13.9l-1.5 1.5"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M6 8.2l2.4 2.3L6 12.8"/><path d="M10.8 12.8h3.6"/></symbol>
+<symbol id="i-notes" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 2.6h6l4 4v10.8H5.4z"/><path d="M11.4 2.6v4h4"/><path d="M8 11h4.4M8 14h3"/></symbol>
+<symbol id="i-brush" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 9.6 14.7 4.5a1.6 1.6 0 0 1 2.3 2.3l-5.1 5.1"/><path d="M9.6 9.6 6.2 13l1 1 3.4-3.4"/><path d="M6.2 14c-1.1.3-1.8 1.3-2.2 3.2 1.9-.4 2.9-1.1 3.2-2.2"/></symbol>
+<symbol id="i-files" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.4h4.9l1.6 2h8.3v7.6a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 14.6a8 8 0 1 1 13.6 0"/><path d="M10 13.2 13.2 8.4"/><circle cx="10" cy="13.2" r="1.1"/></symbol>
+<symbol id="i-bell" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.9a4.6 4.6 0 0 0-4.6 4.6c0 3.6-1.4 4.8-1.4 4.8h12s-1.4-1.2-1.4-4.8A4.6 4.6 0 0 0 10 2.9z"/><path d="M8.4 15.3a1.8 1.8 0 0 0 3.2 0"/></symbol>
+<symbol id="i-wifi" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.9 8.3a11 11 0 0 1 14.2 0"/><path d="M5.5 11.3a7 7 0 0 1 9 0"/><path d="M8.1 14.3a2.9 2.9 0 0 1 3.8 0"/><circle cx="10" cy="16.7" r="0.85"/></symbol>
+<symbol id="i-bluetooth" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7.2 13 12.8 10 16V4l3 3.2-6 5.6"/></symbol>
+<symbol id="i-volume" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l4-3.4v10.8L7 12H4z"/><path d="M13.8 7.7a4.1 4.1 0 0 1 0 4.6"/><path d="M16 5.6a7.5 7.5 0 0 1 0 8.8"/></symbol>
+<symbol id="i-battery" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="6" width="12.8" height="8" rx="1.8"/><path d="M17.4 9.2v1.6"/><path d="M5.2 8.4v3.2"/></symbol>
+<symbol id="i-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 12.6A7 7 0 0 1 7.4 3.9a7 7 0 1 0 8.8 8.7z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3.8"/><path d="M10 2.3v1.8M10 15.9v1.8M2.3 10h1.8M15.9 10h1.8M4.6 4.6l1.3 1.3M14.1 14.1l1.3 1.3M15.4 4.6l-1.3 1.3M5.9 14.1l-1.3 1.3"/></symbol>
+<symbol id="i-power" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v6.4"/><path d="M5.7 5.9a7 7 0 1 0 8.6 0"/></symbol>
+<symbol id="i-restart" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.1 10a6.1 6.1 0 1 1-2-4.5"/><path d="M16.5 3.4v3.4h-3.4"/></symbol>
+<symbol id="i-user" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="3.2"/><path d="M4.3 17c0-3.2 2.6-5 5.7-5s5.7 1.8 5.7 5"/></symbol>
+<symbol id="i-network" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M2.6 10h14.8"/><ellipse cx="10" cy="10" rx="3.2" ry="7.4"/></symbol>
+<symbol id="i-display" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.8" width="15" height="9.4" rx="2"/><path d="M7 17h6"/><path d="M10 13.2V17"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5.4" width="16" height="9.2" rx="2"/><path d="M5.6 9h.01M8.3 9h.01M11 9h.01M13.7 9h.01M15.6 9h.01M6.2 11.8h7.6"/></symbol>
+<symbol id="i-mouse" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.8" width="8" height="14.4" rx="4"/><path d="M10 6v3"/></symbol>
+<symbol id="i-lock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.6" y="9" width="10.8" height="8" rx="2"/><path d="M7.4 9V6.6a2.6 2.6 0 0 1 5.2 0V9"/></symbol>
+<symbol id="i-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10.4 8 13.9l7.4-8"/></symbol>
+<symbol id="i-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.8 4.6 13.4 10l-5.6 5.4"/></symbol>
+<symbol id="i-close" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/></symbol>
+<symbol id="i-plus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.6v10.8M4.6 10h10.8"/></symbol>
+<symbol id="i-minus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10h10.8"/></symbol>
+<symbol id="i-clock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 5.8V10l3.1 2"/></symbol>
+<symbol id="i-camera" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.4h3.3L7.7 5.2h4.6l1.4 2.2H17v9H3z"/><circle cx="10" cy="11.9" r="3.1"/></symbol>
+<symbol id="i-trash" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12"/><path d="M6.6 6V4.4h6.8V6"/><path d="M5.6 6l.9 11h7l.9-11"/><path d="M8.6 9v5M11.4 9v5"/></symbol>
+<symbol id="i-info" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 9.2v4.6"/><path d="M10 6.3h.01"/></symbol>
+<symbol id="i-window" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="3.6" width="14.8" height="12.8" rx="2"/><path d="M2.6 8.2h14.8"/><path d="M6 6h.01M8.4 6h.01"/></symbol>
+<symbol id="i-disk" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="15" height="12" rx="2"/><circle cx="10" cy="10" r="3.3"/><path d="M10 6.7V10l2.3 1.5"/></symbol>
+<symbol id="i-folder" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 5.6h5.1l1.6 2h8.1v8.8a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-paste" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.4 4.2H5.2A1.6 1.6 0 0 0 3.6 5.8v10.6a1.6 1.6 0 0 0 1.6 1.6h9.6a1.6 1.6 0 0 0 1.6-1.6V5.8a1.6 1.6 0 0 0-1.6-1.6h-2.2"/><rect x="7.4" y="2.6" width="5.2" height="3.2" rx="1"/></symbol>
+</svg>
+<main class="page">
+
+<h1 class="page__h1">COS — четыре концепции</h1>
+<p class="page__lead">Четыре независимые идеи. У каждой — свой «крючок», то есть тот элемент, который делает её непохожей ни на Windows 11, ни на macOS, ни на GNOME. Все четыре соблюдают общий бюджет: скругления, плоские заливки, мягкая глубина, никакого blur и никакой альфы кроме сглаживания угла.</p>
+<p class="page__meta">Экраны — 1024×768, тёмная тема. Выбранная концепция развёрнута в файлах <b>screens.html</b> и <b>screens-light.html</b>.</p>
+
+<!-- A -->
+<section class="shot">
+  <div class="shot__cap"><b>A · Орбита-2</b><span>острова · луч фокуса · регулятор</span></div>
+  <h2 class="page__h2">A. Орбита-2</h2>
+  <p class="page__p">Эволюция исходной идеи «Орбита». Панель задач распадается на три плавающих острова, оторванных от нижнего края: остров запуска, остров задач и остров трея. Активное окно помечается «лучом» — акцентной чертой 44×3 px по верхней кромке. В правом нижнем углу стоит регулятор: круглый узел 56 px, который одновременно показывает уровень громкости дугой и открывает панель быстрых настроек. Три острова, луч и узел — это и есть подпись COS: на кадре узнаётся сразу.</p>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+
+    <div class="win" style="left:48px; top:232px; width:440px; height:300px; z-index:10;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-terminal"/></svg></span>
+        <span class="win__title">Консоль</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div class="term">
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">планировщик, 3 задачи</span></div>
+          <div><span class="term__ok">[ О К ]</span> <span class="term__dim">FAT32, корень смонтирован</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">кадровый буфер 1024×768×32</span></div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> uptime</div>
+          <div class="term__dim">0:00:07 · 5 задач · загрузка 0.41</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="win win--focus" style="left:392px; top:88px; width:520px; height:392px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__ray"></span>
+        <span class="win__icon"><svg><use href="#i-notes"/></svg></span>
+        <span class="win__title">Заметки</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div style="padding:20px 24px;">
+          <div class="t-lg t-semi">План на неделю</div>
+          <div class="t-cap" style="margin-top:6px;">заметка · изменена 2 минуты назад</div>
+          <div style="margin-top:20px; display:flex; flex-direction:column; gap:4px;">
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check check--on"><svg><use href="#i-check"/></svg></span><span>профилировщик планировщика</span></div>
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check check--on"><svg><use href="#i-check"/></svg></span><span>вынести буфер ввода в драйвер</span></div>
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check"></span><span>тест на реальном железе</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="island"><span class="island__btn island__btn--on"><svg><use href="#i-apps"/></svg></span></div>
+      <div class="island">
+        <span class="tile tile--on"><svg><use href="#i-notes"/></svg></span>
+        <span class="tile"><svg><use href="#i-terminal"/></svg></span>
+        <span class="tile"><svg><use href="#i-brush"/></svg></span>
+      </div>
+    </div>
+    <div class="puck">
+      <svg class="puck__ring" viewBox="0 0 56 56" fill="none" stroke-width="3" stroke-linecap="round">
+        <circle cx="28" cy="28" r="21" stroke="var(--border-strong)"/>
+        <path d="M28 7a21 21 0 0 1 14.8 6.1" stroke="var(--accent)"/>
+      </svg>
+      <span class="t-mono" style="font-size:13px;">45</span>
+    </div>
+    <div class="tray">
+      <div class="island"><div class="tray__inner"><span class="tray__clock">13:49</span></div></div>
+    </div>
+
+  </div>
+  </div>
+</section>
+
+<!-- B -->
+<section class="shot">
+  <div class="shot__cap"><b>B · Край</b><span>вертикальный рельс · корешок окна</span></div>
+  <h2 class="page__h2">B. Край</h2>
+  <p class="page__p">Нижней панели нет вообще. Вместо неё — вертикальный рельс 56 px у правого края: знак COS, окна, разделитель, часы. Рельс читается не как «панель задач сбоку», а как аппаратная кромка прибора, и освобождает всю ширину экрана. Второй крючок — «корешок»: у активного окна левая кромка 4 px залита акцентом, окно визуально вставлено в рельс, как страница в корешок переплёта. Ни одна существующая ОС не держит навигацию на правой вертикали.</p>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+
+    <div class="win win--spine win--focus" style="left:120px; top:150px; width:520px; height:392px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-notes"/></svg></span>
+        <span class="win__title">Заметки</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div style="padding:20px 24px;">
+          <div class="t-lg t-semi">План на неделю</div>
+          <div class="t-cap" style="margin-top:6px;">заметка · изменена 2 минуты назад</div>
+          <div style="margin-top:20px; display:flex; flex-direction:column; gap:4px;">
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check check--on"><svg><use href="#i-check"/></svg></span><span>профилировщик планировщика</span></div>
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check check--on"><svg><use href="#i-check"/></svg></span><span>вынести буфер ввода в драйвер</span></div>
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check"></span><span>тест на реальном железе</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="rail">
+      <span class="island__btn" style="color:var(--accent);"><svg><use href="#i-apps"/></svg></span>
+      <span class="rail__sep"></span>
+      <span class="rail__btn rail__btn--on"><svg><use href="#i-notes"/></svg></span>
+      <span class="rail__btn"><svg><use href="#i-terminal"/></svg></span>
+      <span class="rail__btn"><svg><use href="#i-brush"/></svg></span>
+      <span class="rail__btn"><svg><use href="#i-files"/></svg></span>
+      <span class="rail__sep"></span>
+      <span class="rail__btn"><svg><use href="#i-settings"/></svg></span>
+      <span class="rail__clock">13:49</span>
+    </div>
+
+  </div>
+  </div>
+</section>
+
+<!-- C -->
+<section class="shot">
+  <div class="shot__cap"><b>C · Чертёж</b><span>сетка 24 px · живые направляющие · размер в моно</span></div>
+  <h2 class="page__h2">C. Чертёж</h2>
+  <p class="page__p">Рабочий стол — инженерный чертёжный лист: на нём постоянно видна сетка 24 px, а окна прилипают к ней. Во время перетаскивания тянутся живые направляющие: одна вертикальная и одна горизонтальная акцентная линия, показывающие выравнивание по краю экрана, и рядом — точный размер окна моноширинным табло. Второй крючок — окно в перетаскивании рисуется не «живым», а пунктирным акцентным контуром будущей геометрии. Это прямое продолжение «Орбиты», но с инженерной, а не декоративной подписью.</p>
+  <div class="shot__frame">
+  <div class="screen screen--desktop screen--draft">
+
+    <div class="win" style="left:64px; top:144px; width:416px; height:264px; z-index:10;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-terminal"/></svg></span>
+        <span class="win__title">Консоль</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div class="term">
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">планировщик, 3 задачи</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">FAT32, корень смонтирован</span></div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> <span class="term__caret"> </span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="guide guide--v" style="left:336px;"></div>
+    <div class="guide guide--h" style="top:216px;"></div>
+
+    <div class="win win--ghost" style="left:336px; top:216px; width:456px; height:268px; z-index:22;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-notes"/></svg></span>
+        <span class="win__title">Заметки</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body"></div>
+    </div>
+
+    <div class="measure" style="left:352px; top:224px;">456 × 268</div>
+    <div class="measure" style="left:344px; top:492px;">выровнено по левому краю</div>
+
+    <div class="dock">
+      <div class="island"><span class="island__btn"><svg><use href="#i-apps"/></svg></span></div>
+      <div class="island">
+        <span class="tile tile--on"><svg><use href="#i-terminal"/></svg></span>
+        <span class="tile"><svg><use href="#i-notes"/></svg></span>
+      </div>
+    </div>
+
+  </div>
+  </div>
+</section>
+
+<!-- D -->
+<section class="shot">
+  <div class="shot__cap"><b>D · Плита</b><span>жёсткая толщина 2 px · монтажная панель</span></div>
+  <h2 class="page__h2">D. Плита</h2>
+  <p class="page__p">Окна — не картошки, а плиты: у каждой жёсткая тень-смещение 2 px вправо и вниз без размытия и светлая кромка сверху в 1 px. Никакой «воздушной» мягкости — толщина читается как толщина. Второй крючок — «монтажная панель» в левом нижнем углу: квадратные переключатели 44×44 с 1px рамкой, активный помечен акцентной чертой снизу. Концепция самая материальная из четырёх и самая далёкая от Win11, но она теряет ощущение лёгкости на больших окнах — это её главный риск.</p>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+
+    <div class="win win--slab" style="left:80px; top:224px; width:456px; height:288px; z-index:10;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-terminal"/></svg></span>
+        <span class="win__title">Консоль</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div class="term">
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">планировщик, 3 задачи</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">FAT32, корень смонтирован</span></div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> <span class="term__caret"> </span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="win win--slab win--focus" style="left:432px; top:96px; width:480px; height:328px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-notes"/></svg></span>
+        <span class="win__title">Заметки</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div style="padding:20px 24px;">
+          <div class="t-lg t-semi">План на неделю</div>
+          <div class="t-cap" style="margin-top:6px;">изменена 2 минуты назад</div>
+          <div style="margin-top:20px; display:flex; flex-direction:column; gap:4px;">
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check check--on"><svg><use href="#i-check"/></svg></span><span>профилировщик планировщика</span></div>
+            <div class="list__row" style="padding:0; gap:10px;"><span class="check"></span><span>тест на реальном железе</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="slab-panel">
+      <span class="slab-tile"><svg><use href="#i-apps"/></svg></span>
+      <span class="slab-tile slab-tile--on"><svg><use href="#i-notes"/></svg></span>
+      <span class="slab-tile"><svg><use href="#i-terminal"/></svg></span>
+      <span class="slab-tile"><svg><use href="#i-brush"/></svg></span>
+      <span class="slab-tile"><svg><use href="#i-files"/></svg></span>
+    </div>
+
+    <div class="tray">
+      <div class="island"><div class="tray__inner"><span class="tray__clock">13:49</span></div></div>
+    </div>
+
+  </div>
+  </div>
+</section>
+
+</main>
+</body>
+</html>

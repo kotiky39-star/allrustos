@@ -1,0 +1,37 @@
+# Корневой Cargo workspace ОС COS.
+# Каждый crate собирается под свою цель (см. Makefile): общий `cargo build`
+# без `-p` намеренно не используется.
+[workspace]
+resolver = "3"
+members = [
+    "abi",
+    "fat",
+    "uefi-stub",
+    "kernel",
+    "userland",
+    "tools/mkimage",
+]
+default-members = ["tools/mkimage"]
+
+# WP4.2: любое предупреждение компилятора — ошибка сборки (AP-2: мёртвый код
+# не накапливается). Таблица lints действует только на крейты проекта, а не на
+# пересобираемые -Zbuild-std core/alloc (RUSTFLAGS задел бы и их).
+[workspace.lints.rust]
+warnings = "deny"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+# Номера строк в ядре нужны для `make addr2line ADDR=...`.
+debug = "line-tables-only"
+
+[profile.release.package.userland]
+debug = false

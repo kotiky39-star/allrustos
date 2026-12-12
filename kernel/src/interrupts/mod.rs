@@ -1,0 +1,249 @@
+//! Прерывания: контроллеры, распределение векторов, диспетчеризация IRQ.
+//!
+//! Векторы: 0x00-0x1F исключения, 0x20-0x2F IRQ 8259A, 0x30 таймер LAPIC,
+//! 0x31 ошибка LAPIC, 0x80 системный вызов, 0xFF ложное прерывание LAPIC.
+
+pub mod apic;
+pub mod msi;
+pub mod pic;
+pub mod pit;
+
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+use crate::arch::cpu;
+use crate::arch::idt::TrapFrame;
+
+/// Первый вектор IRQ.
+pub const IRQ_BASE: u8 = pic::OFFSET;
+/// Таймер LAPIC.
+pub const VECTOR_TIMER: u8 = 0x30;
+/// Ошибка LAPIC.
+pub const VECTOR_APIC_ERROR: u8 = 0x31;
+/// Ложное прерывание LAPIC.
+pub const VECTOR_SPURIOUS: u8 = 0xFF;
+/// Тестовый IPI (WP1.1b).
+pub const VECTOR_IPI: u8 = 0x40;
+/// TLB shootdown (WP1.1f-b).
+pub const VECTOR_TLB: u8 = 0x41;
+/// Probe самотеста TLB; читает только фиксированный адрес.
+pub const VECTOR_TLB_PROBE: u8 = 0x42;
+/// WP1.1f-c: запрос перепланирования другому CPU.
+pub const VECTOR_RESCHED: u8 = 0x43;
+/// WP1.1f-d: периодический таймер прикладного CPU (не трогает системный TICKS).
+pub const VECTOR_TIMER_AP: u8 = 0x44;
+/// WP3.2: stop_machine — CPU останавливается в обработчике до разрешения.
+pub const VECTOR_STOP: u8 = 0x45;
+/// WP8.1: MSI контроллера AHCI.
+pub const VECTOR_AHCI: u8 = 0x46;
+/// WP7.4: MSI сетевого контроллера E1000.
+pub const VECTOR_E1000: u8 = 0x47;
+/// Сколько reschedule-IPI принял CPU с этим APIC ID.
+static RESCHED_SEEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+/// Счётчик reschedule-IPI для APIC ID (для доказательства доставки).
+pub fn resched_seen(id: u32) -> u64 {
+    RESCHED_SEEN[(id as usize) & 31].load(Ordering::Relaxed)
+}
+static IPI_RECEIVED: AtomicU64 = AtomicU64::new(0);
+/// Сколько IPI вектора VECTOR_IPI принято.
+pub fn ipi_count() -> u64 { IPI_RECEIVED.load(Ordering::Relaxed) }
+
+pub const IRQ_PIT: u8 = 0;
+pub const IRQ_KEYBOARD: u8 = 1;
+/// Мышь PS/2 (второй порт i8042).
+pub const IRQ_MOUSE: u8 = 12;
+pub const IRQ_COM1: u8 = 4;
+
+/// Источник системного таймера.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TimerSource {
+    None = 0,
+    LocalApic = 1,
+    Pit = 2,
+}
+
+static TIMER_SOURCE: AtomicU8 = AtomicU8::new(TimerSource::None as u8);
+
+/// Текущий источник таймера.
+pub fn timer_source() -> TimerSource {
+    match TIMER_SOURCE.load(Ordering::Relaxed) {
+        1 => TimerSource::LocalApic,
+        2 => TimerSource::Pit,
+        _ => TimerSource::None,
+    }
+}
+
+/// Настраивает PIC, LAPIC, IOAPIC (если есть) и системный таймер `hz`.
+pub fn init(hz: u32) {
+    pic::init();
+    crate::log_ok!("PIC 8259A remapped to vectors {:#x}..{:#x}, all lines masked", IRQ_BASE, IRQ_BASE + 15);
+
+    // Сначала LAPIC: нужен apic::id() как destination для RTE IOAPIC.
+    let lapic_ok = apic::init();
+    if lapic_ok {
+        crate::log_ok!(
+            "Local APIC id {} ver {:#x} at {:#x}: enabled via IA32_APIC_BASE, LINT0=ExtINT, LINT1=NMI",
+            apic::id(),
+            apic::version(),
+            apic::phys_base()
+        );
+    }
+
+    // WP1.2: если есть IOAPIC и работает LAPIC — маршрутизируем ISA IRQ 0-15
+    // на BSP LAPIC (вместо virtual wire 8259A -> LINT0), затем отключаем
+    // virtual wire и маскируем 8259A целиком.
+    if lapic_ok {
+        let routed = apic::ioapic_init();
+        if routed > 0 {
+            apic::mask_lint0();   // убираем virtual wire: 8259A больше не на LINT0
+            pic::mask_all();      // 8259A молчит — линии теперь ведут через IOAPIC
+            crate::log_ok!(
+                "IOAPIC: {} ISA IRQs routed to BSP LAPIC, 8259A masked (no virtual wire)",
+                routed
+            );
+        } else {
+            crate::log_warn!("IOAPIC unavailable/absent, ISA IRQs go through 8259A + LINT0 (virtual wire)");
+        }
+    }
+
+    if lapic_ok {
+        match apic::start_timer(hz) {
+            Some(per_10ms) => {
+                TIMER_SOURCE.store(TimerSource::LocalApic as u8, Ordering::Relaxed);
+                crate::log_ok!(
+                    "LAPIC timer: {} Hz periodic, vector {:#x} (calibrated: {} ticks/10ms via PIT ch2)",
+                    hz,
+                    VECTOR_TIMER,
+                    per_10ms
+                );
+                return;
+            }
+            None => crate::log_warn!("LAPIC timer calibration failed, falling back to PIT"),
+        }
+    } else {
+        crate::log_warn!("Local APIC unavailable, using 8259A + PIT");
+    }
+    pit::start_periodic(hz);
+    pic::unmask(IRQ_PIT);
+    TIMER_SOURCE.store(TimerSource::Pit as u8, Ordering::Relaxed);
+    crate::log_ok!("PIT channel 0: {} Hz on IRQ0", hz);
+}
+
+/// Обработка векторов >= 32.
+pub fn dispatch(frame: &mut TrapFrame) {
+    let vector = frame.vector as u8;
+    match vector {
+        v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => handle_irq(v - IRQ_BASE),
+        VECTOR_TIMER => {
+            apic::eoi();
+            crate::time::on_tick();
+        }
+        VECTOR_TIMER_AP => {
+            apic::eoi();
+            crate::scheduler::on_ap_tick();
+        }
+        VECTOR_APIC_ERROR => {
+            apic::handle_error();
+            apic::eoi();
+        }
+        VECTOR_SPURIOUS => {}
+        VECTOR_IPI => {
+            // WP1.1f-a: обработчик НЕ берёт ни одного замка — инвариант,
+            // защищающий от deadlock против замка, удерживаемого целью IPI.
+            apic::eoi();
+            IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
+            crate::arch::percpu::current().ipi_received.fetch_add(1, Ordering::Relaxed);
+            }
+            // WP1.1f-b: обработчики без замков и без печати.
+            VECTOR_TLB => crate::tlb::on_ipi(),
+            VECTOR_TLB_PROBE => crate::tlb::on_probe_ipi(),
+            // WP3.2: без замков и без печати; EOI внутри.
+            VECTOR_STOP => crate::smp::on_stop_ipi(frame),
+            // WP8.1: MSI AHCI — без замков и печати.
+            VECTOR_AHCI => {
+                crate::ahci::on_irq();
+                apic::eoi();
+            }
+            // WP7.4: MSI E1000 — без замков и печати.
+            VECTOR_E1000 => {
+                crate::net::e1000::on_irq();
+                apic::eoi();
+            }
+            VECTOR_RESCHED => {
+                // WP1.1f-c: без замков и без печати — только флаг и счётчик.
+                crate::arch::percpu::current().need_resched.store(true, Ordering::Relaxed);
+                RESCHED_SEEN[(apic::id() as usize) & 31].fetch_add(1, Ordering::Relaxed);
+                apic::eoi();
+            }
+        v if v == abi::sys::SYSCALL_VECTOR => crate::syscall::dispatch(frame),
+        other => {
+            crate::serial_println!("[irq] unexpected vector {:#x} at RIP={:#x}", other, frame.rip);
+            apic::eoi();
+        }
+    }
+}
+
+fn handle_irq(irq: u8) {
+    // WP8.4: счётчик именно этого CPU доказывает, кто обработал IRQ.
+    let pc = crate::arch::percpu::current();
+    pc.irqs.fetch_add(1, Ordering::Relaxed);
+    pc.last_irq.store(u32::from(irq), Ordering::Relaxed);
+    // WP1.2: при активном IOAPIC прерывание пришло как fixed-delivery в LAPIC,
+    // и EOI идёт в LAPIC. В режиме virtual wire (нет IOAPIC) — 8259A + проверка
+    // ложного IRQ7/15.
+    if apic::ioapic_active() {
+        match irq {
+            IRQ_PIT => crate::time::on_tick(),
+            IRQ_KEYBOARD => crate::keyboard::on_irq(),
+            IRQ_MOUSE => crate::mouse::on_irq(),
+            IRQ_COM1 => crate::serial::on_irq(),
+            // WP7.4: PCI INTx E1000 приходит на назначенную линию IOAPIC.
+            _ if crate::net::e1000::irq_line() == Some(irq) => crate::net::e1000::on_irq(),
+            _ => {}
+        }
+        apic::eoi();
+        return;
+    }
+    if pic::is_spurious(irq) {
+        return;
+    }
+    match irq {
+        IRQ_PIT => crate::time::on_tick(),
+        IRQ_KEYBOARD => crate::keyboard::on_irq(),
+IRQ_MOUSE => crate::mouse::on_irq(),
+        IRQ_COM1 => crate::serial::on_irq(),
+        _ if crate::net::e1000::irq_line() == Some(irq) => crate::net::e1000::on_irq(),
+        _ => {}
+    }
+    pic::eoi(irq);
+}
+
+/// Разрешает ISA IRQ (выбор пути зависит от режима: IOAPIC или virtual wire).
+/// Используется устройствами (клавиатура, мышь, COM1) вместо прямого `pic::unmask`.
+pub fn unmask_irq(irq: u8) {
+    if apic::ioapic_active() {
+        apic::ioapic_unmask(irq);
+    } else {
+        pic::unmask(irq);
+    }
+}
+
+/// Хвост любого прерывания: вытеснение, доставка kill и запрет прерываний
+/// перед ассемблерным путём выхода (swapgs + iretq должны идти с IF=0).
+pub fn on_trap_exit(frame: &mut TrapFrame) {
+    crate::scheduler::on_trap_exit(frame);
+    cpu::disable_interrupts();
+}
+
+/// Самотест IPI: BSP шлёт fixed-IPI сам себе через ICR и ждёт счётчик.
+/// Вызывать с разрешёнными прерываниями (после enable_interrupts).
+pub fn self_test_ipi() -> bool {
+    if timer_source() != TimerSource::LocalApic { return false; }
+    let before = ipi_count();
+    if !apic::send_ipi(apic::id(), VECTOR_IPI) { return false; }
+    let deadline = crate::time::ticks() + 10;
+    while crate::time::ticks() < deadline {
+        if ipi_count() > before { return true; }
+        core::hint::spin_loop();
+    }
+    false
+}

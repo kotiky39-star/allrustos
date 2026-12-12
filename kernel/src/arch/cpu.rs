@@ -1,0 +1,425 @@
+//! Инструкции процессора: MSR, регистры управления, CPUID, флаг прерываний.
+
+use core::arch::asm;
+use core::sync::atomic::{AtomicU32, Ordering};
+
+pub const MSR_APIC_BASE: u32 = 0x1B;
+pub const MSR_EFER: u32 = 0xC000_0080;
+pub const MSR_FS_BASE: u32 = 0xC000_0100;
+pub const MSR_GS_BASE: u32 = 0xC000_0101;
+pub const MSR_KERNEL_GS_BASE: u32 = 0xC000_0102;
+
+const EFER_NXE: u64 = 1 << 11;
+const CR0_WP: u64 = 1 << 16;
+const CR4_PGE: u64 = 1 << 7;
+const CR4_SMEP: u64 = 1 << 20;
+const CR4_SMAP: u64 = 1 << 21;
+const RFLAGS_IF: u64 = 1 << 9;
+
+/// Обнаруженные возможности процессора (биты [`Feature`]).
+static FEATURES: AtomicU32 = AtomicU32::new(0);
+
+/// Возможности CPU, которые использует ядро.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum Feature {
+    Apic = 1 << 0,
+    Nx = 1 << 1,
+    Pge = 1 << 2,
+    Smep = 1 << 3,
+    Tsc = 1 << 4,
+    X2Apic = 1 << 5,
+    /// WP10.1: Supervisor Mode Access Prevention.
+    Smap = 1 << 6,
+}
+
+/// Результат CPUID.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuidResult {
+    pub eax: u32,
+    pub ebx: u32,
+    pub ecx: u32,
+    pub edx: u32,
+}
+
+/// Выполняет CPUID (rbx сохраняется вручную: LLVM резервирует его).
+pub fn cpuid(leaf: u32, subleaf: u32) -> CpuidResult {
+    let eax: u32;
+    let ebx: u64;
+    let ecx: u32;
+    let edx: u32;
+    // SAFETY: CPUID доступна на любом x86_64 и не имеет побочных эффектов;
+    // rbx сохраняется и восстанавливается внутри блока.
+    unsafe {
+        asm!(
+            "mov {rbx_save}, rbx",
+            "cpuid",
+            "xchg {rbx_save}, rbx",
+            rbx_save = out(reg) ebx,
+            inout("eax") leaf => eax,
+            inout("ecx") subleaf => ecx,
+            out("edx") edx,
+            options(nostack, preserves_flags),
+        );
+    }
+    CpuidResult { eax, ebx: ebx as u32, ecx, edx }
+}
+
+/// Читает MSR.
+///
+/// # Safety
+/// MSR должен существовать на данном процессоре (иначе #GP).
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: инвариант функции.
+    unsafe { asm!("rdmsr", in("ecx") msr, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
+    (u64::from(hi) << 32) | u64::from(lo)
+}
+
+/// Пишет MSR.
+///
+/// # Safety
+/// MSR должен существовать, а значение — быть корректным для него.
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    // SAFETY: инвариант функции.
+    unsafe {
+        asm!("wrmsr", in("ecx") msr, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nostack, preserves_flags))
+    };
+}
+
+/// CR0.
+pub fn read_cr0() -> u64 {
+    let v: u64;
+    // SAFETY: чтение CR0 в ring 0 не имеет побочных эффектов.
+    unsafe { asm!("mov {}, cr0", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// # Safety
+/// Значение должно сохранять работоспособность защищённого режима и страничной адресации.
+pub unsafe fn write_cr0(v: u64) {
+    // SAFETY: инвариант функции.
+    unsafe { asm!("mov cr0, {}", in(reg) v, options(nostack, preserves_flags)) };
+}
+
+/// WP3.2: сериализующая инструкция (аналог `sync_core` в Linux). После неё
+/// процессор заново выбирает инструкции и видит код, изменённый другим CPU
+/// (протокол cross-modifying code, Intel SDM 8.1.3).
+pub fn serialize() {
+    let _ = cpuid(0, 0);
+}
+
+/// WP3.2: выполняет `f` со снятым CR0.WP на ЭТОМ процессоре — запись в
+/// страницы ядра только для чтения (`text_poke`). Прерывания запрещены на всё
+/// время (иначе обработчик выполнился бы без защиты от записи); исходный CR0
+/// возвращается.
+pub fn with_write_protect_disabled<R>(f: impl FnOnce() -> R) -> R {
+    let irq = irq_save();
+    let cr0 = read_cr0();
+    // SAFETY: снимается только бит WP; PE/PG не трогаются. asm без `nomem` —
+    // барьер компилятора: записи `f` не переедут за возврат WP.
+    unsafe { write_cr0(cr0 & !CR0_WP) };
+    let result = f();
+    // SAFETY: возвращаем исходное значение CR0.
+    unsafe { write_cr0(cr0) };
+    irq_restore(irq);
+    result
+}
+
+/// CR0.WP включён на этом процессоре.
+pub fn write_protect_enabled() -> bool {
+    read_cr0() & CR0_WP != 0
+}
+
+/// WP10.1: снимает RFLAGS.AC — доступ ядра к страницам пользователя снова
+/// запрещён (SMAP). Вызывается на КАЖДОМ входе в ядро: AC пользователь может
+/// выставить сам (`popf`), и без `clac` SMAP обходился бы через системный вызов.
+#[inline]
+pub fn clac() {
+    if has(Feature::Smap) {
+        // SAFETY: CLAC есть при CPUID.7.0:EBX.SMAP (проверено); меняет только AC.
+        unsafe { asm!("clac", options(nostack)) };
+    }
+}
+
+/// WP10.1: выполняет `f` с разрешённым доступом к памяти пользователя (STAC/CLAC).
+/// Прерывание внутри окна снимает AC на входе (`clac`), а `iretq` возвращает
+/// сохранённый AC = 1 — окно продолжается.
+pub fn with_user_access<R>(f: impl FnOnce() -> R) -> R {
+    let smap = has(Feature::Smap);
+    if smap {
+        // SAFETY: STAC есть при CPUID.7.0:EBX.SMAP; asm без nomem — барьер
+        // компилятора: обращения `f` не выйдут за окно.
+        unsafe { asm!("stac", options(nostack)) };
+    }
+    let result = f();
+    if smap {
+        // SAFETY: см. выше.
+        unsafe { asm!("clac", options(nostack)) };
+    }
+    result
+}
+
+/// WP10.1: читает байт по `addr`, перехватывая #PF (как extable в Linux):
+/// 0 — прочитан, 1 — произошёл #PF. Обработчик #PF переносит RIP с
+/// `cos_probe_insn` на `cos_probe_fault` ([`fixup_probe`]).
+///
+/// # Safety
+/// `addr` может быть недоступен — это и проверяется; иных побочных эффектов нет.
+#[unsafe(naked)]
+pub unsafe extern "C" fn probe_read(addr: u64) -> u64 {
+    core::arch::naked_asm!(
+        ".globl cos_probe_insn",
+        "cos_probe_insn:",
+        "movzx eax, byte ptr [rdi]",
+        "xor eax, eax",
+        "ret",
+        ".globl cos_probe_fault",
+        "cos_probe_fault:",
+        "mov eax, 1",
+        "ret",
+    )
+}
+
+unsafe extern "C" {
+    static cos_probe_insn: u8;
+    static cos_probe_fault: u8;
+}
+
+/// WP10.1: #PF ядра на инструкции пробы — переносит RIP на метку отказа.
+pub fn fixup_probe(frame: &mut crate::arch::idt::TrapFrame) -> bool {
+    if frame.rip == &raw const cos_probe_insn as u64 {
+        frame.rip = &raw const cos_probe_fault as u64;
+        return true;
+    }
+    false
+}
+
+/// CR2 — линейный адрес последней ошибки страницы.
+pub fn read_cr2() -> u64 {
+    let v: u64;
+    // SAFETY: чтение CR2 не имеет побочных эффектов.
+    unsafe { asm!("mov {}, cr2", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// CR3 — физический адрес текущего PML4.
+pub fn read_cr3() -> u64 {
+    let v: u64;
+    // SAFETY: чтение CR3 не имеет побочных эффектов.
+    unsafe { asm!("mov {}, cr3", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// # Safety
+/// `pml4` должен быть корректным PML4, отображающим выполняющийся код, стек и данные ядра.
+pub unsafe fn write_cr3(pml4: u64) {
+    // SAFETY: инвариант функции.
+    unsafe { asm!("mov cr3, {}", in(reg) pml4, options(nostack, preserves_flags)) };
+}
+
+/// CR4.
+pub fn read_cr4() -> u64 {
+    let v: u64;
+    // SAFETY: чтение CR4 не имеет побочных эффектов.
+    unsafe { asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// # Safety
+/// Включаемые биты должны поддерживаться процессором (иначе #GP).
+pub unsafe fn write_cr4(v: u64) {
+    // SAFETY: инвариант функции.
+    unsafe { asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)) };
+}
+
+/// Сбрасывает запись TLB для страницы.
+pub fn invlpg(addr: u64) {
+    // SAFETY: invlpg только инвалидирует TLB, корректность памяти не затрагивает.
+    unsafe { asm!("invlpg [{}]", in(reg) addr, options(nostack, preserves_flags)) };
+}
+
+/// WP1.1f-c: полный сброс TLB, ВКЛЮЧАЯ глобальные записи.
+///
+/// Перезагрузка CR3 их не сбрасывает при CR4.PGE=1, а все отображения
+/// ядра помечены GLOBAL. Архитектурный способ — кратковременно снять
+/// PGE и вернуть его: это инвалидирует все записи TLB этого CPU.
+pub fn flush_tlb_all() {
+    let cr4 = read_cr4();
+    // SAFETY: снятие PGE не меняет трансляцию, только сбрасывает TLB;
+    // исходное значение CR4 возвращается той же последовательностью.
+    unsafe {
+        write_cr4(cr4 & !CR4_PGE);
+        write_cr4(cr4);
+    }
+}
+
+/// RFLAGS.
+pub fn read_rflags() -> u64 {
+    let v: u64;
+    // SAFETY: pushfq/pop только читают флаги; используется стек ядра.
+    unsafe { asm!("pushfq", "pop {}", out(reg) v, options(nomem, preserves_flags)) };
+    v
+}
+
+/// Разрешены ли сейчас маскируемые прерывания.
+pub fn interrupts_enabled() -> bool {
+    read_rflags() & RFLAGS_IF != 0
+}
+
+/// Разрешает прерывания (IDT должна быть уже загружена).
+pub fn enable_interrupts() {
+    // SAFETY: IDT загружена в начале kernel_main до первого вызова.
+    unsafe { asm!("sti", options(nomem, nostack)) };
+}
+
+/// Запрещает прерывания.
+pub fn disable_interrupts() {
+    // SAFETY: cli не нарушает инварианты памяти.
+    unsafe { asm!("cli", options(nomem, nostack)) };
+}
+
+/// Запрещает прерывания и возвращает их прежнее состояние.
+pub fn irq_save() -> bool {
+    let enabled = interrupts_enabled();
+    disable_interrupts();
+    enabled
+}
+
+/// Восстанавливает состояние, сохранённое [`irq_save`].
+pub fn irq_restore(enabled: bool) {
+    if enabled {
+        enable_interrupts();
+    }
+}
+
+/// Останавливает процессор до прерывания.
+pub fn hlt() {
+    // SAFETY: hlt безопасна в ring 0.
+    unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
+}
+
+/// Атомарно разрешает прерывания и останавливается (без гонки «sti; hlt»).
+pub fn enable_and_hlt() {
+    // SAFETY: sti откладывает приём прерываний на одну инструкцию, поэтому
+    // прерывание не может «проскочить» между sti и hlt.
+    unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+}
+
+/// Навсегда останавливает процессор.
+pub fn halt_forever() -> ! {
+    loop {
+        disable_interrupts();
+        hlt();
+    }
+}
+
+/// Текущий RBP (для трассировки стека).
+#[inline(always)]
+pub fn read_rbp() -> u64 {
+    let v: u64;
+    // SAFETY: чтение регистра.
+    unsafe { asm!("mov {}, rbp", out(reg) v, options(nomem, nostack, preserves_flags)) };
+    v
+}
+
+/// База FS текущей задачи.
+pub fn read_fs_base() -> u64 {
+    // SAFETY: IA32_FS_BASE есть на любом x86_64.
+    unsafe { rdmsr(MSR_FS_BASE) }
+}
+
+/// Устанавливает базу FS (TLS пользовательского процесса).
+pub fn write_fs_base(value: u64) {
+    // SAFETY: IA32_FS_BASE есть на любом x86_64; значение — канонический адрес
+    // (проверяется вызывающим кодом для пользовательских значений).
+    unsafe { wrmsr(MSR_FS_BASE, value) };
+}
+
+/// Проверяет наличие возможности.
+pub fn has(feature: Feature) -> bool {
+    FEATURES.load(Ordering::Relaxed) & feature as u32 != 0
+}
+
+/// Определяет возможности CPU и включает NX, WP, PGE, SMEP.
+pub fn init_features() {
+    let mut features = 0u32;
+    let leaf1 = cpuid(1, 0);
+    if leaf1.edx & (1 << 9) != 0 {
+        features |= Feature::Apic as u32;
+    }
+    if leaf1.edx & (1 << 4) != 0 {
+        features |= Feature::Tsc as u32;
+    }
+    if leaf1.edx & (1 << 13) != 0 {
+        features |= Feature::Pge as u32;
+    }
+    if leaf1.ecx & (1 << 21) != 0 {
+        features |= Feature::X2Apic as u32;
+    }
+    let max_ext = cpuid(0x8000_0000, 0).eax;
+    if max_ext >= 0x8000_0001 && cpuid(0x8000_0001, 0).edx & (1 << 20) != 0 {
+        features |= Feature::Nx as u32;
+    }
+    if cpuid(0, 0).eax >= 7 && cpuid(7, 0).ebx & (1 << 20) != 0 {
+        features |= Feature::Smap as u32;
+    }
+    if cpuid(0, 0).eax >= 7 && cpuid(7, 0).ebx & (1 << 7) != 0 {
+        features |= Feature::Smep as u32;
+    }
+    FEATURES.store(features, Ordering::Relaxed);
+
+    // SAFETY: включаем только биты, поддержка которых проверена через CPUID;
+    // WP требуется для соблюдения запрета записи в R/O-страницы ядром.
+    unsafe {
+        if features & Feature::Nx as u32 != 0 {
+            wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_NXE);
+        }
+        write_cr0(read_cr0() | CR0_WP);
+        let mut cr4 = read_cr4() & !CR4_SMAP;
+        if features & Feature::Smep as u32 != 0 {
+            cr4 |= CR4_SMEP;
+        }
+        // WP10.1: ядро обращается к памяти ring 3 только внутри with_user_access.
+        if features & Feature::Smap as u32 != 0 {
+            cr4 |= CR4_SMAP;
+        }
+        write_cr4(cr4);
+    }
+}
+
+/// Включает глобальные страницы (после установки таблиц с битом G).
+pub fn enable_global_pages() {
+    if has(Feature::Pge) {
+        // SAFETY: PGE поддерживается (проверено CPUID).
+        unsafe { write_cr4(read_cr4() | CR4_PGE) };
+    }
+}
+
+/// Строка производителя CPU (12 байт).
+pub fn vendor() -> [u8; 12] {
+    let r = cpuid(0, 0);
+    let mut v = [0u8; 12];
+    v[0..4].copy_from_slice(&r.ebx.to_le_bytes());
+    v[4..8].copy_from_slice(&r.edx.to_le_bytes());
+    v[8..12].copy_from_slice(&r.ecx.to_le_bytes());
+    v
+}
+
+/// Название модели CPU (48 байт, может отсутствовать).
+pub fn brand() -> Option<[u8; 48]> {
+    if cpuid(0x8000_0000, 0).eax < 0x8000_0004 {
+        return None;
+    }
+    let mut b = [0u8; 48];
+    for (i, leaf) in (0x8000_0002u32..=0x8000_0004).enumerate() {
+        let r = cpuid(leaf, 0);
+        let base = i * 16;
+        b[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+        b[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+        b[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+        b[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+    }
+    Some(b)
+}

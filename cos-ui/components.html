@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="dark" data-accent="aurora">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COS — компоненты и состояния</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/cos.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-apps" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.3"/></symbol>
+<symbol id="i-search" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.8" cy="8.8" r="5.2"/><path d="M12.7 12.7 17 17"/></symbol>
+<symbol id="i-settings" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3"/><path d="M10 2.4v2.2M10 15.4v2.2M2.4 10h2.2M15.4 10h2.2M4.6 4.6 6.1 6.1M13.9 13.9l1.5 1.5M15.4 4.6 13.9 6.1M6.1 13.9l-1.5 1.5"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M6 8.2l2.4 2.3L6 12.8"/><path d="M10.8 12.8h3.6"/></symbol>
+<symbol id="i-notes" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 2.6h6l4 4v10.8H5.4z"/><path d="M11.4 2.6v4h4"/><path d="M8 11h4.4M8 14h3"/></symbol>
+<symbol id="i-brush" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 9.6 14.7 4.5a1.6 1.6 0 0 1 2.3 2.3l-5.1 5.1"/><path d="M9.6 9.6 6.2 13l1 1 3.4-3.4"/><path d="M6.2 14c-1.1.3-1.8 1.3-2.2 3.2 1.9-.4 2.9-1.1 3.2-2.2"/></symbol>
+<symbol id="i-files" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.4h4.9l1.6 2h8.3v7.6a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 14.6a8 8 0 1 1 13.6 0"/><path d="M10 13.2 13.2 8.4"/><circle cx="10" cy="13.2" r="1.1"/></symbol>
+<symbol id="i-bell" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.9a4.6 4.6 0 0 0-4.6 4.6c0 3.6-1.4 4.8-1.4 4.8h12s-1.4-1.2-1.4-4.8A4.6 4.6 0 0 0 10 2.9z"/><path d="M8.4 15.3a1.8 1.8 0 0 0 3.2 0"/></symbol>
+<symbol id="i-wifi" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.9 8.3a11 11 0 0 1 14.2 0"/><path d="M5.5 11.3a7 7 0 0 1 9 0"/><path d="M8.1 14.3a2.9 2.9 0 0 1 3.8 0"/><circle cx="10" cy="16.7" r="0.85"/></symbol>
+<symbol id="i-bluetooth" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7.2 13 12.8 10 16V4l3 3.2-6 5.6"/></symbol>
+<symbol id="i-volume" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l4-3.4v10.8L7 12H4z"/><path d="M13.8 7.7a4.1 4.1 0 0 1 0 4.6"/><path d="M16 5.6a7.5 7.5 0 0 1 0 8.8"/></symbol>
+<symbol id="i-battery" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="6" width="12.8" height="8" rx="1.8"/><path d="M17.4 9.2v1.6"/><path d="M5.2 8.4v3.2"/></symbol>
+<symbol id="i-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 12.6A7 7 0 0 1 7.4 3.9a7 7 0 1 0 8.8 8.7z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3.8"/><path d="M10 2.3v1.8M10 15.9v1.8M2.3 10h1.8M15.9 10h1.8M4.6 4.6l1.3 1.3M14.1 14.1l1.3 1.3M15.4 4.6l-1.3 1.3M5.9 14.1l-1.3 1.3"/></symbol>
+<symbol id="i-power" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v6.4"/><path d="M5.7 5.9a7 7 0 1 0 8.6 0"/></symbol>
+<symbol id="i-restart" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.1 10a6.1 6.1 0 1 1-2-4.5"/><path d="M16.5 3.4v3.4h-3.4"/></symbol>
+<symbol id="i-user" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="3.2"/><path d="M4.3 17c0-3.2 2.6-5 5.7-5s5.7 1.8 5.7 5"/></symbol>
+<symbol id="i-network" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M2.6 10h14.8"/><ellipse cx="10" cy="10" rx="3.2" ry="7.4"/></symbol>
+<symbol id="i-display" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.8" width="15" height="9.4" rx="2"/><path d="M7 17h6"/><path d="M10 13.2V17"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5.4" width="16" height="9.2" rx="2"/><path d="M5.6 9h.01M8.3 9h.01M11 9h.01M13.7 9h.01M15.6 9h.01M6.2 11.8h7.6"/></symbol>
+<symbol id="i-mouse" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.8" width="8" height="14.4" rx="4"/><path d="M10 6v3"/></symbol>
+<symbol id="i-lock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.6" y="9" width="10.8" height="8" rx="2"/><path d="M7.4 9V6.6a2.6 2.6 0 0 1 5.2 0V9"/></symbol>
+<symbol id="i-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10.4 8 13.9l7.4-8"/></symbol>
+<symbol id="i-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.8 4.6 13.4 10l-5.6 5.4"/></symbol>
+<symbol id="i-close" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/></symbol>
+<symbol id="i-plus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.6v10.8M4.6 10h10.8"/></symbol>
+<symbol id="i-minus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10h10.8"/></symbol>
+<symbol id="i-clock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 5.8V10l3.1 2"/></symbol>
+<symbol id="i-camera" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.4h3.3L7.7 5.2h4.6l1.4 2.2H17v9H3z"/><circle cx="10" cy="11.9" r="3.1"/></symbol>
+<symbol id="i-trash" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12"/><path d="M6.6 6V4.4h6.8V6"/><path d="M5.6 6l.9 11h7l.9-11"/><path d="M8.6 9v5M11.4 9v5"/></symbol>
+<symbol id="i-info" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 9.2v4.6"/><path d="M10 6.3h.01"/></symbol>
+<symbol id="i-window" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="3.6" width="14.8" height="12.8" rx="2"/><path d="M2.6 8.2h14.8"/><path d="M6 6h.01M8.4 6h.01"/></symbol>
+<symbol id="i-disk" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="15" height="12" rx="2"/><circle cx="10" cy="10" r="3.3"/><path d="M10 6.7V10l2.3 1.5"/></symbol>
+<symbol id="i-folder" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 5.6h5.1l1.6 2h8.1v8.8a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-paste" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.4 4.2H5.2A1.6 1.6 0 0 0 3.6 5.8v10.6a1.6 1.6 0 0 0 1.6 1.6h9.6a1.6 1.6 0 0 0 1.6-1.6V5.8a1.6 1.6 0 0 0-1.6-1.6h-2.2"/><rect x="7.4" y="2.6" width="5.2" height="3.2" rx="1"/></symbol>
+</svg>
+<main class="page">
+
+<h1 class="page__h1">COS — компоненты и состояния</h1>
+<p class="page__lead">Каждый компонент показан в пяти состояниях: обычное, наведение, нажатие, фокус с клавиатуры и отключено. Все размеры — целые пиксели, все цели нажатия — не меньше 24 px. Токены этих состояний — в <b>tokens.json</b>, размеры — в README.</p>
+
+<!-- КНОПКИ -->
+<h2 class="page__h2">Кнопки</h2>
+<p class="page__note">Плоские, 1 px рамка, без тени. Высота 32 px (крупная 40 px, мелкая 24 px), минимальная ширина 80 px, иконочная — квадрат 32 px. Скругление 8 px.</p>
+
+<div class="comp">
+  <div class="comp__name">Кнопка основная</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="btn btn--primary">Сохранить</span></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn btn--primary is-hover">Сохранить</span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn btn--primary is-active">Сохранить</span></div><div class="comp__lab">нажатие</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn btn--primary is-focus">Сохранить</span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn btn--primary is-disabled">Сохранить</span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Кнопка обычная</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="btn">Отмена</span></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-hover">Отмена</span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-active">Отмена</span></div><div class="comp__lab">нажатие</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-focus">Отмена</span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-disabled">Отмена</span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Кнопка с иконкой и кнопка-иконка</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="btn"><svg><use href="#i-folder"/></svg>Открыть</span></div><div class="comp__lab">с иконкой</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-hover"><svg><use href="#i-folder"/></svg>Открыть</span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn"><svg><use href="#i-settings"/></svg></span></div><div class="comp__lab">иконочная 32×32</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-focus"><svg><use href="#i-settings"/></svg></span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="btn is-disabled"><svg><use href="#i-settings"/></svg></span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<!-- ПОЛЯ -->
+<h2 class="page__h2">Поля ввода</h2>
+<p class="page__note">Высота 32 px, скругление 8 px, фон — самый тёмный слой темы, рамка 1 px в цвете границы интерактивных элементов (контраст ≥ 3:1). Фокус — 2 px акцент + отступ 2 px.</p>
+
+<div class="comp">
+  <div class="comp__name">Текстовое поле</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="field"><span class="field__input">Имя файла</span></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field" style="border-color:var(--accent);"><span class="field__input">Имя файла</span></div></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field field--focus"><span class="field__input">Имя файла</span><span class="field__caret"></span></div></div><div class="comp__lab">фокус + каретка</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field" style="border-color:var(--danger);"><span class="field__input">Имя файла</span></div></div><div class="comp__lab">ошибка</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field field--disabled"><span class="field__input">Имя файла</span></div></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Поле поиска</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="field"><svg><use href="#i-search"/></svg><span class="field__input t-sm">поиск</span></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field field--focus"><svg><use href="#i-search"/></svg><span class="field__input t-sm">поиск</span><span class="field__caret"></span></div></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field"><svg><use href="#i-search"/></svg><span class="field__input t-sm t-faint">ничего не найдено</span></div></div><div class="comp__lab">пусто</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field field--disabled"><svg><use href="#i-search"/></svg><span class="field__input t-sm">поиск</span></div></div><div class="comp__lab">отключено</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field"><svg><use href="#i-search"/></svg><span class="field__input t-sm">поиск</span><span class="t-mono t-sm t-faint">Ctrl+K</span></div></div><div class="comp__lab">с подсказкой</div></div>
+  </div>
+</div>
+
+<!-- ПЕРЕКЛЮЧАТЕЛИ -->
+<h2 class="page__h2">Переключатели и флажки</h2>
+<p class="page__note">Переключатель 40×22, ручка 16 px, ход 18 px. Флажок 18×18 со скруглением 4 px. Радиокнопка 18×18. Цель нажатия — 40 px за счёт поля вокруг.</p>
+
+<div class="comp">
+  <div class="comp__name">Переключатель</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="switch"><span class="switch__knob"></span></span></div><div class="comp__lab">выключен</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="switch switch--hover"><span class="switch__knob"></span></span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="switch switch--on"><span class="switch__knob"></span></span></div><div class="comp__lab">включён</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="switch switch--on switch--focus"><span class="switch__knob"></span></span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="switch switch--disabled"><span class="switch__knob"></span></span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Флажок</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="check"><svg><use href="#i-check"/></svg></span></div><div class="comp__lab">снят</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="check check--hover"><svg><use href="#i-check"/></svg></span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="check check--on"><svg><use href="#i-check"/></svg></span></div><div class="comp__lab">установлен</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="check check--on check--focus"><svg><use href="#i-check"/></svg></span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="check check--on check--disabled"><svg><use href="#i-check"/></svg></span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Радиокнопка</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="radio"><span class="radio__dot"></span></span></div><div class="comp__lab">не выбрана</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="radio radio--hover"><span class="radio__dot"></span></span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="radio radio--on"><span class="radio__dot"></span></span></div><div class="comp__lab">выбрана</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="radio radio--on radio--focus"><span class="radio__dot"></span></span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="radio radio--on" style="opacity:.5;"><span class="radio__dot"></span></span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<!-- СЕГМЕНТЫ -->
+<h2 class="page__h2">Сегменты и ползунок</h2>
+<p class="page__note">Сегмент — одна кассета 32 px, вкладки внутри по 5 px, скругление 8 px. Ползунок: дорожка 4 px, ручка 16 px, цель нажатия 24 px по высоте.</p>
+
+<div class="comp">
+  <div class="comp__name">Сегментированный переключатель</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="seg"><span class="seg__item seg__item--on">Тёмная</span><span class="seg__item">Светлая</span></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="seg"><span class="seg__item seg__item--on">Тёмная</span><span class="seg__item" style="background:var(--raised);color:var(--text);">Светлая</span></div></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="seg"><span class="seg__item">Тёмная</span><span class="seg__item seg__item--on">Светлая</span></div></div><div class="comp__lab">выбрано</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="seg seg--focus"><span class="seg__item">Тёмная</span><span class="seg__item seg__item--on">Светлая</span></div></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="seg" style="opacity:.55;"><span class="seg__item">Тёмная</span><span class="seg__item">Светлая</span></div></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Ползунок</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="slider"><div class="slider__track"><div class="slider__fill" style="width:40%;"></div></div><div class="slider__thumb" style="left:40%;"></div></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="slider"><div class="slider__track" style="border-color:var(--accent);"><div class="slider__fill" style="width:40%;"></div></div><div class="slider__thumb" style="left:40%;"></div></div></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="slider"><div class="slider__track"><div class="slider__fill" style="width:64%;"></div></div><div class="slider__thumb" style="left:64%;background:var(--accent);"></div></div></div><div class="comp__lab">перетаскивание</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="slider slider--focus"><div class="slider__track"><div class="slider__fill" style="width:64%;"></div></div><div class="slider__thumb" style="left:64%;"></div></div></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="slider slider--disabled"><div class="slider__track"><div class="slider__fill" style="width:64%;"></div></div><div class="slider__thumb" style="left:64%;"></div></div></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<!-- МЕНЮ -->
+<h2 class="page__h2">Меню и подсказка</h2>
+<p class="page__note">Панель меню 240 px минимум, скругление 10 px, тень средняя. Строка 32 px, иконка 20 px слева, сочетание клавиш моноширинным справа. Разделитель — 1 px, отступ 6 px.</p>
+
+<div class="comp">
+  <div class="comp__name">Меню</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="menu"><div class="menu__item"><svg><use href="#i-notes"/></svg>Новая заметка</div><div class="menu__item"><svg><use href="#i-files"/></svg>Открыть</div></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="menu"><div class="menu__item menu__item--hover"><svg><use href="#i-notes"/></svg>Новая заметка</div></div></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="menu"><div class="menu__item menu__item--disabled"><svg><use href="#i-paste" /></svg>Вставить</div></div></div><div class="comp__lab">отключено</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="menu"><div class="menu__item"><svg><use href="#i-plus"/></svg>Новая заметка<span class="menu__key">Ctrl+N</span></div><div class="menu__sep"></div></div></div><div class="comp__lab">с разделителем</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="tip"><svg style="width:16px;height:16px;"><use href="#i-info"/></svg>Сбросить выбор</div></div><div class="comp__lab">подсказка</div></div>
+  </div>
+</div>
+
+<!-- СПИСОК И ПРОКРУТКА -->
+<h2 class="page__h2">Список, прокрутка, плитка задачи</h2>
+<p class="page__note">Строка списка 32 px, при выборе — акцентная заливка 16 % и вертикальная черта 1 px слева. Дорожка прокрутки 12 px, ползунок 8 px. Плитка задачи 44×40.</p>
+
+<div class="comp">
+  <div class="comp__name">Строка списка</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="list" style="width:100%;"><div class="list__row"><svg><use href="#i-files"/></svg>Архив</div></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="list" style="width:100%;"><div class="list__row list__row--hover"><svg><use href="#i-files"/></svg>Архив</div></div></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="list" style="width:100%;"><div class="list__row list__row--on"><svg><use href="#i-files"/></svg>Архив</div></div></div><div class="comp__lab">выбрано</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="list" style="width:100%;"><div class="list__row list__row--off"><svg><use href="#i-files"/></svg>Архив</div></div></div><div class="comp__lab">отключено</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="list" style="width:100%;"><div class="list__row tile--focus"><svg><use href="#i-files"/></svg>Архив</div></div></div><div class="comp__lab">фокус</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Прокрутка</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><div class="sb sb--v" style="height:88px;width:12px;"><div class="sb__thumb" style="top:0;height:34px;"></div></div></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="sb sb--v" style="height:88px;width:12px;"><div class="sb__thumb" style="top:8px;height:34px;background:var(--accent);"></div></div></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="sb sb--v" style="height:88px;width:12px;"><div class="sb__thumb" style="top:18px;height:34px;background:var(--accent);"></div></div></div><div class="comp__lab">перетаскивание</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="sb sb--v" style="height:88px;width:12px;"><div class="sb__thumb" style="top:36px;height:34px;"></div></div></div><div class="comp__lab">сдвинута</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="sb sb--h" style="width:120px;height:12px;"><div class="sb__thumb" style="left:20px;width:44px;"></div></div></div><div class="comp__lab">горизонтальная</div></div>
+  </div>
+</div>
+
+<div class="comp">
+  <div class="comp__name">Плитка задачи</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="tile"><svg><use href="#i-notes"/></svg></span></div><div class="comp__lab">обычное</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="tile tile--hover"><svg><use href="#i-notes"/></svg></span></div><div class="comp__lab">наведение</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="tile tile--on"><svg><use href="#i-notes"/></svg></span></div><div class="comp__lab">активное окно</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="tile tile--focus"><svg><use href="#i-notes"/></svg></span></div><div class="comp__lab">фокус</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="tile" style="opacity:.5;"><svg><use href="#i-notes"/></svg></span></div><div class="comp__lab">отключено</div></div>
+  </div>
+</div>
+
+<!-- ОКНО -->
+<h2 class="page__h2">Рамка окна</h2>
+<p class="page__note">Заголовок 40 px, рамка 1 px, скругление 12 px, триглухая тень 18/48 при 55 % альфы. Кнопки заголовка — сплавленная капсула из трёх круглых кнопок 24 px справа. Активное окно помечается лучом 44×3 px.</p>
+
+<div class="comp">
+  <div class="comp__name">Окно</div>
+  <div class="comp__states">
+    <div class="comp__cell" style="grid-column: span 2;"><div class="comp__demo"><div class="win win--focus" style="position:relative;width:100%;height:120px;"><div class="win__bar"><span class="win__ray"></span><span class="win__icon"><svg><use href="#i-notes"/></svg></span><span class="win__title">Заметки</span><div class="caption"><span class="caption__btn"><svg><use href="#i-minus"/></svg></span><span class="caption__btn"><svg><use href="#i-window"/></svg></span><span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span></div></div></div></div><div class="comp__lab">в фокусе — луч на верхней кромке</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="win" style="position:relative;width:100%;height:120px;"><div class="win__bar"><span class="win__icon"><svg><use href="#i-terminal"/></svg></span><span class="win__title">Консоль</span><div class="caption"><span class="caption__btn"><svg><use href="#i-minus"/></svg></span><span class="caption__btn"><svg><use href="#i-window"/></svg></span><span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span></div></div></div></div><div class="comp__lab">без фокуса</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="win win--ghost" style="position:relative;width:100%;height:120px;"><div class="win__bar"><span class="win__icon"><svg><use href="#i-notes"/></svg></span><span class="win__title">Заметки</span></div></div></div><div class="comp__lab">перетаскивание</div></div>
+  </div>
+</div>
+
+<!-- СВЕТЛАЯ ТЕМА -->
+<div class="comp comp--light" data-theme="light" data-accent="aurora">
+  <div class="comp__name">Те же компоненты в светлой теме</div>
+  <div class="comp__note">Тёмная тема основная, светлая — вторая. Акцент светлой темы — тёмный (#0B8570), тёмной — светлый (#4FD1B5).</div>
+  <div class="comp__states">
+    <div class="comp__cell"><div class="comp__demo"><span class="btn btn--primary">Сохранить</span></div><div class="comp__lab">кнопка</div></div>
+    <div class="comp__cell"><div class="comp__demo"><div class="field field--focus"><span class="field__input">Имя</span><span class="field__caret"></span></div></div><div class="comp__lab">поле</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="switch switch--on"><span class="switch__knob"></span></span></div><div class="comp__lab">переключатель</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="check check--on"><svg><use href="#i-check"/></svg></span></div><div class="comp__lab">флажок</div></div>
+    <div class="comp__cell"><div class="comp__demo"><span class="tile tile--on"><svg><use href="#i-notes"/></svg></span></div><div class="comp__lab">плитка</div></div>
+  </div>
+</div>
+
+</main>
+</body>
+</html>

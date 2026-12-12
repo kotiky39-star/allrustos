@@ -1,0 +1,7 @@
+/target
+/build
+/dist
+/backups
+__pycache__/
+*.pyc
+*.zip

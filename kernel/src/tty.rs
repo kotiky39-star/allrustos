@@ -1,0 +1,99 @@
+//! Терминал для пользовательских процессов: стандартный ввод в каноническом режиме.
+//!
+//! Строка набирается с эхом и редактированием (Backspace, Ctrl+U), отдаётся
+//! процессу по Enter; Ctrl+D на пустой строке — конец файла. Если буфер
+//! процесса меньше строки, остаток сохраняется до следующего `read`.
+//! Читать клавиатуру может только процесс переднего плана; фоновые процессы
+//! сразу получают конец файла. Ctrl+C перехватывает драйвер клавиатуры
+//! (завершает процесс переднего плана).
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+use abi::sys::errno;
+
+use crate::keyboard::{self, Key};
+use crate::scheduler;
+use crate::sync::SpinLock;
+
+const MAX_LINE: usize = 1024;
+
+/// Непрочитанный остаток последней строки.
+static PENDING: SpinLock<VecDeque<u8>> = SpinLock::new("tty", VecDeque::new());
+
+fn echo(bytes: &[u8]) {
+    crate::console::write_bytes(bytes);
+}
+
+/// Читает строку с клавиатуры (с эхом). Пустой результат — конец файла.
+fn read_line() -> Result<Vec<u8>, i64> {
+    let mut line = Vec::new();
+    loop {
+        let event = keyboard::read_key_interruptible().ok_or(errno::EINTR)?;
+        match event.key {
+            Key::Enter => {
+                echo(b"\n");
+                line.push(b'\n');
+                return Ok(line);
+            }
+            Key::Backspace => {
+                if line.pop().is_some() {
+                    echo(b"\x08 \x08");
+                }
+            }
+            Key::Char(4) => {
+                if line.is_empty() {
+                    return Ok(line);
+                }
+            }
+            Key::Char(0x15) => {
+                for _ in 0..line.len() {
+                    echo(b"\x08 \x08");
+                }
+                line.clear();
+            }
+            Key::Char(c) if (0x20..0x7F).contains(&c) => {
+                if line.len() < MAX_LINE - 1 {
+                    line.push(c);
+                    echo(&[c]);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `read(0, ...)` для текущего процесса.
+pub fn read(buf: &mut [u8]) -> Result<usize, i64> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    if scheduler::foreground() != scheduler::current_pid() {
+        return Ok(0);
+    }
+    let pending_empty = PENDING.lock().is_empty();
+    if pending_empty {
+        let line = read_line()?;
+        if line.is_empty() {
+            return Ok(0);
+        }
+        PENDING.lock().extend(line);
+    }
+    let mut pending = PENDING.lock();
+    let n = buf.len().min(pending.len());
+    for (slot, byte) in buf.iter_mut().zip(pending.drain(..n)) {
+        *slot = byte;
+    }
+    Ok(n)
+}
+
+/// WP7.5: есть ли готовые к чтению данные (для `poll`): в каноническом режиме
+/// `read` вернёт данные, только если строка уже набрана.
+pub fn readable() -> bool {
+    !PENDING.lock().is_empty()
+}
+
+/// Сбрасывает недочитанный ввод (при смене процесса переднего плана).
+pub fn flush() {
+    PENDING.lock().clear();
+}

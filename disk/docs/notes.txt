@@ -1,0 +1,6 @@
+Notes
+=====
+* The kernel lives in the higher half (0xffffffff80000000).
+* All physical memory is mapped at 0xffff800000000000 (HHDM).
+* User programs are loaded at 0x400000 with their own page tables.
+* System calls: int 0x80, number in rax, arguments in rdi, rsi, rdx, r10.

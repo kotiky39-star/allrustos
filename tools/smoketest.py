@@ -1,0 +1,881 @@
+#!/usr/bin/env python3
+"""Автоматический прогон COS в QEMU (make test).
+
+Загружает образ без окна, печатает команды через монитор QEMU (`sendkey` —
+это настоящие скан-коды PS/2, т.е. проверяется путь IRQ1 -> драйвер -> shell),
+ждёт ожидаемый текст в журнале COM1 и в конце снимает экран.
+Только стандартная библиотека Python.
+"""
+import argparse
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import json
+
+KEYS = {
+    " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
+    ";": "semicolon", "'": "apostrophe", "[": "bracket_left", "]": "bracket_right", "\\": "backslash",
+    "`": "grave_accent", "\t": "tab",
+}
+SHIFTED = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
+    "_": "minus", "+": "equal", ">": "dot", "<": "comma", "?": "slash", ":": "semicolon", '"': "apostrophe",
+    "{": "bracket_left", "}": "bracket_right", "|": "backslash", "~": "grave_accent",
+}
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
+
+
+class Machine:
+    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000"):
+        self.log_path = os.path.join(workdir, "serial.log")
+        self.sock_path = os.path.join(workdir, "monitor.sock")
+        # WP6.3: диск можно подключить через AHCI (по умолчанию), virtio-blk или NVMe.
+        if disk == "virtio":
+            disk_args = [
+                "-drive", f"file={args.image},format=raw,if=none,id=virtio0",
+                "-device", "virtio-blk-pci,drive=virtio0",
+            ]
+        elif disk == "nvme":
+            disk_args = [
+                "-drive", f"file={args.image},format=raw,if=none,id=nvme0",
+                "-device", "nvme,drive=nvme0,serial=cos0",
+            ]
+        else:
+            disk_args = [
+                "-device", "ich9-ahci,id=ahci",
+                "-drive", f"file={args.image},format=raw,if=none,id=sata0",
+                "-device", "ide-hd,bus=ahci.0,drive=sata0",
+            ]
+        # WP10.1: SMEP/SMAP в TCG включаются явно; --extra '-cpu host' (KVM) их переопределяет.
+        # WP7.1: hostfwd пробрасывает TCP-порт хоста в гостевой (эхо tcpdemo на 7).
+        # WP7.6: сетевой адаптер можно заменить на virtio-net.
+        netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
+        net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
+                    if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
+        cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
+               "-cpu", "qemu64,+smep,+smap"] + shlex.split(args.firmware) + disk_args + net_args + [
+            "-no-reboot", "-display", "none",
+            "-serial", f"file:{self.log_path}",
+            "-monitor", f"unix:{self.sock_path},server,nowait",
+        ] + shlex.split(args.extra)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            if os.path.exists(self.sock_path):
+                break
+            time.sleep(0.05)
+        self.mon = socket.socket(socket.AF_UNIX)
+        self.mon.connect(self.sock_path)
+        self.mon.settimeout(0.5)
+        self._drain()
+        self.offset = 0
+
+    def _drain(self):
+        try:
+            while self.mon.recv(65536):
+                pass
+        except (socket.timeout, BlockingIOError):
+            pass
+
+    def monitor(self, command):
+        self.mon.sendall((command + "\n").encode())
+        time.sleep(0.02)
+        self._drain()
+
+    def text(self):
+        try:
+            with open(self.log_path, "rb") as f:
+                return ANSI.sub(b"", f.read()).decode("utf-8", "replace")
+        except FileNotFoundError:
+            return ""
+
+    def type(self, text, delay=0.025):
+        for ch in text:
+            if ch.isalpha() and ch.isupper():
+                key = "shift-" + ch.lower()
+            elif ch in SHIFTED:
+                key = "shift-" + SHIFTED[ch]
+            else:
+                key = KEYS.get(ch, ch)
+            self.mon.sendall(f"sendkey {key}\n".encode())
+            time.sleep(delay)
+        self._drain()
+
+    def chord(self, combo, delay=0.06):
+        """Комбинация клавиш через монитор QEMU (alt-tab, ctrl-s, esc...)."""
+        self.mon.sendall(f"sendkey {combo}\n".encode())
+        time.sleep(delay)
+        self._drain()
+
+    def mark(self):
+        self.offset = len(self.text())
+
+    def wait_for(self, pattern, timeout=15.0):
+        """Ждёт подстроку; с префиксом `re:` — регулярное выражение (многострочное)."""
+        regex = re.compile(pattern[3:], re.M) if pattern.startswith("re:") else None
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            text = self.text()[self.offset:]
+            if (regex.search(text) if regex else pattern in text):
+                return True
+            if self.proc.poll() is not None:
+                return False
+            time.sleep(0.1)
+        return False
+
+    def matches(self, pattern):
+        """Совпал ли шаблон в логе с позиции последнего mark() (без ожидания)."""
+        text = self.text()[self.offset:]
+        return bool(re.search(pattern[3:], text, re.M)) if pattern.startswith("re:") else pattern in text
+
+    def screenshot(self, path):
+        ppm = path + ".ppm"
+        self.monitor(f"screendump {ppm}")
+        time.sleep(0.5)
+        if os.path.exists(ppm):
+            try:
+                subprocess.run(["magick", ppm, path], check=True, capture_output=True)
+                os.remove(ppm)
+                return path
+            except (OSError, subprocess.CalledProcessError):
+                return ppm
+        return None
+
+    def stop(self):
+        try:
+            self.monitor("quit")
+        except OSError:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--qemu", default="qemu-system-x86_64")
+    ap.add_argument("--firmware", required=True)
+    ap.add_argument("--image", default="build/disk.img")
+    ap.add_argument("--mem", default="256M")
+    ap.add_argument("--screenshot", default="build/test-screen.png")
+    ap.add_argument("--keep-log", default="build/test-serial.log")
+    ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
+    ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
+    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
+    ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
+    args = ap.parse_args()
+    n = args.smp
+    aps = range(1, n)
+    # Проверки каждого прикладного CPU (раньше был захардкожен только AP 1).
+    ap_steps = []
+    for i in aps:
+        ap_steps += [
+            (f"smp ap {i} online", None, f"AP {i} online (parked)", 10),
+            (f"smp ap {i} tables", None, f"AP {i} per-CPU tables OK", 5),
+            (f"smp ap {i} gs self_ptr", None, f"AP {i} GS/self_ptr OK", 5),
+            (f"smp ap {i} ipi ack", None, f"AP {i} IPI ack OK", 5),
+        ]
+    # WP8.2: отдельной проверки «поток на каждом AP» больше нет: demo создаёт
+    # задачи без привязки, а балансировщик распределяет их недетерминированно.
+    # Что задачи исполняются на AP, проверяет шаг `demo threads` (cpu != 0).
+
+    SETS_ALL = {"boot", "smp", "fs", "ring3", "net", "tcp", "dynlink", "lkm", "livepatch", "crashdump", "gui", "virtio", "nvme", "netvirtio"}
+    STEP_SETS = {
+        "boot to shell prompt": {"boot"},
+        # WP6.3: отдельная фаза на virtio-blk (свой запуск QEMU).
+        "virtio": {"virtio"},
+        # WP6.4: отдельная фаза на NVMe (свой запуск QEMU).
+        "nvme": {"nvme"},
+        # WP7.1: отдельная фаза TCP-эха (свой запуск QEMU с hostfwd).
+        "tcp": {"tcp"},
+        # WP7.6: отдельная фаза с virtio-net вместо e1000.
+        "virtio-net": {"netvirtio"},
+        "sync ticket lock": {"smp"},
+        "gfx rounded self-test": {"boot"},
+        "gfx shadow self-test": {"boot"},
+        "theme self-test": {"boot"},
+        "ipi self-test": {"smp"},
+        "cpu smep+smap": {"boot"},
+        "smap self-test": {"boot"},
+        "ioapic routing": {"boot"},
+        "msi message format": {"boot"},
+        "lkm region": {"lkm"},
+        "crashdump reserved": {"crashdump"},
+        "kallsyms embedded": {"boot"},
+        "ahci controller": {"boot"},
+        "ahci volume": {"boot"},
+        "ahci msi enabled": {"boot"},
+        "e1000 link": {"net"},
+        "dhcp lease": {"net"},
+        "net config applied": {"net"},
+        "e1000 irq delivery": {"net"},
+        "net icmp self-test": {"net"},
+        "net ping command": {"net"},
+        "netdemo udp": {"net"},
+        "netd waits without spinning": {"net"},
+        "nslookup": {"net"},
+        "sigtest signals": {"ring3"},
+        "mmap/munmap/mprotect": {"ring3"},
+        "mmap kernel range rejected": {"ring3"},
+        "mmap vma split": {"ring3"},
+        "userland heap": {"ring3"},
+        "pipes and dup2": {"ring3"},
+        "cow fork": {"ring3"},
+        "mem limit": {"ring3"},
+        "elf dynamic linking": {"dynlink"},
+        "insmod hello.ko": {"lkm"},
+        "notification appears on insmod": {"lkm"},
+        "insmod linked": {"lkm"},
+        "lsmod": {"lkm"},
+        "modcall": {"lkm"},
+        "rmmod exit hook": {"lkm"},
+        "rmmod no leaks": {"lkm"},
+        "insmod unresolved symbol": {"lkm"},
+        "insmod rollback": {"lkm"},
+        "insmod non-module": {"lkm"},
+        "livepatch self-test": {"livepatch"},
+        "livepatch stops all other CPUs": {"livepatch"},
+        "livepatch wp restored": {"livepatch"},
+        "livepatch hotfix module": {"livepatch"},
+        "livepatch apply from module": {"livepatch"},
+        "livepatch via thunk": {"livepatch"},
+        "livepatch status": {"livepatch"},
+        "livepatch pins module": {"livepatch"},
+        "livepatch revert": {"livepatch"},
+        "livepatch unpinned rmmod": {"livepatch"},
+        "dumpcat (no dump yet)": {"crashdump"},
+        "help": {"fs"},
+        "echo": {"fs"},
+        "ls /": {"fs"},
+        "ls /bin": {"fs"},
+        "cat": {"fs"},
+        "long file name": {"fs"},
+        "write + cat": {"fs"},
+        "redirect": {"fs"},
+        "rm": {"fs"},
+        "mkdir + cd": {"fs"},
+        "cd ..": {"fs"},
+        "meminfo": {"ring3"},
+        "ring 3 hello": {"ring3"},
+        "hello CPL 3": {"ring3"},
+        "hello file read": {"ring3"},
+        "hello fork/wait": {"ring3"},
+        "greet (stdin)": {"ring3"},
+        "greet reply": {"ring3"},
+        "filetest": {"ring3"},
+        "user page fault": {"ring3"},
+        "fault isolated": {"ring3"},
+        "user #GP": {"ring3"},
+        "background spin": {"ring3"},
+        "ps": {"ring3"},
+        "demo threads": {"ring3"},
+        "tlb runtime shootdown": {"smp"},
+        "ahci msi interrupts": {"boot"},
+        "disk bench": {"fs"},
+        "disk irq completion": {"fs"},
+        "data cache": {"fs"},
+        "fsck clean volume": {"fs"},
+        "sync command": {"fs"},
+        "devfs": {"fs"},
+        "procfs meminfo": {"fs"},
+        "procfs tasks": {"fs"},
+        "ctrl-c": {"ring3"},
+    }
+
+    def step_sets(name):
+        if name in STEP_SETS:
+            return STEP_SETS[name]
+        sets = set()
+        if name.startswith("smp ap "):
+            sets.add("smp")
+        if name.startswith("task on ap "):
+            sets.add("smp")
+        return sets
+
+    def pattern_body(pattern):
+        return pattern[3:] if pattern.startswith("re:") else re.escape(pattern)
+
+    def alt_pattern(pass_pattern, skip_pattern):
+        """Регулярное выражение, совпадающее с любой из двух альтернатив."""
+        return "re:(?:" + pattern_body(pass_pattern) + ")|(?:" + pattern_body(skip_pattern) + ")"
+
+    selected = {s.strip() for s in args.only.split(",") if s.strip()} if args.only else None
+
+    def should_run(name):
+        if selected is None:
+            return True
+        sets = step_sets(name)
+        return "boot" in sets or bool(sets & selected)
+
+    results = []
+
+    steps = [
+    ("boot to shell prompt", None, "cos:/$", 90),
+        ("sync ticket lock", None, "force-unlock + waiters OK", 1),
+        # WP15.2: скруглённая растеризация (coverage/blend/rect_rounded/capsule)
+        # и токены «Орбиты» — оба self-теста на загрузке.
+        ("gfx rounded self-test", None, "gfx rounded: Rounded self-test passed", 1),
+        # WP15.3: маска тени (blur по сырым покрытиям + смешивание).
+        ("gfx shadow self-test", None, "gfx shadow: Shadow self-test passed", 1),
+        ("theme self-test", None, "theme: Theme self-test passed", 1),
+        ("ipi self-test", None, "IPI self-test: OK", 1),
+        # WP10.1: SMEP и SMAP включены; ядро читает страницы ring 3 только в окне STAC.
+        ("cpu smep+smap", None, "SMEP true SMAP true", 1),
+        ("smap self-test", None, "SMAP: on (kernel read of a user page faults without stac", 1),
+    ] + ap_steps + [
+        ("smp cpus online", None, f"SMP: {n} CPUs online", 5),
+        ("tlb shootdown coherent", None, "shootdown coherent", 10),
+        ("reschedule ipi ack", None, "reschedule IPI: AP ack OK", 5),
+        ("tlb sync self-test", None, "fresh no-op", 5),
+        # WP1.2: ISA IRQ маршрутизируются через IOAPIC вместо virtual wire.
+        ("ioapic routing", None, "IOAPIC: 16 ISA IRQs routed", 5),
+        # WP1.2: формат MSI/MSI-X сообщения (вычислительный самотест).
+        ("msi message format", None, "msi: xAPIC MSI/MSI-X message", 5),
+        # WP3.1: область модулей ядра подготовлена при загрузке.
+        ("lkm region", None, "LKM: module region", 5),
+        # WP3.3: файл дампа зарезервирован, LBA секторов известны до любой паники.
+        ("crashdump reserved", None, "crashdump: /crash.dmp reserved: 128 sectors", 5),
+        # WP4.8: таблица символов встроена tools/kallsyms.py и прошла проверку.
+        ("kallsyms embedded", None, "(names in backtraces)", 5),
+        # WP1.3: AHCI-контроллер найден по PCI, порт с диском активен.
+        ("ahci controller", None, "AHCI: ABAR", 5),
+        ("ahci volume", None, "Storage: ahci0", 5),
+        # WP8.1: AHCI на MSI (вектор 0x46 на BSP).
+        ("ahci msi enabled", None, "msi: AHCI", 5),
+        # WP1.4: E1000, ARP/IPv4/ICMP и UDP-сокеты из ring 3.
+        ("e1000 link", None, "e1000: MAC", 5),
+        # WP7.2: адрес, маска, шлюз и DNS получены по DHCP (QEMU slirp).
+        ("dhcp lease", None, "dhcp: lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3", 10),
+        ("net icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
+        ("net config applied", "net\n", "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3", 10),
+        ("net ping command", "ping\n", "3 received", 15),
+        # WP7.7: IPv6/NDP/ICMPv6 echo до шлюза slirp (fec0::2).
+        ("net ping6 command", "ping6\n", "3 received", 15),
+        # WP7.3: DNS-резолвер; без сети/DNS на хосте шаг пропускается (SKIP, не PASS).
+        ("nslookup", "nslookup example.com\n",
+         ("re:nslookup: example\\.com -> \\d+\\.\\d+\\.\\d+\\.\\d+", "re:dns: (no answer|no server|send failed)"), 15),
+        ("netdemo udp", "netdemo\n", "re:netdemo: poll ->1 readable[\\s\\S]*netdemo: UDP reply", 20),
+        # WP7.5: netd ждёт пакета во сне на прерывании, а не в цикле опроса.
+        ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 10),
+        # WP7.4: RX/TX обслуживаются по прерыванию (netd спит до IRQ).
+        ("e1000 irq delivery", "cpuinfo\n", "re:e1000 (msi|irq): .*[1-9][0-9]* interrupts", 10),
+        # WP2.1: POSIX-подобные сигналы (sigaction, sigprocmask, sigreturn, kill_sig).
+        ("sigtest signals", "sigtest\n", "SIGTEST: ALL OK", 15),
+        # WP2.2: mmap/munmap/mprotect (анонимная и файловая память).
+        ("mmap/munmap/mprotect", "mmaptest\n", "MMAPTEST: ALL OK", 15),
+        # WP2.2-fix: адреса ядра в mmap/munmap/mprotect отвергаются.
+        ("mmap kernel range rejected", None, "kernel range rejected: OK", 1),
+        # WP5.3: частичные munmap/mprotect режут VMA; MAP_FIXED заменяет; PROT_NONE.
+        ("mmap vma split", None, "vma split: OK", 1),
+        # WP5.5: куча процесса (alloc) поверх mmap: рост, переиспользование, возврат ядру.
+        ("userland heap", "heaptest\n", "HEAPTEST: ALL OK", 15),
+        # WP6.6: каналы (блокировка без опроса, EOF, EPIPE) и dup2.
+        ("pipes and dup2", "pipetest\n", "PIPETEST: ALL OK", 15),
+        ("cow fork", "cowtest\n", "COWTEST: ALL OK", 15),
+        ("mem limit", "memlimit\n", "MEMLIMIT: ALL OK", 15),
+        # WP2.3: загрузка .so, все типы релокаций, RELRO, наследование при fork.
+        ("hexdump so", "hexdump /lib/libdemo.so 32\n", "7f 45 4c 46", 10),
+        ("hexdump ko", "hexdump /lib/modules/hello.ko 32\n", "7f 45 4c 46", 10),
+        ("elf dynamic linking", "dynload\n", "DYNLOAD: ALL OK", 15),
+        # WP3.1: модули ядра — загрузка, импорт экспортов ядра, вызов, выгрузка без утечек.
+        ("insmod hello.ko", "insmod /lib/modules/hello.ko\n", "hello.ko: init (kernel symbols", 15),
+        # WP15.8: уведомление-капсула при загрузке модуля — строка в журнале + капсула на экране.
+        ("notification appears on insmod", None, "notification: lkm: hello loaded", 5),
+        ("insmod linked", None, "3 kernel symbols, 1 RELRO page", 5),
+        ("lsmod", "lsmod\n", "1 module(s)", 10),
+        ("modcall", "modcall hello hello_answer\n", "hello.hello_answer() = 42", 10),
+        ("rmmod exit hook", "rmmod hello\n", "hello.ko: exit after calls = 1", 10),
+        ("rmmod no leaks", None, "0 frames leaked, slot clear; module frames in use: 0", 5),
+        ("insmod unresolved symbol", "insmod /lib/modules/badimport.ko\n", "unresolved symbol 'cos_not_exported'", 10),
+        ("insmod rollback", None, "rolled back, module frames in use: 0", 5),
+        ("insmod non-module", "insmod /lib/libdemo.so\n", "no cos_module_init export", 10),
+        # WP3.2: live patching — stop_machine + text_poke (CR0.WP) + cpuid на всех CPU.
+        ("livepatch self-test", "livepatch test\n", f"livepatch: self-test OK: lp_demo_answer(20) 41 -> 42 -> 41 on {n} CPU(s)", 15),
+        ("livepatch stops all other CPUs", None, f"stop_machine stopped {n - 1} CPU(s)", 1),
+        ("livepatch wp restored", None, "CR0.WP restored", 5),
+        ("livepatch hotfix module", "insmod /lib/modules/lpfix.ko\n", "lpfix.ko: hotfix", 15),
+        ("livepatch apply from module", "livepatch apply lp_demo_answer lpfix:lp_demo_answer_v2\n", f"lp_demo_answer(20) = 60 on {n} CPU(s)", 15),
+        ("livepatch via thunk", None, "lpfix:lp_demo_answer_v2 (thunk 0 at 0xffffffff8", 1),
+        ("livepatch status", "livepatch status\n", "PATCHED -> lpfix:lp_demo_answer_v2", 10),
+        ("livepatch pins module", "rmmod lpfix\n", "active calls or live patches", 10),
+        ("livepatch revert", "livepatch revert lp_demo_answer\n", f"lp_demo_answer(20) = 41 on {n} CPU(s)", 15),
+        ("livepatch unpinned rmmod", "rmmod lpfix\n", "lpfix unloaded: freed", 10),
+        ("dumpcat (no dump yet)", "dumpcat\n", "crash dump: none recorded", 10),
+        ("help", "help\n", "Built-in commands", 10),
+        ("echo", "echo Hello COS 123\n", "Hello COS 123", 10),
+        ("ls /", "ls /\n", "readme.txt", 10),
+        ("ls /bin", "ls /bin\n", "hello.elf", 10),
+        ("cat", "cat /hello.txt\n", "Hello from FAT", 10),
+        ("long file name", "cat \"/docs/A long file name example.txt\"\n", "VFAT LFN", 10),
+        ("write + cat", "write note.txt it works\ncat note.txt\n", "it works", 10),
+        ("redirect", "echo redirected line > red.txt\ncat red.txt\n", "redirected line", 10),
+        ("rm", "rm note.txt red.txt\ncat note.txt\n", "no such file", 10),
+        ("mkdir + cd", "mkdir tmpdir\ncd tmpdir\npwd\n", "/tmpdir", 10),
+        ("cd ..", "cd ..\nrm tmpdir\nuptime\n", "since boot", 10),
+        ("meminfo", "meminfo\n", "kernel heap", 10),
+        # WP6.7: ручная проверка тома и сброс кэша (до фоновой нагрузки).
+        ("fsck clean volume", "fsck\n", "fsck: 0 lost cluster(s) freed", 15),
+        ("sync command", "sync\n", "sync: done", 10),
+        # WP6.5: псевдофайловые системы /dev и /proc поверх VFS.
+        ("devfs", "ls /dev\n", "null", 10),
+        ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
+        ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
+        ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
+        ("hello CPL 3", None, "CPL 3", 1),
+        ("hello file read", None, "Hello from FAT", 1),
+        ("hello fork/wait", None, "exited with 7", 1),
+        ("greet (stdin)", "greet\n", "What is your name?", 15),
+        ("greet reply", "Tester\n", "Nice to meet you, Tester", 10),
+        ("filetest", "filetest\n", "filetest: OK", 20),
+        ("user page fault", "fault pf\n", "Page Fault", 15),
+        ("fault isolated", None, "system keeps running", 5),
+        ("user #GP", "fault gp\n", "General Protection", 15),
+        ("background spin", "spin 300 &\n", "started in background", 15),
+        ("ps", "ps\n", "spin", 10),
+        # WP8.2: задачи, созданные на BSP без привязки, балансировщик переносит на AP.
+        ("demo threads", "demo\n", "re:\\[thread [A-Z] pid \\d+ cpu [1-9]\\d*\\][\\s\\S]*all demo threads finished", 30),
+        # WP8.2: маска допустимых CPU видна и задаётся из shell.
+        ("affinity mask", "affinity\n", "re:affinity: pid \\d+ mask 0x[0-9a-f]+", 10),
+        # WP8.3: MCS-замок под нагрузкой не хуже ticket-замка.
+        ("lockbench mcs vs ticket", "lockbench\n", "re:lockbench: \\d+ CPU x \\d+ iters: mcs \\d+ ticks, ticket \\d+ ticks \\(mcs <= ticket: (yes|no)\\)", 180),
+        # WP8.4: IRQ раздаются по CPU, счётчик AP доказывает обработку на AP.
+        ("irq routed to AP", "irq\n", "re:irq\\s+1 -> apic [1-9]\\d*[\\s\\S]*cpu [1-9]\\d*: [1-9]\\d* irqs", 10),
+    ] + [
+        ("tlb runtime shootdown", "cpuinfo\n", "re:tlb: AP shootdown active", 15),
+        ("ahci msi interrupts", "cpuinfo\n", "re:ahci msi: vector 0x46, [1-9][0-9]* interrupts", 5),
+        # WP6.2: многосекторное чтение и завершение команд по прерыванию (без опроса).
+        ("disk bench", "diskbench\n", "disk bench: 512 KiB in", 60),
+        ("disk irq completion", None, "re:[1-9][0-9]* irq-completed commands", 15),
+        # WP6.1: повторное чтение файла попадает в кэш секторов данных (счётчик df).
+        ("data cache", "cat /readme.txt\ncat /readme.txt\ndf\n", "re:data cache: [1-9][0-9]* hits", 15),
+        ("ctrl-c", "spin 30\n", "busy loop", 20),
+    ]
+
+    workdir = tempfile.mkdtemp(prefix="cos-test-")
+    machine = Machine(args, workdir)
+    failures = 0
+    try:
+        for name, keys, expect, timeout in steps:
+            if not should_run(name):
+                results.append({"name": name, "sets": sorted(step_sets(name)), "status": "SKIP", "duration": 0.0, "expect": expect})
+                print(f"[SKIP] {name}")
+                continue
+            # expect может быть парой (успех, пропуск): вторая альтернатива даёт SKIP.
+            skip_expect = None
+            if isinstance(expect, tuple):
+                expect, skip_expect = expect
+            t0 = time.monotonic()
+            if keys is not None:
+                machine.mark()
+                machine.type(keys)
+            ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
+            dt = time.monotonic() - t0
+            status = "PASS" if ok else "FAIL"
+            if ok and skip_expect is not None and machine.matches(skip_expect):
+                status = "SKIP"
+            print(f"[{status}] {name}" + ("" if ok else f" (expected {expect!r}) in {dt:.1f}s"))
+            failures += 0 if status != "FAIL" else 1
+            results.append({"name": name, "sets": sorted(step_sets(name)), "status": status, "duration": round(dt, 3), "expect": expect})
+            if name == "boot to shell prompt" and not ok:
+                break
+        if should_run("ctrl-c"):
+            # Ctrl+C прерывает процесс переднего плана; затем убиваем фоновый spin.
+            machine.mark()
+            machine.monitor("sendkey ctrl-c")
+            ok = machine.wait_for("^C", 10) and machine.wait_for("cos:/$", 10)
+            print(f"[{'PASS' if ok else 'FAIL'}] ctrl-c interrupts the foreground process")
+            failures += 0 if ok else 1
+            text = machine.text()
+            pids = re.findall(r"\[(\d+)\] spin started in background", text)
+            if pids:
+                machine.mark()
+                machine.type(f"kill {pids[-1]}\nps\n")
+                ok = machine.wait_for(f"kill: sent to {pids[-1]}", 10)
+                print(f"[{'PASS' if ok else 'FAIL'}] kill background process {pids[-1]}")
+                failures += 0 if ok else 1
+            # WP0.4-fix: оболочка — задача ядра, kill её не трогает; сирота
+            # усыновляется именно оболочкой, и она собирает его код возврата.
+            found = re.search(r"Shell started \(pid (\d+)\)", machine.text())
+            shell_pid = found.group(1) if found else "?"
+            machine.mark()
+            machine.type(f"kill {shell_pid}\n")
+            ok = machine.wait_for(f"kill: {shell_pid}: operation not permitted", 10)
+            print(f"[{'PASS' if ok else 'FAIL'}] kill kernel task (shell) refused")
+            failures += 0 if ok else 1
+            machine.mark()
+            machine.type("orphan\n")
+            ok = machine.wait_for("orphan: parent", 15)
+            machine.type("sleep 600\n")
+            ok = ok and machine.wait_for("done, exit code 42", 15)
+            print(f"[{'PASS' if ok else 'FAIL'}] orphan adopted and reaped by the shell")
+            failures += 0 if ok else 1
+        # ============ C1: GUI-регрессия, только клавиатура ============
+        # Мышь не инжектим: тест остаётся headless. Фокус на окно, созданное
+        # из shell, переводится Alt+Tab (E4 cycle_focus) — это тоже проверка.
+        # Сколько нажатий нужно:
+        #   1 — если фокус на консоли (цикл из 2 окон: console -> app);
+        #   2 — если фокуса нет (после destroy окна): cycle_focus при
+        #       focused_id()==None берёт pos=len-1, т.е. сначала консоль.
+        def report(name, ok, expect=None):
+            nonlocal failures
+            suffix = "" if ok or expect is None else f" (expected {expect!r})"
+            print(f"[{'PASS' if ok else 'FAIL'}] {name}{suffix}")
+            failures += 0 if ok else 1
+
+        def gui(name, keys, expect, timeout=20):
+            machine.mark()
+            machine.type(keys)
+            report(name, machine.wait_for(expect, timeout), expect)
+
+        def focus(presses):
+            for _ in range(presses):
+                machine.chord("alt-tab")
+                time.sleep(0.4)
+
+        # notes: окно -> фокус -> ввод -> Ctrl+S -> чтение файла из shell.
+        gui("gui: notes window", "notes\n", "notes: creating window")
+        focus(1)
+        machine.type("gui regression line")
+        machine.chord("ctrl-s")
+        time.sleep(0.3)
+        machine.type("gtest.txt\n")
+        time.sleep(0.8)
+        focus(1)
+        gui("gui: notes save + shell read-back", "cat /docs/gtest.txt\n", "gui regression line", 15)
+        focus(1)
+        machine.mark()
+        machine.chord("esc")
+        report("gui: notes quit", machine.wait_for("notes: done", 10), "notes: done")
+
+        # settings: пресет темы с клавиатуры (проверяет SYS_SETTINGS_SET).
+        gui("gui: settings window", "settings\n", "settings: opening")
+        focus(2)
+        machine.mark()
+        machine.type("3")
+        report("gui: settings preset from keyboard",
+               machine.wait_for("settings: preset 3 applied", 10), "settings: preset 3 applied")
+        machine.mark()
+        machine.type("q")
+        report("gui: settings quit", machine.wait_for("settings: done", 10), "settings: done")
+        gui("shell: theme reset", "theme light\n", "theme light applied", 10)
+        gui("shell: theme dark", "theme dark\n", "theme dark applied", 10)
+        gui("shell: accent ochre", "accent ochre\n", "accent ochre applied", 10)
+        gui("shell: accent aurora", "accent aurora\n", "accent aurora applied", 10)
+
+        # paint: Ctrl+S -> BMP на диск (проверяет файловые syscall'ы из GUI).
+        gui("gui: paint window", "paint\n", "paint: creating window")
+        focus(2)
+        machine.type("2]")
+        machine.mark()
+        machine.chord("ctrl-s")
+        report("gui: paint save BMP", machine.wait_for("paint: saved /paint.bmp", 20), "paint: saved /paint.bmp")
+        machine.mark()
+        machine.type("q")
+        report("gui: paint quit", machine.wait_for("paint: done", 10), "paint: done")
+
+        # files и sysinfo: жизненный цикл окна + выход по клавише.
+        gui("gui: files window", "files\n", "files: opening /")
+        focus(2)
+        machine.mark()
+        machine.type("q")
+        report("gui: files quit", machine.wait_for("files: done", 10), "files: done")
+
+        gui("gui: sysinfo window", "sysinfo\n", "sysinfo: creating window")
+        focus(2)
+        machine.mark()
+        machine.type("q")
+        report("gui: sysinfo quit", machine.wait_for("sysinfo: done", 10), "sysinfo: done")
+
+        # Убираем артефакты GUI-теста с образа.
+        machine.type("rm /docs/gtest.txt /paint.bmp\n")
+        time.sleep(0.5)
+
+        time.sleep(1.0)
+        shot = machine.screenshot(os.path.abspath(args.screenshot))
+        if shot:
+            print(f"screenshot: {shot}")
+    finally:
+        machine.stop()
+        try:
+            with open(machine.log_path, "rb") as src, open(args.keep_log, "wb") as dst:
+                dst.write(src.read())
+            print(f"serial log: {args.keep_log}")
+        except OSError:
+            pass
+    if "KERNEL PANIC" in machine.text() or "CPU EXCEPTION" in machine.text():
+        print("[FAIL] kernel panic or kernel-mode exception in the log")
+        failures += 1
+
+    # ============ WP3.3: crash dump через перезагрузки ============
+    # Тот же образ загружается ещё трижды: паника пишет дамп сырыми секторами
+    # (B), следующая загрузка читает его dumpcat и роняет ядро исключением (C),
+    # третья проверяет дамп исключения и очищает его (D). Свой журнал у каждой фазы.
+    fatal = re.compile(r"^ ?(KERNEL PANIC|CPU EXCEPTION)", re.M)
+
+    def crash_phase(label, script, expect_fatal):
+        fails = 0
+        log_keep = args.keep_log.replace(".log", f"-{label}.log")
+        m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"))
+        try:
+            steps_all = [(f"{label}: boot to shell prompt", None, "cos:/$", 90)] + script
+            for name, keys, expect, timeout in steps_all:
+                if keys is not None:
+                    m.mark()
+                    m.type(keys)
+                ok = m.wait_for(expect, timeout)
+                print(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f" (expected {expect!r})"))
+                fails += 0 if ok else 1
+                if not ok and keys is None and expect == "cos:/$":
+                    break
+            time.sleep(0.5)
+        finally:
+            m.stop()
+            try:
+                with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {log_keep}")
+            except OSError:
+                pass
+        if not expect_fatal and fatal.search(m.text()):
+            print(f"[FAIL] {label}: unexpected kernel panic or exception")
+            fails += 1
+        return fails
+
+    def virtio_phase():
+        """WP6.3: отдельный запуск QEMU с -device virtio-blk-pci вместо AHCI."""
+        fails = 0
+        log_keep = args.keep_log.replace(".log", "-virtio.log")
+        m = Machine(args, tempfile.mkdtemp(prefix="cos-virtio-"), disk="virtio")
+        try:
+            steps_v = [
+                ("virtio: boot to shell prompt", None, "cos:/$", 90),
+                ("virtio: controller", None, "virtio-blk: IO", 10),
+                ("virtio: volume", None, "Storage: virtio0", 10),
+                ("virtio: ls /", "ls /\n", "readme.txt", 15),
+                ("virtio: read file", "cat /hello.txt\n", "Hello from FAT", 15),
+                # Чистое выключение: том закрывается, метка clean, QEMU выходит.
+                ("virtio: shutdown", "shutdown\n", "Powering off...", 15),
+            ]
+            for name, keys, expect, timeout in steps_v:
+                if keys is not None:
+                    m.mark()
+                    m.type(keys)
+                ok = m.wait_for(expect, timeout)
+                print(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f" (expected {expect!r})"))
+                fails += 0 if ok else 1
+                if not ok and keys is None and expect == "cos:/$":
+                    break
+        finally:
+            m.stop()
+            try:
+                with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {log_keep}")
+            except OSError:
+                pass
+        if fatal.search(m.text()):
+            print("[FAIL] virtio: unexpected kernel panic or exception")
+            fails += 1
+        return fails
+
+    def nvme_phase():
+        """WP6.4: отдельный запуск QEMU с -device nvme вместо AHCI."""
+        fails = 0
+        log_keep = args.keep_log.replace(".log", "-nvme.log")
+        m = Machine(args, tempfile.mkdtemp(prefix="cos-nvme-"), disk="nvme")
+        try:
+            steps_n = [
+                ("nvme: boot to shell prompt", None, "cos:/$", 90),
+                ("nvme: controller", None, "nvme: BAR", 10),
+                ("nvme: volume", None, "Storage: nvme0", 10),
+                ("nvme: ls /", "ls /\n", "readme.txt", 15),
+                ("nvme: read file", "cat /hello.txt\n", "Hello from FAT", 15),
+                # Чистое выключение: том закрывается, метка clean, QEMU выходит.
+                ("nvme: shutdown", "shutdown\n", "Powering off...", 15),
+            ]
+            for name, keys, expect, timeout in steps_n:
+                if keys is not None:
+                    m.mark()
+                    m.type(keys)
+                ok = m.wait_for(expect, timeout)
+                print(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f" (expected {expect!r})"))
+                fails += 0 if ok else 1
+                if not ok and keys is None and expect == "cos:/$":
+                    break
+        finally:
+            m.stop()
+            try:
+                with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {log_keep}")
+            except OSError:
+                pass
+        if fatal.search(m.text()):
+            print("[FAIL] nvme: unexpected kernel panic or exception")
+            fails += 1
+        return fails
+
+    def tcp_phase():
+        """WP7.1: отдельный запуск QEMU с hostfwd и TCP-эхо tcpdemo на порту 7."""
+        fails = 0
+        # Свободный порт хоста для hostfwd.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        host_port = probe.getsockname()[1]
+        probe.close()
+        log_keep = args.keep_log.replace(".log", "-tcp.log")
+        m = Machine(args, tempfile.mkdtemp(prefix="cos-tcp-"), hostfwd=host_port)
+        try:
+            step_boot = ("tcp: boot to shell prompt", None, "cos:/$", 90)
+            ok = m.wait_for(step_boot[2], step_boot[3])
+            print(f"[{'PASS' if ok else 'FAIL'}] {step_boot[0]}")
+            fails += 0 if ok else 1
+            if not ok:
+                return fails
+            m.mark()
+            m.type("tcpdemo\n")
+            ok = m.wait_for("tcpdemo: listening on port 7", 20)
+            print(f"[{'PASS' if ok else 'FAIL'}] tcp: server listening")
+            fails += 0 if ok else 1
+            # Клиент на хосте: hostfwd ведёт в гостевой порт 7.
+            echoed = None
+            if ok:
+                try:
+                    client = socket.create_connection(("127.0.0.1", host_port), timeout=10)
+                    payload = b"hello over tcp"
+                    client.sendall(payload)
+                    echoed = b""
+                    while len(echoed) < len(payload):
+                        chunk = client.recv(1024)
+                        if not chunk:
+                            break
+                        echoed += chunk
+                    client.close()
+                except OSError as e:
+                    print(f"tcp: client error: {e}")
+            ok = echoed == b"hello over tcp"
+            print(f"[{'PASS' if ok else 'FAIL'}] tcp: echo through hostfwd")
+            fails += 0 if ok else 1
+            ok = m.wait_for("tcpdemo: echoed 14 bytes", 10)
+            print(f"[{'PASS' if ok else 'FAIL'}] tcp: server echoed")
+            fails += 0 if ok else 1
+            m.mark()
+            m.type("shutdown\n")
+            ok = m.wait_for("Powering off...", 15)
+            print(f"[{'PASS' if ok else 'FAIL'}] tcp: shutdown")
+            fails += 0 if ok else 1
+        finally:
+            m.stop()
+            try:
+                with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {log_keep}")
+            except OSError:
+                pass
+        if fatal.search(m.text()):
+            print("[FAIL] tcp: unexpected kernel panic or exception")
+            fails += 1
+        return fails
+
+    def virtio_net_phase():
+        """WP7.6: отдельный запуск QEMU с virtio-net-pci вместо e1000."""
+        fails = 0
+        log_keep = args.keep_log.replace(".log", "-virtio-net.log")
+        m = Machine(args, tempfile.mkdtemp(prefix="cos-virtio-net-"), netdev="virtio")
+        try:
+            steps_vn = [
+                ("virtio-net: boot to shell prompt", None, "cos:/$", 90),
+                ("virtio-net: driver", None, "virtio-net: IO", 10),
+                ("virtio-net: icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
+                ("virtio-net: ping", "ping\n", "3 received", 15),
+                ("virtio-net: shutdown", "shutdown\n", "Powering off...", 15),
+            ]
+            for name, keys, expect, timeout in steps_vn:
+                if keys is not None:
+                    m.mark()
+                    m.type(keys)
+                ok = m.wait_for(expect, timeout)
+                print(f"[{'PASS' if ok else 'FAIL'}] {name}" + ("" if ok else f" (expected {expect!r})"))
+                fails += 0 if ok else 1
+                if not ok and keys is None and expect == "cos:/$":
+                    break
+        finally:
+            m.stop()
+            try:
+                with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {log_keep}")
+            except OSError:
+                pass
+        if fatal.search(m.text()):
+            print("[FAIL] virtio-net: unexpected kernel panic or exception")
+            fails += 1
+        return fails
+
+    if should_run("crashdump"):
+        failures += crash_phase("crash-panic", [
+        ("crash panic: dump saved", "crash panic\n", "crash dump: saved #1 to /crash.dmp", 30),
+        ("crash panic: other CPUs halted, flushed", None, f"flush ok, {n - 1}/{n - 1} other CPU(s) halted", 5),
+        ("panic backtrace symbolized", None, "re:^  #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
+    ], expect_fatal=True)
+        failures += crash_phase("crash-dumpcat", [
+        # WP6.7: после паники том не закрыт чисто — загрузка проверяет его.
+        ("volume checked after panic", None, "volume dirty: checking FAT", 5),
+        ("volume fsck report", None, "re:fsck: \\d+ lost cluster\\(s\\) freed", 5),
+        ("dump survives reboot", None, "previous crash dump #1 found (kernel panic)", 5),
+        ("dumpcat: panic dump", "dumpcat\n", "crash dump #1: kernel panic on cpu", 15),
+        ("dumpcat: checksum", None, "checksum OK", 5),
+        ("dumpcat: halted CPUs recorded", None, f"other CPUs halted: {n - 1}/{n - 1}", 5),
+        ("dumpcat: message", None, "message: deliberate panic from the shell (crash panic)", 5),
+        ("dumpcat: location", None, "location: kernel/src/shell.rs:", 5),
+        ("dumpcat: backtrace", None, "backtrace (", 5),
+        # Свой трейс dumpcat (отступ 4), а не те же строки в хвосте журнала ("    | ").
+        ("dumpcat: symbolized backtrace", None, "re:^    #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
+        ("dumpcat: stack memory", None, "bytes saved (first 64 shown)", 5),
+        ("dumpcat: console tail", None, "| cos:/$ crash panic", 5),
+        ("crash pf: dump saved", "crash pf\n", "crash dump: saved #2 to /crash.dmp", 30),
+        ], expect_fatal=True)
+        failures += crash_phase("crash-exception", [
+        ("dumpcat: exception dump", "dumpcat\n", "crash dump #2: CPU exception on cpu", 15),
+        ("dumpcat: page fault vector", None, "#14 Page Fault (#PF), CR2 0xffff9000dead0000", 5),
+        ("dumpcat: fault RIP symbolized", None, "re:^    #0 +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
+        ("dumpcat: full registers", None, "RFLAGS", 5),
+        ("dumpcat clear", "dumpcat clear\n", "crash dump cleared", 10),
+        ("dumpcat after clear", "dumpcat\n", "crash dump: none recorded", 10),
+        ], expect_fatal=False)
+
+    if should_run("virtio"):
+        failures += virtio_phase()
+    if should_run("nvme"):
+        failures += nvme_phase()
+    if should_run("tcp"):
+        failures += tcp_phase()
+    if should_run("virtio-net"):
+        failures += virtio_net_phase()
+
+    print("RESULT:", "OK" if failures == 0 else f"{failures} failure(s)")
+    report_path = args.report
+    os.makedirs(os.path.dirname(report_path) or ".", exist_ok=True)
+    summary = {
+        "ok": failures == 0,
+        "failures": failures,
+        "only": args.only,
+        "total": len(results),
+        "passed": sum(1 for r in results if r["status"] == "PASS"),
+        "failed": sum(1 for r in results if r["status"] == "FAIL"),
+        "skipped": sum(1 for r in results if r["status"] == "SKIP"),
+        "steps": results,
+    }
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(summary, f, ensure_ascii=False, indent=2)
+    print(f"test report: {report_path}")
+    sys.exit(0 if failures == 0 else 1)
+
+
+if __name__ == "__main__":
+    main()

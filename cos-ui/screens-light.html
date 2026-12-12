@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="ru" data-theme="light" data-accent="aurora">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>COS — «Орбита-2» — экраны, светлая тема</title>
+<link rel="stylesheet" href="css/tokens.css">
+<link rel="stylesheet" href="css/cos.css">
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<symbol id="i-apps" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="3" width="5.5" height="5.5" rx="1.3"/><rect x="3" y="11.5" width="5.5" height="5.5" rx="1.3"/><rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1.3"/></symbol>
+<symbol id="i-search" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.8" cy="8.8" r="5.2"/><path d="M12.7 12.7 17 17"/></symbol>
+<symbol id="i-settings" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3"/><path d="M10 2.4v2.2M10 15.4v2.2M2.4 10h2.2M15.4 10h2.2M4.6 4.6 6.1 6.1M13.9 13.9l1.5 1.5M15.4 4.6 13.9 6.1M6.1 13.9l-1.5 1.5"/></symbol>
+<symbol id="i-terminal" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M6 8.2l2.4 2.3L6 12.8"/><path d="M10.8 12.8h3.6"/></symbol>
+<symbol id="i-notes" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.4 2.6h6l4 4v10.8H5.4z"/><path d="M11.4 2.6v4h4"/><path d="M8 11h4.4M8 14h3"/></symbol>
+<symbol id="i-brush" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 9.6 14.7 4.5a1.6 1.6 0 0 1 2.3 2.3l-5.1 5.1"/><path d="M9.6 9.6 6.2 13l1 1 3.4-3.4"/><path d="M6.2 14c-1.1.3-1.8 1.3-2.2 3.2 1.9-.4 2.9-1.1 3.2-2.2"/></symbol>
+<symbol id="i-files" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 6.4h4.9l1.6 2h8.3v7.6a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-gauge" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 14.6a8 8 0 1 1 13.6 0"/><path d="M10 13.2 13.2 8.4"/><circle cx="10" cy="13.2" r="1.1"/></symbol>
+<symbol id="i-bell" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2.9a4.6 4.6 0 0 0-4.6 4.6c0 3.6-1.4 4.8-1.4 4.8h12s-1.4-1.2-1.4-4.8A4.6 4.6 0 0 0 10 2.9z"/><path d="M8.4 15.3a1.8 1.8 0 0 0 3.2 0"/></symbol>
+<symbol id="i-wifi" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.9 8.3a11 11 0 0 1 14.2 0"/><path d="M5.5 11.3a7 7 0 0 1 9 0"/><path d="M8.1 14.3a2.9 2.9 0 0 1 3.8 0"/><circle cx="10" cy="16.7" r="0.85"/></symbol>
+<symbol id="i-bluetooth" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7.2 13 12.8 10 16V4l3 3.2-6 5.6"/></symbol>
+<symbol id="i-volume" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l4-3.4v10.8L7 12H4z"/><path d="M13.8 7.7a4.1 4.1 0 0 1 0 4.6"/><path d="M16 5.6a7.5 7.5 0 0 1 0 8.8"/></symbol>
+<symbol id="i-battery" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="6" width="12.8" height="8" rx="1.8"/><path d="M17.4 9.2v1.6"/><path d="M5.2 8.4v3.2"/></symbol>
+<symbol id="i-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.2 12.6A7 7 0 0 1 7.4 3.9a7 7 0 1 0 8.8 8.7z"/></symbol>
+<symbol id="i-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="3.8"/><path d="M10 2.3v1.8M10 15.9v1.8M2.3 10h1.8M15.9 10h1.8M4.6 4.6l1.3 1.3M14.1 14.1l1.3 1.3M15.4 4.6l-1.3 1.3M5.9 14.1l-1.3 1.3"/></symbol>
+<symbol id="i-power" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3v6.4"/><path d="M5.7 5.9a7 7 0 1 0 8.6 0"/></symbol>
+<symbol id="i-restart" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16.1 10a6.1 6.1 0 1 1-2-4.5"/><path d="M16.5 3.4v3.4h-3.4"/></symbol>
+<symbol id="i-user" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="3.2"/><path d="M4.3 17c0-3.2 2.6-5 5.7-5s5.7 1.8 5.7 5"/></symbol>
+<symbol id="i-network" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M2.6 10h14.8"/><ellipse cx="10" cy="10" rx="3.2" ry="7.4"/></symbol>
+<symbol id="i-display" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.8" width="15" height="9.4" rx="2"/><path d="M7 17h6"/><path d="M10 13.2V17"/></symbol>
+<symbol id="i-keyboard" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5.4" width="16" height="9.2" rx="2"/><path d="M5.6 9h.01M8.3 9h.01M11 9h.01M13.7 9h.01M15.6 9h.01M6.2 11.8h7.6"/></symbol>
+<symbol id="i-mouse" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2.8" width="8" height="14.4" rx="4"/><path d="M10 6v3"/></symbol>
+<symbol id="i-lock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="4.6" y="9" width="10.8" height="8" rx="2"/><path d="M7.4 9V6.6a2.6 2.6 0 0 1 5.2 0V9"/></symbol>
+<symbol id="i-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10.4 8 13.9l7.4-8"/></symbol>
+<symbol id="i-chevron" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.8 4.6 13.4 10l-5.6 5.4"/></symbol>
+<symbol id="i-close" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.6 5.6l8.8 8.8M14.4 5.6l-8.8 8.8"/></symbol>
+<symbol id="i-plus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4.6v10.8M4.6 10h10.8"/></symbol>
+<symbol id="i-minus" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4.6 10h10.8"/></symbol>
+<symbol id="i-clock" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 5.8V10l3.1 2"/></symbol>
+<symbol id="i-camera" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.4h3.3L7.7 5.2h4.6l1.4 2.2H17v9H3z"/><circle cx="10" cy="11.9" r="3.1"/></symbol>
+<symbol id="i-trash" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h12"/><path d="M6.6 6V4.4h6.8V6"/><path d="M5.6 6l.9 11h7l.9-11"/><path d="M8.6 9v5M11.4 9v5"/></symbol>
+<symbol id="i-info" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.4"/><path d="M10 9.2v4.6"/><path d="M10 6.3h.01"/></symbol>
+<symbol id="i-window" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.6" y="3.6" width="14.8" height="12.8" rx="2"/><path d="M2.6 8.2h14.8"/><path d="M6 6h.01M8.4 6h.01"/></symbol>
+<symbol id="i-disk" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="15" height="12" rx="2"/><circle cx="10" cy="10" r="3.3"/><path d="M10 6.7V10l2.3 1.5"/></symbol>
+<symbol id="i-folder" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.6 5.6h5.1l1.6 2h8.1v8.8a1.6 1.6 0 0 1-1.6 1.6H4.2a1.6 1.6 0 0 1-1.6-1.6z"/></symbol>
+<symbol id="i-paste" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M7.4 4.2H5.2A1.6 1.6 0 0 0 3.6 5.8v10.6a1.6 1.6 0 0 0 1.6 1.6h9.6a1.6 1.6 0 0 0 1.6-1.6V5.8a1.6 1.6 0 0 0-1.6-1.6h-2.2"/><rect x="7.4" y="2.6" width="5.2" height="3.2" rx="1"/></symbol>
+</svg>
+<main class="page">
+
+<h1 class="page__h1">COS — «Орбита-2», светлая тема</h1>
+<p class="page__lead">Восемь экранов выбранной концепции. Каждый экран — реальный кадр 1024×768: окна, острова, регулятор и луч фокуса нарисованы теми же примитивами, что и в остальных экранах. Тёмная тема — основная, светлая лежит отдельным файлом.</p>
+<p class="page__meta">Шрифт интерфейса — Onest 16 px (в ядре растр 16 px), моноширинный — JetBrains Mono 8×16. Замена на Noto Sans / Noto Sans Mono — только для просмотра макета в браузере.</p>
+
+<!-- 01 РАБОЧИЙ СТОЛ -->
+<section class="shot">
+  <div class="shot__cap"><b>01 · Рабочий стол</b><span>два окна, луч фокуса, острова, регулятор</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+
+    <div class="win" style="left:48px; top:232px; width:440px; height:300px; z-index:10;">
+      <div class="win__bar">
+        <span class="win__icon"><svg><use href="#i-terminal"/></svg></span>
+        <span class="win__title">Консоль</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div class="term">
+          <div class="term__dim">COS 0.4.1 (x86_64) — загрузка</div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">UEFI handoff, higher-half</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">GDT/IDT, 256 записей</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">PIT, 100 Гц</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">планировщик, 3 задачи</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">ATA PIO, primary master</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">FAT32, корень смонтирован</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">PS/2, скан-коды set 1</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">кадровый буфер 1024×768×32</span></div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> ls /bin</div>
+          <div class="term__dim">cat clear cp echo ls mkdir paint rm shell stat</div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> uptime</div>
+          <div class="term__dim">0:00:07 · 5 задач · загрузка 0.41 0.28 0.19</div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span><span class="term__caret"> </span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="win win--focus" style="left:392px; top:88px; width:520px; height:392px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__ray"></span>
+        <span class="win__icon"><svg><use href="#i-notes"/></svg></span>
+        <span class="win__title">Заметки</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div style="padding:20px 24px;">
+          <div class="t-lg t-semi">План на неделю</div>
+          <div class="t-cap" style="margin-top:6px;">заметка · изменена 2 минуты назад</div>
+
+          <div style="margin-top:20px; display:flex; flex-direction:column; gap:4px;">
+            <div class="list__row" style="padding:0; gap:10px;">
+              <span class="check check--on"><svg><use href="#i-check"/></svg></span>
+              <span>профилировщик планировщика</span>
+            </div>
+            <div class="list__row" style="padding:0; gap:10px;">
+              <span class="check check--on"><svg><use href="#i-check"/></svg></span>
+              <span>вынести буфер ввода в драйвер</span>
+            </div>
+            <div class="list__row" style="padding:0; gap:10px;">
+              <span class="check"></span>
+              <span>тест на реальном железе</span>
+            </div>
+          </div>
+
+          <div style="margin-top:24px;">
+            <div class="t-cap">заметки по FAT</div>
+            <div class="t-mono t-sm t-muted" style="margin-top:8px; line-height:20px;">
+              кластеров: 1842 · свободно: 812<br>
+              метка тома: COS-SYSTEM
+            </div>
+          </div>
+
+          <div style="margin-top:24px; display:flex; align-items:center; gap:1px;">
+            <span>перезаписать сло</span><span class="field__caret" style="height:18px;"></span><span>т таблицы</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="island">
+        <span class="island__btn island__btn--on"><svg><use href="#i-apps"/></svg></span>
+      </div>
+      <div class="island">
+        <span class="tile tile--on"><svg><use href="#i-notes"/></svg></span>
+        <span class="tile"><svg><use href="#i-terminal"/></svg></span>
+        <span class="tile"><svg><use href="#i-brush"/></svg></span>
+        <span class="tile"><svg><use href="#i-files"/></svg></span>
+      </div>
+    </div>
+
+    <div class="puck">
+      <svg class="puck__ring" viewBox="0 0 56 56" fill="none" stroke-width="3" stroke-linecap="round">
+        <circle cx="28" cy="28" r="21" stroke="var(--border-strong)"/>
+        <path d="M28 7a21 21 0 0 1 14.8 6.1" stroke="var(--accent)"/>
+      </svg>
+      <span class="t-mono" style="font-size:13px;">45</span>
+    </div>
+
+    <div class="tray">
+      <div class="island">
+        <div class="tray__inner">
+          <svg style="width:20px;height:20px;color:var(--text-muted);" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-network"/></svg>
+          <svg style="width:20px;height:20px;color:var(--text-muted);" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-battery"/></svg>
+          <span class="tray__sep"></span>
+          <span class="tray__clock">13:49</span>
+        </div>
+      </div>
+    </div>
+
+  </div>
+  </div>
+</section>
+
+<!-- 02 ЛАУНЧЕР -->
+<section class="shot">
+  <div class="shot__cap"><b>02 · Лаунчер</b><span>поиск, сетка приложений, подсказки клавиш</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+    <div class="scrim"></div>
+
+    <div class="launcher">
+      <div class="launcher__search">
+        <div class="field field--focus">
+          <svg><use href="#i-search"/></svg>
+          <span class="field__input">заметки</span>
+          <span class="field__caret"></span>
+        </div>
+      </div>
+      <div class="launcher__grid">
+        <div class="app app--on">
+          <span class="app__icon"><svg><use href="#i-notes"/></svg></span>
+          <span class="app__name">Заметки</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-brush"/></svg></span>
+          <span class="app__name">Рисование</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-files"/></svg></span>
+          <span class="app__name">Файлы</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-terminal"/></svg></span>
+          <span class="app__name">Консоль</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-settings"/></svg></span>
+          <span class="app__name">Настройки</span>
+        </div>
+
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-gauge"/></svg></span>
+          <span class="app__name">Сведения</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-camera"/></svg></span>
+          <span class="app__name">Снимок экрана</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-network"/></svg></span>
+          <span class="app__name">Сеть</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-user"/></svg></span>
+          <span class="app__name">Профиль</span>
+        </div>
+        <div class="app">
+          <span class="app__icon"><svg><use href="#i-info"/></svg></span>
+          <span class="app__name">О системе</span>
+        </div>
+      </div>
+      <div class="launcher__foot">
+        <span>↑ ↓ выбор</span><span>Enter — запустить</span><span>Esc — закрыть</span>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="island">
+        <span class="island__btn island__btn--on"><svg><use href="#i-apps"/></svg></span>
+      </div>
+    </div>
+    <div class="tray">
+      <div class="island"><div class="tray__inner"><span class="tray__clock">13:49</span></div></div>
+    </div>
+  </div>
+  </div>
+</section>
+
+<!-- 03 БЫСТРЫЕ НАСТРОЙКИ -->
+<section class="shot">
+  <div class="shot__cap"><b>03 · Панель быстрых настроек</b><span>якорь над регулятором громкости</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+    <div class="scrim" style="background:rgba(0,0,0,.34);"></div>
+
+    <div class="quick">
+      <div class="quick__grid">
+        <div class="qtile qtile--on"><svg><use href="#i-wifi"/></svg><span>Wi‑Fi</span></div>
+        <div class="qtile"><svg><use href="#i-bluetooth"/></svg><span>Bluetooth</span></div>
+        <div class="qtile qtile--on"><svg><use href="#i-moon"/></svg><span>Не беспокоить</span></div>
+        <div class="qtile"><svg><use href="#i-sun"/></svg><span>Ночной режим</span></div>
+      </div>
+      <div class="quick__sec">
+        <div class="quick__row">
+          <span class="quick__label">Яркость</span>
+          <div class="slider" style="flex:1 1 auto;">
+            <div class="slider__track"><div class="slider__fill" style="width:70%;"></div></div>
+            <div class="slider__thumb" style="left:70%;"></div>
+          </div>
+          <span class="t-mono t-sm" style="width:36px;text-align:right;">70%</span>
+        </div>
+        <div class="quick__row">
+          <span class="quick__label">Громкость</span>
+          <div class="slider" style="flex:1 1 auto;">
+            <div class="slider__track"><div class="slider__fill" style="width:45%;"></div></div>
+            <div class="slider__thumb" style="left:45%;"></div>
+          </div>
+          <span class="t-mono t-sm" style="width:36px;text-align:right;">45%</span>
+        </div>
+      </div>
+      <div class="quick__foot">
+        <div class="seg seg--focus">
+          <span class="seg__item seg__item--on">Тёмная</span>
+          <span class="seg__item">Светлая</span>
+        </div>
+        <span class="island__btn" style="margin-left:auto;"><svg><use href="#i-settings"/></svg></span>
+      </div>
+    </div>
+
+    <div class="puck puck--on">
+      <svg class="puck__ring" viewBox="0 0 56 56" fill="none" stroke-width="3" stroke-linecap="round">
+        <circle cx="28" cy="28" r="21" stroke="var(--border-strong)"/>
+        <path d="M28 7a21 21 0 0 1 14.8 6.1" stroke="var(--accent)"/>
+      </svg>
+      <span class="t-mono" style="font-size:13px;">45</span>
+    </div>
+
+    <div class="dock">
+      <div class="island">
+        <span class="island__btn"><svg><use href="#i-apps"/></svg></span>
+      </div>
+    </div>
+    <div class="tray">
+      <div class="island"><div class="tray__inner"><span class="tray__clock">13:49</span></div></div>
+    </div>
+  </div>
+  </div>
+</section>
+
+<!-- 04 ФАЙЛОВЫЙ МЕНЕДЖЕР -->
+<section class="shot">
+  <div class="shot__cap"><b>04 · Файловый менеджер</b><span>панели, список, прокрутка, статус</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+    <div class="win win--focus" style="left:132px; top:72px; width:760px; height:540px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__ray"></span>
+        <span class="win__icon"><svg><use href="#i-files"/></svg></span>
+        <span class="win__title">Файлы</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+
+      <div style="display:flex; align-items:center; gap:8px; padding:8px 12px; border-bottom:1px solid var(--border);">
+        <span class="btn btn--icon btn--ghost"><svg style="transform:scaleX(-1);"><use href="#i-chevron"/></svg></span>
+        <span class="btn btn--icon btn--ghost" style="opacity:.4;"><svg style="transform:scaleX(-1);"><use href="#i-chevron"/></svg></span>
+        <span class="btn btn--icon btn--ghost"><svg><use href="#i-files"/></svg></span>
+        <span style="margin-left:8px;" class="t-mono t-sm t-muted">/home/user/Документы</span>
+        <div class="field" style="width:220px; margin-left:auto; height:32px;">
+          <svg><use href="#i-search"/></svg>
+          <span class="field__input t-sm">поиск в папке</span>
+        </div>
+      </div>
+
+      <div style="flex:1 1 auto; display:flex; min-height:0;">
+        <div style="width:184px; flex:0 0 184px; border-right:1px solid var(--border); padding:8px 8px;">
+          <div class="t-cap" style="padding:6px 8px;">Места</div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-user"/></svg><span>Домашняя</span></div>
+          <div class="list__row list__row--on" style="gap:10px;"><svg><use href="#i-files"/></svg><span>Документы</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-display"/></svg><span>Рабочий стол</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-window"/></svg><span>Загрузки</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-disk" /></svg><span>Диск C:</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-network"/></svg><span>Сеть</span></div>
+          <div class="t-cap" style="padding:16px 8px 6px;">Устройства</div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-info"/></svg><span>/dev</span></div>
+        </div>
+
+        <div style="flex:1 1 auto; display:flex; flex-direction:column; min-width:0;">
+          <div style="display:flex; padding:8px 12px; border-bottom:1px solid var(--border);" class="t-cap">
+            <span style="width:44px;">Имя</span>
+            <span style="flex:1 1 auto;">Файл</span>
+            <span style="width:96px; text-align:right;">Размер</span>
+            <span style="width:140px; text-align:right;">Изменён</span>
+          </div>
+          <div style="flex:1 1 auto; display:flex; min-height:0;">
+            <div style="flex:1 1 auto; overflow:hidden;">
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-files"/></svg><span>Архив</span><span class="list__meta" style="width:96px;text-align:right;">—</span><span class="list__meta" style="width:140px;text-align:right;">24 ноя 2026</span></div>
+              <div class="list__row list__row--on" style="gap:10px;"><svg><use href="#i-notes"/></svg><span>План на неделю.md</span><span class="list__meta" style="width:96px;text-align:right;">4 КБ</span><span class="list__meta" style="width:140px;text-align:right;">24 ноя 13:47</span></div>
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-terminal"/></svg><span>kernel.log</span><span class="list__meta" style="width:96px;text-align:right;">128 КБ</span><span class="list__meta" style="width:140px;text-align:right;">24 ноя 13:44</span></div>
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-brush"/></svg><span>эскиз.png</span><span class="list__meta" style="width:96px;text-align:right;">612 КБ</span><span class="list__meta" style="width:140px;text-align:right;">23 ноя 19:02</span></div>
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-gauge"/></svg><span>профиль.bin</span><span class="list__meta" style="width:96px;text-align:right;">16 МБ</span><span class="list__meta" style="width:140px;text-align:right;">23 ноя 18:55</span></div>
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-window"/></svg><span>сборка.iso</span><span class="list__meta" style="width:96px;text-align:right;">1,2 ГБ</span><span class="list__meta" style="width:140px;text-align:right;">23 ноя 17:31</span></div>
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-camera"/></svg><span>снимок 24-11.png</span><span class="list__meta" style="width:96px;text-align:right;">248 КБ</span><span class="list__meta" style="width:140px;text-align:right;">23 ноя 16:12</span></div>
+              <div class="list__row" style="gap:10px;"><svg><use href="#i-lock"/></svg><span>.keyring</span><span class="list__meta" style="width:96px;text-align:right;">2 КБ</span><span class="list__meta" style="width:140px;text-align:right;">22 ноя 21:40</span></div>
+            </div>
+            <div class="sb sb--v" style="height:100%;">
+              <div class="sb__thumb" style="top:8px; height:120px;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="win__foot">
+        <span>9 элементов</span>
+        <span>128 ГБ свободно</span>
+        <span style="margin-left:auto;" class="t-mono">FAT32 · 1842 кластера</span>
+      </div>
+    </div>
+  </div>
+  </div>
+</section>
+
+<!-- 05 КОНСОЛЬ -->
+<section class="shot">
+  <div class="shot__cap"><b>05 · Консоль</b><span>моноширинный 8×16, приглашение и каретка</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+    <div class="win win--focus" style="left:202px; top:150px; width:620px; height:420px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__ray"></span>
+        <span class="win__icon"><svg><use href="#i-terminal"/></svg></span>
+        <span class="win__title">Консоль — cos:/home/user</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+      <div class="win__body">
+        <div class="term">
+          <div class="term__dim">COS 0.4.1 (x86_64) — загрузка</div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">UEFI handoff, higher-half</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">GDT/IDT, 256 записей</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">PIT, 100 Гц</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">планировщик, 3 задачи</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">ATA PIO, primary master</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">FAT32, корень смонтирован</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">PS/2, скан-коды set 1</span></div>
+          <div><span class="term__ok">[ ОК ]</span> <span class="term__dim">кадровый буфер 1024×768×32</span></div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> uname -a</div>
+          <div class="term__dim">COS 0.4.1 x86_64 (собственная сборка, rustc 1.94)</div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> ls /bin</div>
+          <div class="term__dim">cat clear cp echo ls mkdir paint rm shell stat</div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> cat /proc/mem</div>
+          <div class="term__dim">всего 247 МиБ · свободно 214 МиБ · куча 4,1 МиБ</div>
+          <div>&nbsp;</div>
+          <div><span class="term__accent">cos:/$</span> <span class="term__caret"> </span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  </div>
+</section>
+
+<!-- 06 НАСТРОЙКИ -->
+<section class="shot">
+  <div class="shot__cap"><b>06 · Настройки</b><span>категории, переключатели, сегменты, ползунок</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+    <div class="win win--focus" style="left:132px; top:88px; width:760px; height:544px; z-index:20;">
+      <div class="win__bar">
+        <span class="win__ray"></span>
+        <span class="win__icon"><svg><use href="#i-settings"/></svg></span>
+        <span class="win__title">Настройки</span>
+        <div class="caption">
+          <span class="caption__btn"><svg><use href="#i-minus"/></svg></span>
+          <span class="caption__btn"><svg><use href="#i-window"/></svg></span>
+          <span class="caption__btn caption__btn--close"><svg><use href="#i-close"/></svg></span>
+        </div>
+      </div>
+
+      <div style="flex:1 1 auto; display:flex; min-height:0;">
+        <div style="width:196px; flex:0 0 196px; border-right:1px solid var(--border); padding:8px;">
+          <div class="list__row list__row--on" style="gap:10px;"><svg><use href="#i-display"/></svg><span>Экран</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-settings"/></svg><span>Система</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-keyboard"/></svg><span>Клавиатура</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-mouse"/></svg><span>Мышь</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-network"/></svg><span>Сеть</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-user"/></svg><span>Профиль</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-bell"/></svg><span>Уведомления</span></div>
+          <div class="list__row" style="gap:10px;"><svg><use href="#i-info"/></svg><span>О системе</span></div>
+        </div>
+
+        <div style="flex:1 1 auto; padding:20px 24px; overflow:hidden;">
+          <div class="t-lg t-semi">Экран</div>
+          <div class="t-cap" style="margin-top:4px;">разрешение, масштаб, оформление</div>
+
+          <div class="t-cap" style="margin-top:24px;">Оформление</div>
+          <div style="display:flex; align-items:center; gap:16px; margin-top:12px;">
+            <div class="seg">
+              <span class="seg__item seg__item--on">Тёмная</span>
+              <span class="seg__item">Светлая</span>
+              <span class="seg__item">Системная</span>
+            </div>
+            <span class="t-sm t-muted">Тёмная тема — основная</span>
+          </div>
+
+          <div class="t-cap" style="margin-top:24px;">Масштаб интерфейса</div>
+          <div style="display:flex; align-items:center; gap:16px; margin-top:12px;">
+            <div class="slider" style="flex:1 1 auto;">
+              <div class="slider__track"><div class="slider__fill" style="width:50%;"></div></div>
+              <div class="slider__thumb" style="left:50%;"></div>
+            </div>
+            <span class="t-mono t-sm" style="width:48px;text-align:right;">100%</span>
+          </div>
+
+          <div class="t-cap" style="margin-top:24px;">Поведение</div>
+          <div style="margin-top:8px;">
+            <div class="list__row" style="padding:0; gap:12px;">
+              <span style="flex:1 1 auto;">Затемнять неактивные окна</span>
+              <span class="switch switch--on"><span class="switch__knob"></span></span>
+            </div>
+            <div class="list__row" style="padding:0; gap:12px;">
+              <span style="flex:1 1 auto;">Показывать луч фокуса</span>
+              <span class="switch switch--on"><span class="switch__knob"></span></span>
+            </div>
+            <div class="list__row" style="padding:0; gap:12px;">
+              <span style="flex:1 1 auto;">Привязывать окна к сетке</span>
+              <span class="switch"><span class="switch__knob"></span></span>
+            </div>
+            <div class="list__row" style="padding:0; gap:12px;">
+              <span class="check check--on"><svg><use href="#i-check"/></svg></span>
+              <span style="flex:1 1 auto;">Анимации окон</span>
+            </div>
+            <div class="list__row" style="padding:0; gap:12px;">
+              <span class="check"><svg><use href="#i-check"/></svg></span>
+              <span style="flex:1 1 auto;">Отправлять отчёты об ошибках</span>
+            </div>
+          </div>
+
+          <div style="display:flex; gap:12px; margin-top:24px;">
+            <span class="btn btn--primary">Сохранить</span>
+            <span class="btn btn--ghost">Сбросить</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+  </div>
+</section>
+
+<!-- 07 УВЕДОМЛЕНИЯ -->
+<section class="shot">
+  <div class="shot__cap"><b>07 · Уведомления</b><span>стопка карточек, цветной корешок, тишина по умолчанию</span></div>
+  <div class="shot__frame">
+  <div class="screen screen--desktop">
+    <div style="position:absolute; top:16px; right:16px; z-index:30; width:340px;">
+      <div style="display:flex; align-items:center; gap:8px; padding:0 4px 12px;">
+        <span class="t-cap">Уведомления</span>
+        <span class="t-sm t-faint" style="margin-left:auto;">очистить все</span>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <div class="notif">
+          <span class="notif__spine"></span>
+          <span class="notif__icon"><svg><use href="#i-check"/></svg></span>
+          <div style="flex:1 1 auto; min-width:0;">
+            <div class="notif__title">Резервная копия готова</div>
+            <div class="notif__body">/home/user → /backup, 812 МБ</div>
+          </div>
+          <span class="notif__time">13:48</span>
+        </div>
+        <div class="notif notif--warn">
+          <span class="notif__spine"></span>
+          <span class="notif__icon"><svg><use href="#i-battery"/></svg></span>
+          <div style="flex:1 1 auto; min-width:0;">
+            <div class="notif__title">Мало свободного места</div>
+            <div class="notif__body">Осталось 12 МБ из 128 ГБ</div>
+          </div>
+          <span class="notif__time">13:41</span>
+        </div>
+        <div class="notif">
+          <span class="notif__spine"></span>
+          <span class="notif__icon"><svg><use href="#i-terminal"/></svg></span>
+          <div style="flex:1 1 auto; min-width:0;">
+            <div class="notif__title">Сборка завершена</div>
+            <div class="notif__body">kernel.elf → 1,2 МБ, 0 ошибок</div>
+          </div>
+          <span class="notif__time">13:30</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="dock">
+      <div class="island"><span class="island__btn"><svg><use href="#i-apps"/></svg></span></div>
+    </div>
+    <div class="puck">
+      <svg class="puck__ring" viewBox="0 0 56 56" fill="none" stroke-width="3" stroke-linecap="round">
+        <circle cx="28" cy="28" r="21" stroke="var(--border-strong)"/>
+        <path d="M28 7a21 21 0 0 1 14.8 6.1" stroke="var(--accent)"/>
+      </svg>
+      <span class="t-mono" style="font-size:13px;">45</span>
+    </div>
+    <div class="tray">
+      <div class="island">
+        <div class="tray__inner">
+          <svg style="width:20px;height:20px;color:var(--accent);" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><use href="#i-bell"/></svg>
+          <span class="tray__sep"></span>
+          <span class="tray__clock">13:49</span>
+        </div>
+      </div>
+    </div>
+  </div>
+  </div>
+</section>
+
+<!-- 08 АВАРИЙНЫЙ ЭКРАН -->
+<section class="shot">
+  <div class="shot__cap"><b>08 · Аварийный экран ядра</b><span>без обоев, без телеметрии, отчёт остаётся на устройстве</span></div>
+  <div class="shot__frame">
+  <div class="screen">
+    <div class="panic">
+      <div class="panic__title">Аварийная остановка ядра COS</div>
+      <div class="panic__sub">Планировщик: задача №2 не отдала управление за 100 тиков (PIT 100 Гц)</div>
+      <div class="panic__log">
+        <div>panic    scheduler/task.rs:214</div>
+        <div>task     #2 «shell»  state=Runnable  ticks=0  last_cpu=1</div>
+        <div>rdi      0x00000000ffff9000</div>
+        <div>rsi      0x0000000000001234</div>
+        <div>rip      0xffffffff8000194a  <span class="panic__row--mark">← планировщик</span></div>
+        <div>rsp      0x00000000fffd2b10</div>
+        <div>cr3      0x000000000023a000</div>
+        <div>&nbsp;</div>
+        <div class="panic__row--bad">ПАНИКА — выполнение остановлено</div>
+        <div>&nbsp;</div>
+        <div class="panic__row--mark">00  ffffffff80001940  kernel::sched::round_robin</div>
+        <div>01  ffffffff80002108  kernel::task::switch</div>
+        <div>02  ffffffff8000a6c0  kernel::arch::enter_context</div>
+        <div>03  ffffffff8000b114  kernel::trap::interrupt_entry</div>
+        <div>04  ffffffff8000c220  kernel::boot::kmain</div>
+      </div>
+      <div class="panic__actions">
+        <span class="btn btn--primary"><svg><use href="#i-restart"/></svg>Перезагрузить</span>
+        <span class="btn">Аварийный режим</span>
+        <span class="btn btn--ghost"><svg><use href="#i-notes"/></svg>Сохранить отчёт</span>
+      </div>
+      <div class="panic__note">Отчёт остаётся на устройстве. Телеметрия не отправляется — сеть в аварийном режиме отключена.</div>
+    </div>
+  </div>
+  </div>
+</section>
+
+</main>
+</body>
+</html>

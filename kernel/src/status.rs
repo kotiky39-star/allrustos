@@ -1,0 +1,54 @@
+//! Задача ядра `statusd`: мигание курсора и строка состояния (каждые 500 мс).
+//!
+//! Работает параллельно с оболочкой и пользовательскими процессами —
+//! наглядная демонстрация вытесняющей многозадачности.
+
+use alloc::format;
+
+use crate::{console, memory, rtc, scheduler, time};
+
+/// Тело задачи.
+pub extern "C" fn statusd(_arg: u64) {
+    let mut phase = 0u64;
+    loop {
+        if scheduler::current_killed() {
+            return;
+        }
+        console::blink();
+        if phase % 2 == 0 {
+            update();
+        }
+        phase += 1;
+        time::sleep_ms(500);
+    }
+}
+
+fn update() {
+    let frames = memory::frame::stats();
+    let used_mib = (frames.usable - frames.free) * 4 / 1024;
+    let total_mib = frames.usable * 4 / 1024;
+    let up = time::uptime_ms() / 1000;
+    let now = rtc::now();
+    let scroll_mark = if crate::console::view_offset() > 0 { " [SCROLL]" } else { "" };
+    let left = format!(
+        "COS  |  {} tasks  |  mem {} / {} MiB  |  fg pid {}{}",
+        scheduler::task_count(),
+        used_mib,
+        total_mib,
+        scheduler::foreground(),
+        scroll_mark
+    );
+    let right = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}  up {}:{:02}:{:02}",
+        now.year,
+        now.month,
+        now.day,
+        now.hour,
+        now.minute,
+        now.second,
+        up / 3600,
+        up / 60 % 60,
+        up % 60
+    );
+    console::set_status(&left, &right);
+}

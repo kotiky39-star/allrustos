@@ -1,0 +1,129 @@
+//! WP4.8: таблица символов ядра (kallsyms) — имена функций в бэктрейсах.
+//!
+//! В `.rodata` резервируется область [`AREA`] байт с маркером-заполнителем.
+//! После линковки `tools/kallsyms.py` (Makefile, правило образа) записывает в
+//! неё таблицу из `llvm-nm -C` — без второй линковки, поэтому адреса функций
+//! не сдвигаются. Область объявлена в `global_asm!`: для компилятора её
+//! содержимое неизвестно, и чтения не сворачиваются в константы.
+//!
+//! Формат (little-endian): заголовок 32 Б — магия `KSYMTAB1`, число записей,
+//! смещение и длина пула имён (от начала области), FNV-1a записей и имён;
+//! затем записи по 24 Б `{addr: u64, size: u32, name_off: u32, name_len: u32, _: u32}`,
+//! отсортированные по адресу; затем пул имён (UTF-8).
+//!
+//! Поиск — двоичный, без кучи и замков: пригоден для пути паники (INV-6).
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Размер зарезервированной области (должен совпадать с заполнителем).
+const AREA: usize = 256 * 1024;
+const HEADER: usize = 32;
+const ENTRY: usize = 24;
+const MAGIC: &[u8; 8] = b"KSYMTAB1";
+
+// Заполнитель: маркер (16 Б) + размер области (u32) + нули. Инструмент ищет
+// маркер в файле ядра и записывает таблицу на его место.
+core::arch::global_asm!(
+    ".pushsection .rodata.cos_kallsyms, \"a\", @progbits",
+    ".balign 16",
+    ".globl cos_kallsyms",
+    "cos_kallsyms:",
+    ".ascii \"COSKSYM_EMPTY___\"",
+    ".long {size}",
+    ".fill {rest}, 1, 0",
+    ".popsection",
+    size = const AREA,
+    rest = const AREA - 20,
+);
+
+unsafe extern "C" {
+    static cos_kallsyms: u8;
+}
+
+/// Таблица проверена при загрузке ([`init`]).
+static VALID: AtomicBool = AtomicBool::new(false);
+
+fn area() -> &'static [u8] {
+    // SAFETY: область из AREA байт в .rodata ядра (global_asm выше),
+    // отображена на всё время работы и не изменяется.
+    unsafe { core::slice::from_raw_parts(&raw const cos_kallsyms, AREA) }
+}
+
+fn u32_at(data: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn u64_at(data: &[u8], off: usize) -> u64 {
+    u64::from(u32_at(data, off)) | (u64::from(u32_at(data, off + 4)) << 32)
+}
+
+/// (число записей, смещение пула имён, длина пула) — если заголовок корректен.
+fn layout(data: &[u8]) -> Option<(usize, usize, usize)> {
+    if &data[..8] != MAGIC {
+        return None;
+    }
+    let count = u32_at(data, 8) as usize;
+    let names_off = u32_at(data, 12) as usize;
+    let names_len = u32_at(data, 16) as usize;
+    let entries_end = HEADER.checked_add(count.checked_mul(ENTRY)?)?;
+    let names_end = names_off.checked_add(names_len)?;
+    (entries_end <= names_off && names_end <= data.len()).then_some((count, names_off, names_len))
+}
+
+fn fnv1a(data: &[u8]) -> u32 {
+    let mut h: u32 = 0x811C_9DC5;
+    for &b in data {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Проверяет таблицу при загрузке. Возвращает (символов, байт), если она встроена.
+pub fn init() -> Result<(usize, usize), &'static str> {
+    let data = area();
+    let (count, names_off, names_len) = layout(data).ok_or("symbol table is not embedded (tools/kallsyms.py)")?;
+    let end = names_off + names_len;
+    if fnv1a(&data[HEADER..end]) != u32_at(data, 20) {
+        return Err("symbol table checksum mismatch");
+    }
+    VALID.store(true, Ordering::Release);
+    Ok((count, end))
+}
+
+/// Таблица встроена и прошла проверку.
+pub fn available() -> bool {
+    VALID.load(Ordering::Acquire)
+}
+
+/// Имя функции, содержащей `addr`, и смещение от её начала.
+pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
+    if !VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let data = area();
+    let (count, names_off, names_len) = layout(data)?;
+    // Последняя запись с адресом <= addr.
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if u64_at(data, HEADER + mid * ENTRY) <= addr {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let e = HEADER + lo.checked_sub(1)? * ENTRY;
+    let start = u64_at(data, e);
+    let size = u64::from(u32_at(data, e + 8));
+    if size != 0 && addr >= start + size {
+        return None;
+    }
+    let name_off = u32_at(data, e + 12) as usize;
+    let name_len = u32_at(data, e + 16) as usize;
+    if name_off.checked_add(name_len)? > names_len {
+        return None;
+    }
+    let bytes = &data[names_off + name_off..names_off + name_off + name_len];
+    Some((core::str::from_utf8(bytes).ok()?, addr - start))
+}

@@ -1,0 +1,477 @@
+//! notes — A1 clipboard + A2 выделение + A3 файлы + B8 soft-wrap + B10 мышь + B11 тема.
+#![no_std]
+#![no_main]
+use userland::{create_window, window_fill, window_text, window_resize, destroy_window,
+    println, entry, Args, get_event, sleep_ms, error_text, clipboard_set, clipboard_get,
+    open, read, write, close, theme_color};
+use userland::open_flags::{O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC};
+entry!(main);
+
+const REV: u32 = 0x8000_0000;
+const CAP: usize = 2048;
+const TOP_Y: usize = 32;
+const LINE_H: usize = 16;
+const PAD_X: usize = 8;
+/// F2: гьютер с нумерацией строк; текст правее разделителя.
+const GUT_W: usize = 24;
+const TEXT_X: usize = 36;
+const NAMEL: usize = 128;
+
+static mut BUF: [u8; CAP] = [0; CAP];
+static mut LEN: usize = 0;
+static mut POS: usize = 0;
+static mut TOP: usize = 0;
+static mut CUR_W: u32 = 400;
+static mut CUR_H: u32 = 300;
+static mut SEL_A: usize = 0;
+static mut SEL_B: usize = 0;
+static mut HAS_SEL: bool = false;
+static mut MODE: u8 = 0;
+static mut NAME: [u8; NAMEL] = [0; NAMEL];
+static mut NAME_LEN: usize = 0;
+static mut MSG: [u8; 64] = [0; 64];
+static mut MSG_LEN: usize = 0;
+static mut MX: i32 = 0;
+static mut MY: i32 = 0;
+static mut DRAG: bool = false;
+static mut ANCHOR: usize = 0;
+
+fn bp() -> *mut u8 { core::ptr::addr_of_mut!(BUF) as *mut u8 }
+// SAFETY: notes — один поток (без fork и потоков); addr_of!(LEN) не создаёт ссылку, LEN — Copy.
+fn len() -> usize { unsafe { *core::ptr::addr_of!(LEN) } }
+// SAFETY: один поток; запись в статический LEN через addr_of_mut!, конкурентных читателей нет.
+fn set_len(v: usize) { unsafe { *core::ptr::addr_of_mut!(LEN) = v; } }
+// SAFETY: один поток; addr_of!(POS) не создаёт ссылку, POS — Copy-статик этой же программы.
+fn pos() -> usize { unsafe { *core::ptr::addr_of!(POS) } }
+// SAFETY: один поток; POS меняется только здесь и в main, значение всегда <= len().
+fn set_pos(v: usize) { unsafe { *core::ptr::addr_of_mut!(POS) = v; } }
+// SAFETY: один поток; CUR_W читается как Copy-статик, addr_of! ссылку не образует.
+fn cw() -> usize { unsafe { *core::ptr::addr_of!(CUR_W) as usize } }
+// SAFETY: один поток; CUR_H читается как Copy-статик, addr_of! ссылку не образует.
+fn chh() -> usize { unsafe { *core::ptr::addr_of!(CUR_H) as usize } }
+// SAFETY: один поток; addr_of!(TOP) не создаёт ссылку, TOP — Copy-статик.
+fn topv() -> usize { unsafe { *core::ptr::addr_of!(TOP) } }
+// SAFETY: один поток; вызывающие передают top, ограниченное total_rows() (см. redraw, kind == 6).
+fn set_top(v: usize) { unsafe { *core::ptr::addr_of_mut!(TOP) = v; } }
+// SAFETY: один поток; HAS_SEL — bool-статик, чтение через addr_of! без создания ссылки.
+fn has_sel() -> bool { unsafe { *core::ptr::addr_of!(HAS_SEL) } }
+// SAFETY: один поток; ANCHOR — Copy-статик, устанавливается только при нажатии кнопки мыши.
+fn anchor() -> usize { unsafe { *core::ptr::addr_of!(ANCHOR) } }
+// SAFETY: один поток; запись в ANCHOR через addr_of_mut!, ссылок на статик нет.
+fn set_anchor(v: usize) { unsafe { *core::ptr::addr_of_mut!(ANCHOR) = v; } }
+// SAFETY: один поток; DRAG — bool-статик, читается без образования ссылки.
+fn dragging() -> bool { unsafe { *core::ptr::addr_of!(DRAG) } }
+// SAFETY: один поток; запись в DRAG через addr_of_mut!, конкурентного доступа нет.
+fn set_drag(v: bool) { unsafe { *core::ptr::addr_of_mut!(DRAG) = v; } }
+fn sel() -> (usize, usize) {
+    // SAFETY: один поток; SEL_A/SEL_B — Copy-статики, читаются через addr_of! без ссылок.
+    unsafe { let a = *core::ptr::addr_of!(SEL_A); let b = *core::ptr::addr_of!(SEL_B); (a.min(b), a.max(b)) }
+}
+// SAFETY: один поток; сброс флага HAS_SEL через addr_of_mut! — единственный владелец статика.
+fn clear_sel() { unsafe { *core::ptr::addr_of_mut!(HAS_SEL) = false; } }
+fn set_sel(a: usize, b: usize) {
+    // SAFETY: один поток; все три поля — Copy-статики, пишутся через addr_of_mut! (без ссылок),
+    // индексы a/b приходят от pos()/index_at(), т.е. всегда <= len().
+    unsafe {
+        *core::ptr::addr_of_mut!(SEL_A) = a;
+        *core::ptr::addr_of_mut!(SEL_B) = b;
+        *core::ptr::addr_of_mut!(HAS_SEL) = a != b;
+    }
+}
+// SAFETY: bp() — начало статического BUF[CAP]; все вызовы at() идут с i < len() <= CAP.
+fn at(i: usize) -> u8 { unsafe { *bp().add(i) } }
+fn vis_rows() -> usize { ((chh().saturating_sub(TOP_Y + 24)) / LINE_H).max(1) }
+
+/// B8: ширина визуальной строки в символах.
+fn mc() -> usize { (cw().saturating_sub(TEXT_X + 8) / 8).max(1) }
+fn line_start(p: usize) -> usize { let mut i = p; while i > 0 { if at(i - 1) == b'\n' { break; } i -= 1; } i }
+fn line_end_from(s: usize) -> usize { let n = len(); let mut i = s; while i < n && at(i) != b'\n' { i += 1; } i }
+///.Visual rows одной логической строки (+1 — фантомная строка для каретки).
+fn rows_in(l: usize) -> usize { l / mc() + 1 }
+fn row_of(p: usize) -> usize {
+    let m = mc(); let mut r = 0; let mut s = 0; let n = len();
+    loop {
+        let e = line_end_from(s);
+        if p <= e { return r + (p - s) / m; }
+        r += rows_in(e - s);
+        if e >= n { return r; }
+        s = e + 1;
+    }
+}
+fn start_of_row(v: usize) -> usize {
+    let m = mc(); let mut r = 0; let mut s = 0; let n = len();
+    loop {
+        let e = line_end_from(s);
+        let rows = rows_in(e - s);
+        if v < r + rows { return s + (v - r) * m; }
+        r += rows;
+        if e >= n { return n; }
+        s = e + 1;
+    }
+}
+fn row_end(s: usize) -> usize { let e = line_end_from(line_start(s)); (s + mc()).min(e) }
+fn total_rows() -> usize {
+    let mut r = 0; let mut s = 0; let n = len();
+    loop { let e = line_end_from(s); r += rows_in(e - s); if e >= n { return r; } s = e + 1; }
+}
+fn insert_at(p: usize, b: u8) -> bool {
+    let n = len(); if n >= CAP || p > n { return false; }
+    // SAFETY: выше проверено n < CAP и p <= n, поэтому индексы (p..=n) внутри BUF[CAP].
+    unsafe { let mut i = n; while i > p { *bp().add(i) = *bp().add(i - 1); i -= 1; } *bp().add(p) = b; }
+    set_len(n + 1); true
+}
+fn remove_at(p: usize) -> bool {
+    let n = len(); if p >= n { return false; }
+    // SAFETY: проверено p < n <= CAP; цикл пишет только в индексы p..n-1 внутри BUF[CAP].
+    unsafe { let mut i = p; while i + 1 < n { *bp().add(i) = *bp().add(i + 1); i += 1; } }
+    set_len(n - 1); true
+}
+fn delete_range(a: usize, b: usize) {
+    let n = len(); if a >= b || b > n { return; }
+    // SAFETY: проверено a < b <= n <= CAP; i и j не выходят за границы BUF[CAP].
+    unsafe { let mut i = a; let mut j = b; while j < n { *bp().add(i) = *bp().add(j); i += 1; j += 1; } }
+    set_len(n - (b - a));
+}
+fn delete_sel_if_any() -> bool {
+    if !has_sel() { return false; }
+    let (a, b) = sel(); delete_range(a, b); set_pos(a); clear_sel(); true
+}
+fn set_msg(s: &[u8]) {
+    let n = s.len().min(64);
+    // SAFETY: один поток; n = min(s.len(), 64) <= sizeof(MSG), области не пересекаются
+    // (источник — аргумент вызывающего, приёмник — статический MSG).
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), core::ptr::addr_of_mut!(MSG) as *mut u8, n);
+        *core::ptr::addr_of_mut!(MSG_LEN) = n;
+    }
+}
+fn msg_str() -> &'static str {
+    // SAFETY: MSG — статический буфер на 64 байта, MSG_LEN пишется только в set_msg (<= 64);
+    // addr_of! даёт начало массива, длина ограничена размером статика.
+    unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(MSG) as *const u8,
+        *core::ptr::addr_of!(MSG_LEN))).unwrap_or("") }
+}
+fn name_str() -> &'static str {
+    // SAFETY: NAME — статический буфер NAMEL (128) байт, NAME_LEN инкрементится в name_push
+    // только при n < NAMEL, поэтому срез целиком внутри статика.
+    unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(NAME) as *const u8,
+        *core::ptr::addr_of!(NAME_LEN))).unwrap_or("") }
+}
+fn name_push(b: u8) {
+    // SAFETY: один поток; запись в NAME[n] выполняется только после проверки n < NAMEL.
+    unsafe { let n = *core::ptr::addr_of!(NAME_LEN);
+        if n < NAMEL { *(core::ptr::addr_of_mut!(NAME) as *mut u8).add(n) = b; *core::ptr::addr_of_mut!(NAME_LEN) = n + 1; } }
+}
+// SAFETY: один поток; NAME_LEN — Copy-статик, уменьшаем только при n > 0 (указатель не образуется).
+fn name_pop() { unsafe { let n = *core::ptr::addr_of!(NAME_LEN); if n > 0 { *core::ptr::addr_of_mut!(NAME_LEN) = n - 1; } } }
+// SAFETY: один поток; обнуление Copy-статика NAME_LEN через addr_of_mut!, ссылок нет.
+fn name_clear() { unsafe { *core::ptr::addr_of_mut!(NAME_LEN) = 0; } }
+fn build_path(out: &mut [u8]) -> usize {
+    let nm = name_str().as_bytes(); let mut n = 0;
+    if !nm.contains(&b'/') { for &b in b"/docs/" { if n < out.len() { out[n] = b; n += 1; } } }
+    for &b in nm { if n < out.len() { out[n] = b; n += 1; } }
+    n
+}
+fn do_save() {
+    let mut path = [0u8; 200]; let pn = build_path(&mut path);
+    let p = core::str::from_utf8(&path[..pn]).unwrap_or("");
+    let fd = open(p, O_WRONLY | O_CREAT | O_TRUNC);
+    if fd < 0 { set_msg(b"save failed"); return; }
+    let n = len();
+    // SAFETY: bp() — начало статического BUF[CAP], n = len() и set_len никогда не пишет > CAP.
+    let slice = unsafe { core::slice::from_raw_parts(bp(), n) };
+    write(fd as u64, slice); close(fd as u64);
+    set_msg(b"saved");
+}
+fn load_file(p: &str) {
+    let fd = open(p, O_RDONLY);
+    if fd < 0 { set_msg(b"open failed"); return; }
+    // SAFETY: bp() — начало статического BUF[CAP], CAP = 2048 — размер всего статического буфера.
+    let buf = unsafe { core::slice::from_raw_parts_mut(bp(), CAP) };
+    let n = read(fd as u64, buf); close(fd as u64);
+    if n < 0 { set_msg(b"read failed"); return; }
+    set_len(n as usize); set_pos(0); set_top(0); clear_sel();
+    set_msg(b"opened");
+}
+fn do_open() {
+    let mut path = [0u8; 200]; let pn = build_path(&mut path);
+    let p = core::str::from_utf8(&path[..pn]).unwrap_or("");
+    load_file(p);
+}
+fn copy_sel_or_all() {
+    let n = len();
+    let (a, b) = if has_sel() { sel() } else { (0, n) };
+    // SAFETY: (a,b) — это sel() либо (0, len()); в обоих случаях 0 <= a < b <= len() <= CAP,
+    // поэтому bp().add(a) и длина b - a не выходят за пределы статического BUF[CAP].
+    if b > a { let s = unsafe { core::slice::from_raw_parts(bp().add(a), b - a) }; clipboard_set(s); }
+    else { clipboard_set(b""); }
+}
+/// B10: индекс в буфере под точкой (локальные координаты окна).
+fn index_at(x: i32, y: i32) -> usize {
+    if y < TOP_Y as i32 { return pos(); }
+    let r = ((y - TOP_Y as i32) as usize) / LINE_H;
+    if r >= vis_rows() { return pos(); }
+    let v = topv() + r;
+    if v >= total_rows() { return len(); }
+    let s = start_of_row(v);
+    let e = row_end(s);
+    let col = if x < TEXT_X as i32 { 0 } else { ((x - TEXT_X as i32) as usize) / 8 };
+    s + col.min(e - s)
+}
+fn redraw(win: u64, follow: bool) {
+    let (w, h) = (cw(), chh());
+    let bg = theme_color(0);
+    let text = theme_color(4);
+    let dim = theme_color(5);
+    let caret = theme_color(6);
+    window_fill(win, 0, 0, w as u32, h as u32, bg);
+    let p = pos();
+    let m = mc();
+    let rows = vis_rows();
+    let total = total_rows();
+    let cr = row_of(p);
+    let mut top = topv();
+    if follow {
+        if cr < top { top = cr; }
+        if cr >= top + rows { top = cr + 1 - rows; }
+    }
+    let max_top = total.saturating_sub(rows);
+    set_top(top.min(max_top));
+    let top = topv();
+    let (sa, sb) = if has_sel() { sel() } else { (0, 0) };
+    // F2: номера визуальных строк в гьютере + 1px разделитель.
+    let mut gy = TOP_Y;
+    for r in 0..rows {
+        let v = top + r;
+        if v >= total { break; }
+        let mut nb = [0u8; 4];
+        let nn = utoa(v + 1, &mut nb);
+        window_text(win, GUT_W.saturating_sub(nn * 8) as u32, gy as u32, &nb[..nn], dim);
+        gy += LINE_H;
+    }
+    window_fill(win, (GUT_W + 4) as u32, TOP_Y as u32, 1, (rows * LINE_H) as u32, theme_color(7));
+    let mut y = TOP_Y;
+    for r in 0..rows {
+        let v = top + r;
+        if v >= total { break; }
+        let s = start_of_row(v);
+        let e = row_end(s);
+        let mut i = s;
+        let mut x = TEXT_X;
+        while i < e {
+            let selected = has_sel() && i >= sa && i < sb;
+            let mut j = i + 1;
+            while j < e && (has_sel() && j >= sa && j < sb) == selected { j += 1; }
+            // SAFETY: i и j лежат в [s, e], а e = row_end(s) <= len() <= CAP,
+            // значит bp().add(i) с длиной j - i внутри статического BUF[CAP].
+            let slice = unsafe { core::slice::from_raw_parts(bp().add(i), j - i) };
+            let fg = if selected { text | REV } else { text };
+            window_text(win, x as u32, y as u32, slice, fg);
+            x += (j - i) * 8;
+            i = j;
+        }
+        if cr == v {
+            let col = (p - s).min(m);
+            window_fill(win, (TEXT_X + col * 8) as u32, (y + LINE_H - 2) as u32, 8, 2, caret);
+        }
+        y += LINE_H;
+    }
+    // SAFETY: один поток; MODE — u8-статик, чтение через addr_of! без создания ссылки.
+    let mode = unsafe { *core::ptr::addr_of!(MODE) };
+    // C4: scrollbar справа (целочисленная математика, без FPU).
+    if total > rows {
+        let sb_w = 6usize;
+        let sb_x = w.saturating_sub(sb_w + 2);
+        let sb_h = h.saturating_sub(TOP_Y + 24);
+        if sb_h > 0 {
+            let mut thumb_h = sb_h * rows / total;
+            if thumb_h < 8 { thumb_h = 8; }
+            if thumb_h > sb_h { thumb_h = sb_h; }
+            let span = sb_h - thumb_h;
+            let denom = total - rows;
+            let thumb_y = if denom > 0 { span * top / denom } else { 0 };
+            window_fill(win, sb_x as u32, TOP_Y as u32, sb_w as u32, sb_h as u32, theme_color(7));
+            window_fill(win, sb_x as u32, (TOP_Y + thumb_y) as u32, sb_w as u32, thumb_h as u32, theme_color(3));
+        }
+    }
+    let by = h.saturating_sub(20);
+    if mode == 1 {
+        window_text(win, PAD_X as u32, by as u32, b"save as:", dim);
+        window_text(win, (PAD_X + 72) as u32, by as u32, name_str().as_bytes(), text);
+    } else if mode == 2 {
+        window_text(win, PAD_X as u32, by as u32, b"open:", dim);
+        window_text(win, (PAD_X + 48) as u32, by as u32, name_str().as_bytes(), text);
+    } else {
+        window_text(win, PAD_X as u32, by as u32, msg_str().as_bytes(), dim);
+        // D3: позиция каретки справа в статус-строке.
+        let vr = row_of(p);
+        let mut lb = [0u8; 32];
+        let mut k = 0usize;
+        for &b in b"Ln " { lb[k] = b; k += 1; }
+        k += utoa(vr + 1, &mut lb[k..]);
+        for &b in b"  Col " { lb[k] = b; k += 1; }
+        k += utoa(p - start_of_row(vr) + 1, &mut lb[k..]);
+        let lx = w.saturating_sub(k * 8 + 16);
+        window_text(win, lx as u32, by as u32, &lb[..k], dim);
+    }
+}
+fn main(args: Args) -> i32 {
+    println!("notes: creating window...");
+    let id = create_window("notes", 200, 100, 400, 300);
+    if id < 0 { println!("notes: {}", error_text(id)); return 1; }
+    let win = id as u64;
+    if let Some(p) = args.get(1) { load_file(p); }
+    redraw(win, true);
+    println!("notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits");
+    loop {
+        let ev = get_event(win);
+        if (ev as i64) < 0 { break; }
+        let kind = ev >> 56;
+        if kind == 0 { sleep_ms(20); continue; }
+        if kind == 4 { break; }
+        if kind == 3 {
+            let w = ((ev >> 32) & 0xFFFF) as u32;
+            let h = ((ev >> 16) & 0xFFFF) as u32;
+            if w > 0 && h > 0 && window_resize(win, w, h) == 0 {
+                // SAFETY: один поток; w/h подтверждены window_resize, запись в Copy-статики.
+                unsafe { *core::ptr::addr_of_mut!(CUR_W) = w; *core::ptr::addr_of_mut!(CUR_H) = h; }
+                redraw(win, true);
+            }
+            continue;
+        }
+        if kind == 1 {
+            let x = ((ev >> 32) & 0xFFFF) as u16 as i16 as i32;
+            let y = ((ev >> 16) & 0xFFFF) as u16 as i16 as i32;
+            // SAFETY: один поток; координаты из события пишутся в i32-статики без ссылок.
+            unsafe { *core::ptr::addr_of_mut!(MX) = x; *core::ptr::addr_of_mut!(MY) = y; }
+            // C5: кнопка отпущена вне окна — снимаем drag по движению.
+            if ev & 1 == 0 { set_drag(false); }
+            if ev & 1 != 0 && dragging() {
+                let idx = index_at(x, y);
+                set_sel(anchor(), idx);
+                set_pos(idx);
+                redraw(win, true);
+            }
+            continue;
+        }
+        if kind == 2 {
+            let buttons = (ev >> 8) & 0xFF;
+            if buttons & 1 != 0 {
+                if ev & 1 != 0 {
+                    // SAFETY: один поток; MX/MY — i32-статики, читаются через addr_of! без ссылок.
+                    let (x, y) = unsafe { (*core::ptr::addr_of!(MX), *core::ptr::addr_of!(MY)) };
+                    let idx = index_at(x, y);
+                    set_anchor(idx); set_pos(idx); clear_sel(); set_drag(true);
+                    redraw(win, true);
+                }
+            } else { set_drag(false); }
+            continue;
+        }
+        if kind == 6 {
+            let d = ((ev & 0xFF) as u8) as i8;
+            let max = total_rows().saturating_sub(vis_rows()) as i32;
+            let t = topv() as i32;
+            set_top((t - i32::from(d) * 3).clamp(0, max) as usize);
+            redraw(win, false);
+            continue;
+        }
+        if kind == 5 && (ev >> 8) & 1 != 0 {
+            let c = (ev & 0xFF) as u8;
+            let sc = (((ev >> 16) & 0xFF) as u8) & 0x7F;
+            let ctrl = (ev >> 9) & 1 != 0;
+            let shift = (ev >> 10) & 1 != 0;
+            // SAFETY: один поток; MODE — u8-статик, чтение через addr_of! без образования ссылки.
+            let mode = unsafe { *core::ptr::addr_of!(MODE) };
+            if mode != 0 {
+                // SAFETY: один поток; MODE = 0 (обычный режим) — единственное значение besides 1/2.
+                if c == 27 { unsafe { *core::ptr::addr_of_mut!(MODE) = 0; } redraw(win, true); continue; }
+                if c == 13 {
+                    if mode == 1 { do_save(); } else { do_open(); }
+                    // SAFETY: один поток; выход из диалога — MODE = 0, других читателей нет.
+                    unsafe { *core::ptr::addr_of_mut!(MODE) = 0; }
+                    redraw(win, true); continue;
+                }
+                if c == 8 { name_pop(); redraw(win, true); continue; }
+                if (0x20..0x7F).contains(&c) { name_push(c); redraw(win, true); continue; }
+                continue;
+            }
+            if c == 27 { break; }
+            if ctrl && (c == 3 || c == 22 || c == 24) {
+                if c == 22 {
+                    let mut tmp = [0u8; CAP];
+                    let r = clipboard_get(&mut tmp);
+                    if r > 0 {
+                        delete_sel_if_any();
+                        let mut p = pos();
+                        for &b in &tmp[..r as usize] {
+                            if b == b'\n' || b == b'\t' || (0x20..0x7F).contains(&b) { if insert_at(p, b) { p += 1; } }
+                        }
+                        set_pos(p);
+                    }
+                } else {
+                    copy_sel_or_all();
+                    if c == 24 && !delete_sel_if_any() { set_len(0); set_pos(0); }
+                }
+                redraw(win, true); continue;
+            }
+            if ctrl && c == 1 { set_sel(0, len()); set_pos(len()); redraw(win, true); continue; }
+            // SAFETY: один поток; MODE = 1 — переход в диалог «save as», конкурентов нет.
+            if ctrl && c == 19 { unsafe { *core::ptr::addr_of_mut!(MODE) = 1; } name_clear(); redraw(win, true); continue; }
+            // SAFETY: один поток; MODE = 2 — переход в диалог «open», других владельцев нет.
+            if ctrl && c == 15 { unsafe { *core::ptr::addr_of_mut!(MODE) = 2; } name_clear(); redraw(win, true); continue; }
+            let n = len();
+            let mut p = pos();
+            let mut dirty = true;
+            if c == 8 {
+                if delete_sel_if_any() { p = pos(); }
+                else if p > 0 && remove_at(p - 1) { p -= 1; }
+            } else if c == 13 {
+                delete_sel_if_any(); p = pos();
+                if insert_at(p, b'\n') { p += 1; }
+            } else if (0x20..0x7F).contains(&c) {
+                delete_sel_if_any(); p = pos();
+                if insert_at(p, c) { p += 1; }
+            } else if c == 0 {
+                // SAFETY: один поток; SEL_A читается только при has_sel(), адрес через addr_of!.
+                let a = if has_sel() { unsafe { *core::ptr::addr_of!(SEL_A) } } else { p };
+                let m = mc();
+                match sc {
+                    0x4B => { if p > 0 { p -= 1; } }
+                    0x4D => { if p < n { p += 1; } }
+                    0x47 => { let ls = line_start(p); p = ls + ((p - ls) / m) * m; }
+                    0x4F => { let ls = line_start(p); let rs = ls + ((p - ls) / m) * m; p = row_end(rs); }
+                    0x48 => {
+                        let v = row_of(p);
+                        if v > 0 { let s = start_of_row(v - 1); let e = row_end(s); let col = (p - start_of_row(v)).min(e - s); p = s + col; }
+                    }
+                    0x50 => {
+                        let v = row_of(p);
+                        if v + 1 < total_rows() { let s = start_of_row(v + 1); let e = row_end(s); let col = (p - start_of_row(v)).min(e - s); p = s + col; }
+                    }
+                    0x53 => { if !delete_sel_if_any() { let _ = remove_at(p); } p = pos(); }
+                    _ => { dirty = false; }
+                }
+                if matches!(sc, 0x4B | 0x4D | 0x47 | 0x4F | 0x48 | 0x50) {
+                    if shift { set_sel(a, p); } else { clear_sel(); }
+                }
+            } else { dirty = false; }
+            set_pos(p.min(len()));
+            if dirty { redraw(win, true); }
+        }
+    }
+    destroy_window(win);
+    println!("notes: done");
+    0
+}
+
+/// D3: десятичное число в буфер; возвращает число записанных байт.
+fn utoa(mut v: usize, out: &mut [u8]) -> usize {
+    if out.is_empty() { return 0; }
+    if v == 0 { out[0] = b'0'; return 1; }
+    let mut tmp = [0u8; 20];
+    let mut n = 0;
+    while v > 0 && n < tmp.len() { tmp[n] = b'0' + (v % 10) as u8; v /= 10; n += 1; }
+    let take = n.min(out.len());
+    for i in 0..take { out[i] = tmp[n - 1 - i]; }
+    take
+}

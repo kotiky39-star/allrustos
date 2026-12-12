@@ -1,0 +1,12 @@
+[package]
+name = "mkimage"
+description = "Host-утилита: копирует дерево каталогов в FAT-образ, используя тот же драйвер, что и ядро"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fat = { path = "../../fat" }
+
+[lints]
+workspace = true
