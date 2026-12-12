@@ -1232,7 +1232,7 @@ WPx.y: <что сделано, кратко>
 | WP9.9 | Время паники и build-id в дампе | ⬜ | P3 | S |
 
 #### WP9.1 — Патчабельность всего ядра
-`✅ DONE` · `make test`: 186 PASS, SMP=4: 194 PASS
+`✅ DONE` · коммит `ce19fd2` · `make test` → 186 PASS, `SMP=4` → 194 PASS
 - **Цель:** патчить любую функцию ядра, а не одну демо-функцию.
 - **Как сделано:** `-Zpatchable-function-entry=5` для ядра и `build-std` (Makefile, `KERNEL_RUSTFLAGS`);
   `kallsyms::find(name)` ищет символ по полному имени или суффиксу по границе `::`
