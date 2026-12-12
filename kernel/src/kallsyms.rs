@@ -127,3 +127,38 @@ pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
     let bytes = &data[names_off + name_off..names_off + name_off + name_len];
     Some((core::str::from_utf8(bytes).ok()?, addr - start))
 }
+
+/// Адрес символа по имени: полное имя (`kernel::mouse::sensitivity`) или его
+/// суффикс по границе `::` (`mouse::sensitivity`, `sensitivity`). Неоднозначный
+/// суффикс (несколько подходящих символов) — None: лучше отказ, чем не та цель.
+pub fn find(name: &str) -> Option<u64> {
+    if name.is_empty() || !VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let data = area();
+    let (count, names_off, names_len) = layout(data)?;
+    let mut found = None;
+    for i in 0..count {
+        let e = HEADER + i * ENTRY;
+        let name_off = u32_at(data, e + 12) as usize;
+        let name_len = u32_at(data, e + 16) as usize;
+        if name_off.checked_add(name_len)? > names_len {
+            continue;
+        }
+        let bytes = &data[names_off + name_off..names_off + name_off + name_len];
+        let Ok(full) = core::str::from_utf8(bytes) else { continue };
+        // Полное совпадение или name как последние компоненты пути.
+        let matches = full == name || full.strip_suffix(name).is_some_and(|prefix| prefix.ends_with("::"));
+        if !matches {
+            continue;
+        }
+        if full == name {
+            return Some(u64_at(data, e));
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(u64_at(data, e));
+    }
+    found
+}

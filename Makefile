@@ -31,6 +31,9 @@ USER_ELFS := $(addprefix $(USER_DIR)/,$(USER_PROGRAMS))
 MKIMAGE := target/$(HOST)/release/mkimage
 DISK_FILES := $(shell find disk -type f 2>/dev/null | sed 's/ /\\ /g')
 BUILD_STD := -Zjson-target-spec -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
+# WP9.1: 5-байтовый NOP на входе каждой функции ядра (и build-std) — любой вход
+# заменяется одной инструкцией `jmp rel32`; цель ищется по имени через kallsyms.
+KERNEL_RUSTFLAGS := -Zpatchable-function-entry=5
 
 # Прошивка: единый образ OVMF для -bios или пара CODE/VARS для pflash.
 OVMF ?= $(firstword $(wildcard /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2-ovmf/x64/OVMF.fd \
@@ -106,7 +109,8 @@ build: cargo
 cargo: kernel stub user tools
 
 kernel:
-	$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD)
+	RUSTFLAGS="$(strip $(KERNEL_RUSTFLAGS) $(RUSTFLAGS))" \
+		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD)
 	$(call check_soft_float,$(KERNEL_ELF))
 
 stub:

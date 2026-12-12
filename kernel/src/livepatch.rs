@@ -1,7 +1,10 @@
 //! WP3.2: live patching — горячая замена функций ядра без перезагрузки.
 //!
-//! Цель патча — функция с атрибутом `#[patchable_function_entry(entry_nops = 5)]`:
-//! её первая инструкция — ОДИН 5-байтовый NOP (`0f 1f 44 00 xx`). Патч заменяет
+//! WP9.1: 5-байтовый NOP-вход есть у каждой функции ядра
+//! (`-Zpatchable-function-entry=5` в Makefile), а цель находится по имени в
+//! kallsyms ([`crate::kallsyms::find`]) — ручного реестра патчабельных функций нет.
+//!
+//! Первая инструкция цели — ОДИН 5-байтовый NOP (`0f 1f 44 00 xx`). Патч заменяет
 //! его ОДНОЙ инструкцией `jmp rel32` (`e9 xx xx xx xx`) на замену. Поскольку
 //! меняется ровно одна инструкция на одну той же длины, ни один CPU и ни одна
 //! вытесненная задача не могут оказаться «внутри» изменяемых байтов: прерывание
@@ -27,11 +30,12 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use abi::sys::errno;
 
 use crate::arch::cpu;
+use crate::kallsyms;
 use crate::memory::paging::{self, flags};
 use crate::smp::{self, StopReport};
 use crate::sync::SpinLock;
@@ -82,9 +86,10 @@ fn free_thunk(slot: usize) {
     THUNKS_USED.fetch_and(!(1 << slot), Ordering::AcqRel);
 }
 
-// ─── Демонстрационная цель ──────────────────────────────────────────────────
+// ─── Цель самотеста ────────────────────────────────────────────────────────
 
-/// Цель патча: 2x + 1 (lp_demo_answer(20) = 41).
+/// Цель самотеста: 2x + 1 (lp_demo_answer(20) = 41). Находится по имени в
+/// kallsyms, как и любая другая функция.
 #[patchable_function_entry(prefix_nops = 0, entry_nops = 5)]
 #[inline(never)]
 pub extern "C" fn lp_demo_answer(x: u64) -> u64 {
@@ -97,27 +102,17 @@ extern "C" fn lp_demo_fixed(x: u64) -> u64 {
     x.wrapping_mul(2).wrapping_add(2)
 }
 
-/// Probe цели: вызов ЧЕРЕЗ адрес функции (black_box не даёт свернуть вызов в
-/// константу), поэтому исполняется именно текущий машинный код по адресу.
-fn probe_demo() -> u64 {
-    let f: extern "C" fn(u64) -> u64 = core::hint::black_box(lp_demo_answer);
-    f(20)
+/// Адрес цели текущей операции: probe исполняется на всех CPU внутри
+/// stop_machine, а `BUSY` сериализует операции (одна цель за раз).
+static PROBE_ADDR: AtomicU64 = AtomicU64::new(0);
+
+/// Probe для stop_machine: первый байт входа цели на каждом CPU после
+/// сериализации (`0x0f` до патча, `0xe9` после). Не требует знания сигнатуры
+/// функции, поэтому годится для любой цели из kallsyms.
+fn probe_entry() -> u64 {
+    let addr = PROBE_ADDR.load(Ordering::Acquire);
+    u64::from(read_code::<1>(addr)[0])
 }
-
-/// Функция ядра, которую можно заменить на лету.
-pub struct Patchable {
-    pub name: &'static str,
-    addr: *const (),
-    /// Самопроверка: вызывает цель с фиксированным аргументом.
-    probe: fn() -> u64,
-}
-
-// SAFETY: таблица неизменяема; адреса — функции ядра.
-unsafe impl Sync for Patchable {}
-
-/// Реестр патчабельных функций ядра.
-pub static PATCHABLE: [Patchable; 1] =
-    [Patchable { name: "lp_demo_answer", addr: lp_demo_answer as *const (), probe: probe_demo }];
 
 /// Активный патч.
 struct ActivePatch {
@@ -237,17 +232,23 @@ fn report(target: &'static str, via: String, stop: StopReport) -> LpReport {
     LpReport { target, via, values, stopped: stop.stopped.len() }
 }
 
+/// Адрес и каноническое имя функции ядра из kallsyms.
+fn resolve(target: &str) -> Result<(&'static str, u64), LpError> {
+    let addr = kallsyms::find(target)
+        .ok_or(LpError { code: errno::ENOENT, detail: format!("'{}' is not in kallsyms", target) })?;
+    let name = kallsyms::lookup(addr)
+        .map(|(name, _)| name)
+        .ok_or(LpError { code: errno::ENOENT, detail: format!("'{}' has no kallsyms name", target) })?;
+    Ok((name, addr))
+}
+
 /// Устанавливает патч `target` → `replacement`.
 fn apply(target: &str, replacement: u64, module: Option<String>, label: String) -> Result<LpReport, LpError> {
     let _busy = BusyGuard::take()?;
-    let t = PATCHABLE
-        .iter()
-        .find(|p| p.name == target)
-        .ok_or(LpError { code: errno::ENOENT, detail: format!("'{}' is not patchable", target) })?;
-    if PATCHES.lock().iter().any(|p| p.target == t.name) {
-        return Err(LpError { code: errno::EEXIST, detail: format!("{} is already patched", t.name) });
+    let (name, addr) = resolve(target)?;
+    if PATCHES.lock().iter().any(|p| p.target == name) {
+        return Err(LpError { code: errno::EEXIST, detail: format!("{} is already patched", name) });
     }
-    let addr = t.addr as u64;
     if !is_kernel_code(addr) || !is_kernel_code(replacement) {
         return Err(LpError::new(errno::EFAULT, "target or replacement is not kernel code"));
     }
@@ -267,7 +268,8 @@ fn apply(target: &str, replacement: u64, module: Option<String>, label: String) 
     let mut thunk_code = [0xCCu8; THUNK_SIZE];
     thunk_code[..6].copy_from_slice(&[0xFF, 0x25, 0, 0, 0, 0]);
     thunk_code[6..14].copy_from_slice(&replacement.to_le_bytes());
-    let poked = smp::stop_machine(Some(t.probe), || {
+    PROBE_ADDR.store(addr, Ordering::Release);
+    let poked = smp::stop_machine(Some(probe_entry), || {
         // Согласованность: никто не стоит строго внутри входа (по построению
         // невозможно — вход одна инструкция; проверка ловит неверную цель).
         if smp::stopped_inside(addr + 1, addr + ENTRY_LEN as u64) {
@@ -294,8 +296,8 @@ fn apply(target: &str, replacement: u64, module: Option<String>, label: String) 
         Some(slot) => format!("thunk {} at {:#x}", slot, thunk_addr(slot)),
         None => String::from("direct jmp rel32"),
     };
-    PATCHES.lock().push(ActivePatch { target: t.name, addr, saved, replacement, thunk, module, label });
-    Ok(report(t.name, via, stop))
+    PATCHES.lock().push(ActivePatch { target: name, addr, saved, replacement, thunk, module, label });
+    Ok(report(name, via, stop))
 }
 
 /// Патч встроенной заменой (самотест).
@@ -314,19 +316,17 @@ pub fn apply_from_module(target: &str, module: &str, symbol: &str) -> Result<LpR
 /// Откатывает патч `target`: возвращает исходный NOP, чистит thunk, снимает закрепление модуля.
 pub fn revert(target: &str) -> Result<LpReport, LpError> {
     let _busy = BusyGuard::take()?;
-    let t = PATCHABLE
-        .iter()
-        .find(|p| p.name == target)
-        .ok_or(LpError { code: errno::ENOENT, detail: format!("'{}' is not patchable", target) })?;
+    let (name, _) = resolve(target)?;
     let (addr, saved, thunk) = {
         let patches = PATCHES.lock();
         let p = patches
             .iter()
-            .find(|p| p.target == t.name)
-            .ok_or(LpError { code: errno::ENOENT, detail: format!("{} is not patched", t.name) })?;
+            .find(|p| p.target == name)
+            .ok_or(LpError { code: errno::ENOENT, detail: format!("{} is not patched", name) })?;
         (p.addr, p.saved, p.thunk)
     };
-    let (ok, stop) = smp::stop_machine(Some(t.probe), || {
+    PROBE_ADDR.store(addr, Ordering::Release);
+    let (ok, stop) = smp::stop_machine(Some(probe_entry), || {
         let entry_ok = text_poke(addr, &saved);
         entry_ok && thunk.is_none_or(|slot| text_poke(thunk_addr(slot), &[0xCC; THUNK_SIZE]))
     })
@@ -336,7 +336,7 @@ pub fn revert(target: &str) -> Result<LpReport, LpError> {
     }
     let removed = {
         let mut patches = PATCHES.lock();
-        let i = patches.iter().position(|p| p.target == t.name).expect("patch vanished under BUSY");
+        let i = patches.iter().position(|p| p.target == name).expect("patch vanished under BUSY");
         patches.remove(i)
     };
     if let Some(slot) = removed.thunk {
@@ -345,35 +345,52 @@ pub fn revert(target: &str) -> Result<LpReport, LpError> {
     if let Some(module) = &removed.module {
         crate::lkm::unpin(module);
     }
-    Ok(report(t.name, String::from("original 5-byte NOP restored"), stop))
+    Ok(report(name, String::from("original 5-byte NOP restored"), stop))
 }
 
-/// Состояние патчабельных функций: (имя, адрес, активная замена, текущее значение probe).
+/// Активные патчи: (имя, адрес, замена, первый байт входа сейчас).
 pub fn status() -> Vec<(&'static str, u64, Option<(String, u64)>, u64)> {
-    let patches = PATCHES.lock();
-    let rows: Vec<_> = PATCHABLE
-        .iter()
-        .map(|t| {
-            let active = patches.iter().find(|p| p.target == t.name).map(|p| (p.label.clone(), p.replacement));
-            (t.name, t.addr as u64, active, t.probe)
+    let rows: Vec<_> =
+        PATCHES.lock().iter().map(|p| (p.target, p.addr, p.label.clone(), p.replacement)).collect();
+    rows.into_iter()
+        .map(|(name, addr, label, replacement)| {
+            (name, addr, Some((label, replacement)), u64::from(read_code::<1>(addr)[0]))
         })
-        .collect();
-    drop(patches);
-    rows.into_iter().map(|(name, addr, active, probe)| (name, addr, active, probe())).collect()
+        .collect()
 }
 
 /// Самотест: 41 → (патч) 42 на всех CPU → (откат) 41 на всех CPU.
 pub fn self_test() -> Result<String, String> {
-    let before = probe_demo();
+    let expected = lp_demo_answer as *const () as u64;
+    let addr = kallsyms::find("lp_demo_answer").ok_or("lp_demo_answer is not in kallsyms")?;
+    if addr != expected {
+        return Err(format!("kallsyms: lp_demo_answer at {:#x}, expected {:#x}", addr, expected));
+    }
+    // SAFETY: адрес из kallsyms; lp_demo_answer имеет ABI extern "C" fn(u64) -> u64.
+    let target: extern "C" fn(u64) -> u64 = unsafe { core::mem::transmute(addr as usize) };
+    // black_box: иначе LLVM знает, что addr == lp_demo_answer, и заменяет
+    // косвенный вызов прямой функцией в обход патча.
+    let call = |x: u64| core::hint::black_box(target)(x);
+    let before = call(20);
     if before != 41 {
         return Err(format!("lp_demo_answer(20) = {} before patching (want 41)", before));
     }
     let applied = apply_builtin().map_err(|e| format!("apply: {} ({})", errno::describe(e.code), e.detail))?;
-    let patched = applied.uniform();
+    let patched = call(20);
     let reverted = revert("lp_demo_answer").map_err(|e| format!("revert: {} ({})", errno::describe(e.code), e.detail))?;
-    let restored = reverted.uniform();
-    if patched != Some(42) || restored != Some(41) {
-        return Err(format!("values after patch {:?}, after revert {:?}", applied.values, reverted.values));
+    let restored = call(20);
+    if patched != 42 || restored != 41 {
+        return Err(format!(
+            "values after patch {}, after revert {} (want 42 and 41)",
+            patched, restored
+        ));
+    }
+    // Каждый CPU после сериализации видит новый вход: e9 (jmp) или 0f (NOP).
+    if applied.uniform() != Some(0xE9) || reverted.uniform() != Some(0x0F) {
+        return Err(format!(
+            "entry bytes after patch {:?}, after revert {:?}",
+            applied.values, reverted.values
+        ));
     }
     Ok(format!(
         "lp_demo_answer(20) 41 -> 42 -> 41 on {} CPU(s), {}, stop_machine stopped {} CPU(s), CR0.WP {}",

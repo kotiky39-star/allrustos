@@ -1297,12 +1297,11 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
             Ok(rep) => match rep.uniform() {
                 Some(v) => outln!(
                     self,
-                    "livepatch: {} {} ({}; stopped {} CPU(s)); {}(20) = {} on {} CPU(s)",
+                    "livepatch: {} {} ({}; stopped {} CPU(s)); entry byte {:#04x} on {} CPU(s)",
                     rep.target,
                     what,
                     rep.via,
                     rep.stopped,
-                    rep.target,
                     v,
                     rep.values.len()
                 ),
@@ -1315,19 +1314,21 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
     fn cmd_livepatch(&mut self, args: &[&str]) {
         match args {
             [] | ["status"] => {
-                for (name, addr, active, value) in crate::livepatch::status() {
-                    match active {
-                        Some((label, repl)) => outln!(
+                let rows = crate::livepatch::status();
+                if rows.is_empty() {
+                    outln!(self, "livepatch: no active patches");
+                }
+                for (name, addr, active, entry) in rows {
+                    if let Some((label, repl)) = active {
+                        outln!(
                             self,
-                            "  {} at {:#x}: PATCHED -> {} ({:#x}); {}(20) = {}",
+                            "  {} at {:#x}: PATCHED -> {} ({:#x}); entry byte {:#04x}",
                             name,
                             addr,
                             label,
                             repl,
-                            name,
-                            value
-                        ),
-                        None => outln!(self, "  {} at {:#x}: original; {}(20) = {}", name, addr, name, value),
+                            entry
+                        );
                     }
                 }
             }

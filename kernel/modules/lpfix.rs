@@ -22,3 +22,10 @@ pub extern "C" fn cos_module_init() -> i32 {
 pub extern "C" fn lp_demo_answer_v2(x: u64) -> u64 {
     x.wrapping_mul(3)
 }
+
+/// WP9.1: замена `mouse::sensitivity() -> u32` (та же сигнатура `extern "C"`):
+/// смоук патчит функцию вне демо-цели и проверяет вывод `mouse` (250%).
+#[unsafe(no_mangle)]
+pub extern "C" fn lp_mouse_sensitivity_v2() -> u32 {
+    250
+}

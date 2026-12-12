@@ -387,7 +387,11 @@ pub fn set_sensitivity(percent: u32) {
 }
 
 /// Текущая чувствительность в процентах.
-pub fn sensitivity() -> u32 {
+///
+/// WP9.1: отдельный символ в kallsyms и NOP-вход (`patchable_function_entry`
+/// из Makefile) — функция патчится на лету, как любая другая в ядре.
+#[inline(never)]
+pub extern "C" fn sensitivity() -> u32 {
     SENSITIVITY.load(Ordering::Relaxed)
 }
 
