@@ -64,6 +64,17 @@ QEMU_BASE += $(QEMU_EXTRA)
 
 LLVM_BIN := $(shell rustc --print sysroot)/lib/rustlib/$(HOST)/bin
 
+# AP-5: проверяем и конечный ELF, и все .ko, даже при повторной сборке.
+# Ошибка дизассемблера тоже прерывает сборку.
+define check_soft_float
+	@set -e -o pipefail; for bin in $(1); do \
+		$(LLVM_BIN)/llvm-objdump -d --no-show-raw-insn "$$bin" | \
+		awk -v bin="$$bin" '$$1 ~ /^[0-9a-f]+:$$/ && (/%([xyz]?mm[0-9]+|st\()/ || $$2 ~ /^f[a-z0-9]+$$/) { \
+			if (!bad++) print bin ": AP-5: " $$0 > "/dev/stderr" \
+		} END {exit (bad != 0)}'; \
+	done
+endef
+
 # WP2.3: разделяемые библиотеки (.so) для /lib. x86_64-unknown-none не умеет
 # cdylib, поэтому две стадии: объект с PIC (-Z plt=yes — вызовы экспортов через
 # PLT) и компоновка rust-lld из тулчейна (-shared, SysV-хэш для DT_HASH,
@@ -96,6 +107,7 @@ cargo: kernel stub user tools
 
 kernel:
 	$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD)
+	$(call check_soft_float,$(KERNEL_ELF))
 
 stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
@@ -117,10 +129,12 @@ $(MOD_DIR)/%.ko: kernel/modules/%.rs
 	@mkdir -p $(MOD_DIR)
 	$(SO_RUSTC) -C force-frame-pointers=yes --crate-name $* $< -o $(MOD_DIR)/$*.o
 	$(SO_LINK) -soname $*.ko -o $@ $(MOD_DIR)/$*.o
-	@if $(LLVM_BIN)/llvm-objdump -d $@ | grep -qE '%[xyz]mm[0-9]'; then \
-		echo "$@: SSE/AVX registers in a kernel module (kernel is soft-float)"; rm -f $@; exit 1; fi
 
-$(IMG): $(KERNEL_ELF) $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES)
+.PHONY: check-modules
+check-modules: $(MOD_KOS)
+	$(call check_soft_float,$(MOD_KOS))
+
+$(IMG): $(KERNEL_ELF) $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
@@ -177,7 +191,6 @@ fuzz:
 	$(CARGO) test -p fat --test fuzz_fat -- --nocapture
 
 test: build check-ovmf unit safety
-	tools/backup.sh pre-test
 	@test -d build/root || { echo "build/root missing: run make build first"; exit 1; }
 	rm -f build/test.img
 	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
@@ -226,5 +239,5 @@ help:
 	@echo "make fsck                check the image with fsck.fat"
 	@echo "make addr2line ADDR=...  resolve a kernel address from a backtrace"
 	@echo "make snapshot            copy the current working build to dist/"
-	@echo "make backup [LABEL=x]    archive sources + build into backups/ (also done by make test)"
+	@echo "make backup [LABEL=x]    archive sources + build into backups/"
 	@echo "make clean               remove build artifacts"

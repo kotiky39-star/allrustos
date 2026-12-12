@@ -1,7 +1,7 @@
 /target
 /build
 /dist
-/backups
+backups/
 __pycache__/
 *.pyc
 *.zip

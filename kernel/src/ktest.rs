@@ -1,14 +1,13 @@
-//! WP4.7: единый реестр自我тестов подсистем ядра.
+//! WP4.7: единый реестр самотестов подсистем ядра.
 //! Shell-команда `ktest [имя|all]` вызывает тесты по имени и печатает
 //! `ktest: N/N OK` (или `ktest: N/N, FAIL: <имя>` при ошибке).
 
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
-/// Результат одного自我теста.
+/// Результат одного самотеста.
 type TestResult = Result<String, String>;
 
-/// Сигнатура自我теста: `Ok(сообщение)` или `Err(причина)`.
+/// Сигнатура самотеста: `Ok(сообщение)` или `Err(причина)`.
 type TestFn = fn() -> TestResult;
 
 struct TestEntry {
@@ -16,7 +15,7 @@ struct TestEntry {
     run: TestFn,
 }
 
-/// Все自我тесты подсистем, доступные через `ktest`.
+/// Все самотесты подсистем, доступные через `ktest`.
 static TESTS: &[TestEntry] = &[
     TestEntry { name: "sync",     run: wrap_sync },
     TestEntry { name: "window",   run: wrap_window },
@@ -33,7 +32,7 @@ static TESTS: &[TestEntry] = &[
     TestEntry { name: "livepatch",run: wrap_livepatch },
 ];
 
-// ── обёртки на одинаковую сигнатуру (разные自我тесты возвращают разные типы) ──
+// ── обёртки на одинаковую сигнатуру (разные самотесты возвращают разные типы) ──
 
 fn wrap_sync() -> TestResult {
     crate::sync::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
@@ -75,7 +74,7 @@ fn wrap_livepatch() -> TestResult {
     crate::livepatch::self_test()
 }
 
-/// Запуск всех自我тестов. Возвращает (пройдено, всего, имя упавшего теста или None).
+/// Запуск всех самотестов. Возвращает (пройдено, всего, имя упавшего теста или None).
 pub fn run_all() -> (usize, usize, Option<&'static str>) {
     let mut passed = 0usize;
     for t in TESTS.iter() {
@@ -87,15 +86,9 @@ pub fn run_all() -> (usize, usize, Option<&'static str>) {
     (passed, TESTS.len(), None)
 }
 
-/// Запуск одного自我теста по имени.
+/// Запуск одного самотеста по имени.
 pub fn run_one(name: &str) -> Option<TestResult> {
     TESTS.iter().find(|t| t.name == name).map(|t| (t.run)())
-}
-
-/// Pretty-перечисление имён тестов для справки.
-#[allow(dead_code)]
-pub fn names() -> Vec<&'static str> {
-    TESTS.iter().map(|t| t.name).collect()
 }
 
 #[cfg(test)]
@@ -107,7 +100,7 @@ mod tests {
     }
     #[test]
     fn ktest_names_unique() {
-        let mut names: Vec<&str> = names();
+        let mut names: alloc::vec::Vec<_> = TESTS.iter().map(|t| t.name).collect();
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), TESTS.len());

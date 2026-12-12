@@ -485,18 +485,21 @@ pub fn self_test() -> Result<&'static str, &'static str> {
         return Err("force_unlock lost data");
     }
 
-    // 4. force_unlock с ожидающим: будится ровно следующий узел.
-    l.tail.store(2, Ordering::Relaxed);
-    l.nodes[0].next.store(2, Ordering::Relaxed);
-    l.nodes[1].locked.store(false, Ordering::Relaxed);
-    // SAFETY: самотест, владелец мёртв.
+    // 4. ktest может выполняться на любом CPU. Удерживаем IRQ выключенными
+    // между выбором узла владельца и передачей замка, чтобы не мигрировать.
+    let irq = cpu::irq_save();
+    let owner = cpu_slot();
+    let waiter = (owner + 1) % MCS_NODES;
+    l.tail.store(waiter as u32 + 1, Ordering::Relaxed);
+    l.nodes[owner].next.store(waiter as u32 + 1, Ordering::Relaxed);
+    l.nodes[waiter].locked.store(false, Ordering::Relaxed);
+    // SAFETY: локальный тестовый замок, живого владельца нет.
     unsafe { l.force_unlock() };
-    if !l.nodes[1].locked.load(Ordering::Acquire) {
+    cpu::irq_restore(irq);
+    if !l.nodes[waiter].locked.swap(false, Ordering::Acquire) {
         return Err("force_unlock must serve the next waiter");
     }
-    // Разбуженный узел 1 завершает владение: очередь снова пуста.
-    l.release(1);
-    l.nodes[1].locked.store(false, Ordering::Relaxed);
+    l.release(waiter);
     if l.tail.load(Ordering::Relaxed) != 0 {
         return Err("force_unlock queue must drain");
     }

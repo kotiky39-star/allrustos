@@ -78,8 +78,7 @@ pub fn ref_dec(phys: u64) -> bool {
     }
 }
 
-/// Текущее число ссылок на фрейм (диагностика: `meminfo`, ktest).
-#[allow(dead_code)]
+/// Текущее число ссылок на фрейм для обработчика COW.
 pub fn ref_count(phys: u64) -> u32 {
     let frame = phys / PAGE_SIZE;
     let counts = REF_COUNTS.lock();

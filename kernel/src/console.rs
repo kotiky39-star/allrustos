@@ -631,8 +631,11 @@ pub fn print_fmt(args: fmt::Arguments) {
 
 /// Выводит сырые байты (например, из системного вызова write).
 pub fn write_bytes(bytes: &[u8]) {
+    // Как в print_fmt, держим CONSOLE до записи в COM1. Иначе write с
+    // другого CPU может попасть между полями одной строки оболочки.
+    let mut guard = CONSOLE.lock();
     serial::write_bytes(bytes);
-    if let Some(console) = CONSOLE.lock().as_mut() {
+    if let Some(console) = guard.as_mut() {
         console.write_bytes(bytes);
     }
 }

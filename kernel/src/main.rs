@@ -123,9 +123,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     memory::init(info);
     // WP5.1: инициализация счётчиков ссылок на фреймы (COW fork, MAP_SHARED).
     memory::frame::init_refcounts();
-    // Самотест каркаса окон: ДО console::init, потому что self_test clear-ит
-    // реестр, а console::init регистрирует в нём окно консоли. Вывод идёт
-    // только в serial (консоль ещё не инициализирована) — для самотеста приемлемо.
+    // При загрузке окно консоли ещё не создано, результат выводим в serial.
     match window::self_test() {
         Ok(msg) => crate::serial_println!("[ OK ] window: {}", msg),
         Err(e) => crate::serial_println!("[WARN] window self-test failed: {}", e),

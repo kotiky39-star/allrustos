@@ -18,15 +18,14 @@ pub fn draw_wallpaper(surface: &mut Surface) {
     let h = surface.height();
     let top = theme::bg();
     let bot = theme::panel();
-    let top_r = (top >> 16) & 0xFF; let top_g = (top >> 8) & 0xFF; let top_b = top & 0xFF;
-    let bot_r = (bot >> 16) & 0xFF; let bot_g = (bot >> 8) & 0xFF; let bot_b = bot & 0xFF;
-    
+    // Взвешенная сумма каналов без вещественной арифметики (AP-5).
     for y in 0..h {
-        let t = y as f32 / h as f32;
-        let r = (top_r as f32 + (bot_r as f32 - top_r as f32) * t) as u32;
-        let g = (top_g as f32 + (bot_g as f32 - top_g as f32) * t) as u32;
-        let b = (top_b as f32 + (bot_b as f32 - top_b as f32) * t) as u32;
-        gfx::hline(surface, 0, y, w, (r << 16) | (g << 8) | b);
+        let channel = |shift: u32| {
+            let a = ((top >> shift) & 0xFF) as usize;
+            let b = ((bot >> shift) & 0xFF) as usize;
+            ((a * (h - y) + b * y) / h) as u32
+        };
+        gfx::hline(surface, 0, y, w, (channel(16) << 16) | (channel(8) << 8) | channel(0));
     }
     let spacing = 24usize;
     let dot_color = theme::border();

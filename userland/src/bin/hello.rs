@@ -3,6 +3,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use userland::{Args, entry, println};
 
 entry!(main);
@@ -18,6 +20,30 @@ static mut TLS: TlsBlock = TlsBlock { self_ptr: 0, value: 0 };
 
 fn main(args: Args) -> i32 {
     println!("\x1b[1;32mHello from user space!\x1b[0m");
+    // Отдельный режим для проверки ABI. При успешном exec мы попадаем
+    // в новый образ с тем же PID и новым списком аргументов.
+    if args.get(1) == Some("abi") {
+        userland::yield_now();
+        if userland::kill(i64::from(u32::MAX)) != -userland::errno::ESRCH
+            || userland::connect(0, 0) != -userland::errno::EBADF
+        {
+            println!("ABI: FAIL (errno)");
+            return 1;
+        }
+        let pid = alloc::format!("after-exec {}", userland::getpid());
+        let err = userland::exec("/bin/hello.elf", &pid);
+        println!("ABI: FAIL (exec: {})", err);
+        return 1;
+    }
+    if args.get(1) == Some("after-exec") {
+        if args.get(2).and_then(|s| s.parse::<i64>().ok()) != Some(userland::getpid())
+            || userland::notify("ABI: ALL OK") != 0
+        {
+            println!("ABI: FAIL (pid/notify)");
+            return 1;
+        }
+        return 0;
+    }
     let cs: u16;
     // SAFETY: чтение селектора CS разрешено в ring 3.
     unsafe { core::arch::asm!("mov {0:x}, cs", out(reg) cs, options(nomem, nostack, preserves_flags)) };

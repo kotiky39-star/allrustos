@@ -19,7 +19,7 @@ pub const SYS_OPEN: u64 = 3;
 pub const SYS_CLOSE: u64 = 4;
 /// `yield() -> 0` — добровольно отдать процессор.
 pub const SYS_YIELD: u64 = 5;
-/// `fork() -> pid` (0 в дочернем) — полная копия адресного пространства (fork-lite без COW).
+/// `fork() -> pid` (0 в дочернем) — приватные страницы копируются при записи, MAP_SHARED разделяются.
 pub const SYS_FORK: u64 = 6;
 /// `getpid() -> pid`
 pub const SYS_GETPID: u64 = 7;
@@ -208,71 +208,6 @@ pub const EV_CLOSED: u64 = 4;
 pub const EV_KEY: u64 = 5;
 /// F4: колесо мыши (bits 0..7 = дельта i8, вверх положительно).
 pub const EV_SCROLL: u64 = 6;
-
-/// Имена вызовов (для трассировки).
-pub fn syscall_name(n: u64) -> &'static str {
-    match n {
-        SYS_EXIT => "exit",
-        SYS_WRITE => "write",
-        SYS_READ => "read",
-        SYS_OPEN => "open",
-        SYS_CLOSE => "close",
-        SYS_YIELD => "yield",
-        SYS_FORK => "fork",
-        SYS_GETPID => "getpid",
-        SYS_GETPPID => "getppid",
-        SYS_SLEEP => "sleep",
-        SYS_WAIT => "wait",
-        SYS_UPTIME => "uptime",
-        SYS_EXEC => "exec",
-        SYS_UNLINK => "unlink",
-        SYS_SEEK => "seek",
-        SYS_SET_TLS => "set_tls",
-        SYS_KILL => "kill",
-        SYS_CREATE_WINDOW => "create_window",
-        SYS_WINDOW_FILL => "window_fill",
-        SYS_DESTROY_WINDOW => "destroy_window",
-        SYS_GET_EVENT => "get_event",
-        SYS_WINDOW_TEXT => "window_text",
-        SYS_SYSINFO => "sysinfo",
-        SYS_WINDOW_RESIZE => "window_resize",
-        SYS_CLIPBOARD_SET => "clipboard_set",
-        SYS_CLIPBOARD_GET => "clipboard_get",
-        SYS_READDIR => "readdir",
-        SYS_SPAWN => "spawn",
-        SYS_SETTINGS_SET => "settings_set",
-        SYS_SETTINGS_GET => "settings_get",
-        SYS_SOCKET => "socket",
-        SYS_BIND => "bind",
-        SYS_SENDTO => "sendto",
-        SYS_RECVFROM => "recvfrom",
-        SYS_SIGACTION => "sigaction",
-        SYS_SIGPROCMASK => "sigprocmask",
-        SYS_SIGRETURN => "sigreturn",
-        SYS_SIGSEND => "kill_sig",
-        SYS_MMAP => "mmap",
-        SYS_MUNMAP => "munmap",
-        SYS_MPROTECT => "mprotect",
-        SYS_LOAD_SO => "load_so",
-        SYS_DLSYM => "dlsym",
-        SYS_PIPE => "pipe",
-        SYS_DUP2 => "dup2",
-        SYS_NOTIFY => "notify",
-        SYS_CLONE => "clone",
-        SYS_FUTEX_WAIT => "futex_wait",
-        SYS_FUTEX_WAKE => "futex_wake",
-        SYS_THREAD_EXIT => "thread_exit",
-        SYS_SET_MEM_LIMIT => "set_mem_limit",
-        SYS_POLL => "poll",
-        SYS_MSYNC => "msync",
-        SYS_CONNECT => "connect",
-        SYS_LISTEN => "listen",
-        SYS_ACCEPT => "accept",
-        SYS_SEND => "send",
-        SYS_RECV => "recv",
-        _ => "?",
-    }
-}
 
 /// Стандартные дескрипторы.
 pub const STDIN: u64 = 0;

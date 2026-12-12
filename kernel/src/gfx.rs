@@ -566,42 +566,6 @@ pub fn circle_filled(s: &mut Surface, cx: i32, cy: i32, radius: i32, rgb: u32) {
     }
 }
 
-/// Залитая окружность со сглаженными краями (покрытие по периметру).
-#[allow(dead_code)]
-pub fn circle_aa_fill(s: &mut Surface, cx: i32, cy: i32, radius: i32, rgb: u32) {
-    if radius < 0 {
-        return;
-    }
-    let r = radius as usize;
-    if r > 0 {
-        circle_filled(s, cx, cy, radius.saturating_sub(1), rgb);
-    }
-    let encoded = s.format.encode(rgb);
-    let mut x = 0i32;
-    let mut y = radius;
-    let mut d = 3 - 2 * radius;
-    while x <= y {
-        let points = [
-            (cx + x, cy + y), (cx - x, cy + y), (cx + x, cy - y), (cx - x, cy - y),
-            (cx + y, cy + x), (cx - y, cy + x), (cx + y, cy - x), (cx - y, cy - x),
-        ];
-        for (px, py) in points {
-            if px >= 0 && py >= 0 && (px as usize) < s.width() && (py as usize) < s.height() {
-                let cur = s.get_pixel(px as usize, py as usize);
-                let blended = alpha_blend(cur, encoded, 128);
-                s.set_pixel_raw(px as usize, py as usize, blended);
-            }
-        }
-        if d < 0 {
-            d += 4 * x + 6;
-        } else {
-            d += 4 * (x - y) + 10;
-            y -= 1;
-        }
-        x += 1;
-    }
-}
-
 /// Проверяет corner_coverage, alpha_blend, rect_rounded_fill, capsule_fill.
 /// Вызывается при загрузке ядра (main.rs).
 pub fn rounded_self_test() -> Result<&'static str, &'static str> {

@@ -21,7 +21,6 @@ use crate::process;
 use crate::scheduler::{self, Pid};
 use crate::vma::Vma;
 use crate::desktop;
-use crate::log_info;
 use crate::vfs::{self, Handle};
 use crate::window;
 use crate::{time, tty};
@@ -389,7 +388,7 @@ fn sys_get_event(arg: u64) -> SysResult {
 }
 
 
-/// E3: рисование текста в поверхности окна. a4 = len | (fg << 32); fg=0 -> theme::TEXT.
+/// E3: рисование текста в поверхности окна. a4 = len | (fg << 32); fg=0 -> theme::text().
 fn sys_window_text(id: u64, pos: u64, ptr: u64, len_fg: u64) -> SysResult {
     let x = (pos & 0xFFFFFFFF) as usize;
     let y = (pos >> 32) as usize;
@@ -1279,7 +1278,6 @@ fn sys_dup2(old: u64, new: u64) -> SysResult {
 fn sys_notify(text_ptr: u64, text_len: u64) -> SysResult {
     let text = user_string(text_ptr, text_len.min(1024))?;
     desktop::push_notification(&text);
-    log_info!("notification: {}", text);
     Ok(0)
 }
 

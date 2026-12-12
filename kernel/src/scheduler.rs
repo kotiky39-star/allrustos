@@ -18,7 +18,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use abi::sys::errno::{EAGAIN, EINVAL, ENOMEM, ESRCH};
 
@@ -102,8 +102,10 @@ pub struct Task {
     pub exited: bool,
     /// WP1.1f-d: idle-задача (у каждого CPU своя). Признак вместо `pid == IDLE_PID`.
     pub is_idle: bool,
-    /// Сохранённый RSP (вершина кадра switch_context).
-    context: u64,
+    /// Ноль, пока CPU использует стек. Ненулевой RSP публикуется только
+    /// после перехода на другой стек. Отдельная ячейка живёт независимо
+    /// от заимствований Task под SCHED во время переключения.
+    context: Arc<AtomicU64>,
     /// Владение стеком ядра: освобождается вместе с задачей (RAII).
     _kstack: Option<KernelStack>,
     /// Вершина стека ядра (значение TSS.RSP0, пока задача выполняется).
@@ -194,18 +196,17 @@ impl Scheduler {
     fn pop_ready(&self, cpu: usize) -> Option<Pid> {
         let rq = &RUNQUEUES[cpu];
         let mut guard = rq.lock();
-        let mut remaining = guard.len();
-        while let Some(pid) = guard.pop_front() {
-            // PID в runqueue мог устареть (задача разблокировалась/завершилась,
-            // но wake не успел убрать её из очереди) — пропускаем.
-            if self.tasks.get(&pid).is_some_and(|t| t.state == TaskState::Ready) {
-                guard.push_back(pid);
+        for _ in 0..guard.len() {
+            let pid = guard.pop_front()?;
+            let Some(t) = self.tasks.get(&pid) else { continue };
+            if t.state != TaskState::Ready || t.home_cpu as usize != cpu || t.is_idle {
+                continue;
+            }
+            if t.context.load(Ordering::Acquire) != 0 {
                 return Some(pid);
             }
-            remaining -= 1;
-            if remaining == 0 {
-                break;
-            }
+            // Пробуждение опередило смену стека. Сохраняем место в очереди.
+            guard.push_back(pid);
         }
         None
     }
@@ -220,7 +221,10 @@ impl Scheduler {
             let pos = rq.iter().position(|&pid| {
                 self.tasks
                     .get(&pid)
-                    .is_some_and(|t| t.state == TaskState::Ready && !t.is_idle && t.affinity & bit != 0)
+                    .is_some_and(|t| {
+                        t.state == TaskState::Ready && !t.is_idle && t.affinity & bit != 0
+                            && t.home_cpu as usize == victim && t.context.load(Ordering::Acquire) != 0
+                    })
             });
             let Some(pos) = pos else { continue };
             let pid = rq.remove(pos).expect("position from iter");
@@ -228,7 +232,6 @@ impl Scheduler {
             if let Some(task) = self.tasks.get_mut(&pid) {
                 task.home_cpu = cpu as u32;
             }
-            RUNQUEUES[cpu].lock().push_back(pid);
             return Some(pid);
         }
         None
@@ -296,21 +299,15 @@ fn enqueue_wake(pid: Pid, home: u32, front: bool) -> bool {
 /// WP1.1f-d: под `SCHED` переводит задачу в Ready, кладёт в runqueue своего
 /// CPU и (если он чужой) пнул его reschedule-IPI.
 /// Вызов под SCHED безопасен: обработчик VECTOR_RESCHED замков не берёт.
-fn wake_task(pid: Pid) {
+fn wake_task(pid: Pid, expected: TaskState) {
     let wake;
     {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else { return };
         let Some(task) = sched.tasks.get_mut(&pid) else { return };
-        // Idle такой заботы не требует: он всегда выбирается при пустой
-        // runqueue и ничем не блокирован. Пушить его в очередь нельзя.
-        if task.is_idle {
-            return;
-        }
-        // WP8.2: исполняющуюся задачу будить нельзя: её запись в runqueue
-        // ещё живёт, и после смены состояния на Ready её мог бы украсть
-        // другой CPU — два процессора исполняли бы одну задачу.
-        if task.state == TaskState::Running {
+        // Между выбором PID и захватом SCHED задача могла уже проснуться,
+        // сменить причину ожидания или завершиться.
+        if task.is_idle || task.state != expected {
             return;
         }
         let home = task.home_cpu;
@@ -341,7 +338,7 @@ static PENDING_EXIT: [core::sync::atomic::AtomicU32; RUNQUEUE_CPUS] =
 /// Сохраняет callee-saved регистры и RSP текущей задачи в `*save`, загружает `load`.
 ///
 /// # Safety
-/// `save` указывает на поле context живой задачи, `load` — сохранённый RSP другой
+/// `save` указывает на выровненный AtomicU64 живой задачи, `load` — сохранённый RSP другой
 /// задачи с корректным кадром (callee-saved регистры + адрес возврата).
 #[unsafe(naked)]
 unsafe extern "C" fn switch_context(save: *mut u64, load: u64) {
@@ -352,8 +349,11 @@ unsafe extern "C" fn switch_context(save: *mut u64, load: u64) {
         "push r13",
         "push r14",
         "push r15",
-        "mov [rdi], rsp",
+        // На x86-64 выровненный mov даёт Release. Другой CPU может
+        // забрать задачу немедленно после публикации, даже до первого pop.
+        "mov rax, rsp",
         "mov rsp, rsi",
+        "mov [rdi], rax",
         "pop r15",
         "pop r14",
         "pop r13",
@@ -402,7 +402,7 @@ pub fn init() {
         affinity: 1,
         exited: false,
         is_idle: true,
-        context: 0,
+        context: Arc::new(AtomicU64::new(0)),
         _kstack: None,
         kstack_top: 0,
         space: None,
@@ -446,7 +446,7 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         affinity: 1 << (id & 31),
         exited: false,
         is_idle: true,
-        context: 0,
+        context: Arc::new(AtomicU64::new(0)),
         _kstack: None,
         kstack_top: 0,
         space: None,
@@ -526,7 +526,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: u32, name: &str, entry: extern "C" f
         affinity,
         exited: false,
         is_idle: false,
-        context,
+        context: Arc::new(AtomicU64::new(context)),
         _kstack: Some(stack),
         kstack_top: top,
         space: None,
@@ -581,7 +581,7 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
         affinity: online_mask(),
         exited: false,
         is_idle: false,
-        context,
+        context: Arc::new(AtomicU64::new(context)),
         _kstack: Some(stack),
         kstack_top: top,
         space: Some(spec.space),
@@ -629,6 +629,14 @@ pub fn schedule() {
                 }
                 percpu::current().need_resched.store(false, Ordering::Relaxed);
                 let prev_pid = percpu::current().current_pid.load(Ordering::Relaxed);
+                // Задачу могли разбудить между wait_on и schedule. Пока
+                // context == 0, ни один другой CPU не мог её подобрать.
+                if let Some(t) = sched.tasks.get_mut(&prev_pid)
+                    && t.state == TaskState::Ready
+                {
+                    t.state = TaskState::Running;
+                    RUNQUEUES[t.home_cpu as usize].lock().retain(|&p| p != prev_pid);
+                }
                 let next_pid = sched.pick_next(cpu_id);
                 if next_pid == prev_pid {
                     if let Some(task) = sched.tasks.get_mut(&prev_pid) {
@@ -657,11 +665,12 @@ pub fn schedule() {
                         PENDING_EXIT[cpu_id.min(RUNQUEUE_CPUS - 1)]
                             .store(prev_pid.wrapping_add(1), Ordering::Relaxed);
                     }
-                    let save = &mut prev.context as *mut u64;
+                    let save = prev.context.as_ptr();
                     let next = sched.tasks.get_mut(&next_pid).expect("picked task vanished");
                     next.state = TaskState::Running;
                     next.slice = TIME_SLICE;
-                    let load = next.context;
+                    let load = next.context.swap(0, Ordering::Acquire);
+                    assert_ne!(load, 0, "task stack still in use");
                     if next.kstack_top != 0 {
                         gdt::set_kernel_stack(next.kstack_top);
                         percpu::current().kernel_stack_top.store(next.kstack_top, Ordering::Relaxed);
@@ -682,11 +691,11 @@ pub fn schedule() {
         }
     };
     if let Some(parent) = wake_parent {
-        wake_task(parent);
+        wake_task(parent, TaskState::BlockedWait);
     }
     if let Some((save, load)) = switch {
-        // SAFETY: save указывает на поле context задачи в Box (адрес стабилен,
-        // задача не удаляется, пока выполняется); load — RSP, сохранённый
+        // SAFETY: ячейка RSP живёт до освобождения задачи после переключения.
+        // Запись атомарна и выровнена, load — RSP, сохранённый
         // switch_context или build_initial_context; прерывания запрещены.
         unsafe { switch_context(save, load) };
     }
@@ -989,7 +998,7 @@ pub fn wake_keyboard_waiters() {
         }
     }
     for pid in pids {
-        wake_task(pid);
+        wake_task(pid, TaskState::BlockedKeyboard);
     }
 }
 
@@ -1062,7 +1071,7 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
         }
     }
     for p in to_wake {
-        wake_task(p);
+        wake_task(p, TaskState::BlockedWait);
     }
     // Другой CPU примет reschedule-IPI; свой (текущий) переключим здесь.
     percpu::current().need_resched.store(true, Ordering::Relaxed);

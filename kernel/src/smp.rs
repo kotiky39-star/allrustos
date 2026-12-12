@@ -1,6 +1,6 @@
-//! WP1.1c: запуск прикладных процессоров (AP) через INIT-SIPI-SIPI.
-//! AP доходит до long mode, привязывает per-CPU, поднимает флаг online и
-//! паркуется (cli;hlt) — планировщик на AP не запускается до WP1.1e.
+//! Запуск AP через INIT/SIPI, проверка per-CPU и вход в планировщик.
+//! Здесь же находятся запросы перепланирования и остановка остальных CPU.
+
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use abi::boot::HHDM_BASE;

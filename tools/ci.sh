@@ -6,12 +6,6 @@
 # Итог: CI: OK или ненулевой код возврата при любом FAIL.
 set -euo pipefail
 
-LABEL="${LABEL:-ci}"
-BACKUP_DIR="backups"
-mkdir -p "$BACKUP_DIR"
-
-echo "[$(date -Is)] CI: start (label=$LABEL)"
-
 echo "[$(date -Is)] CI: make build"
 make build
 
@@ -26,7 +20,5 @@ make test SMP=4
 
 echo "[$(date -Is)] CI: make safety (INV-10 // SAFETY:)"
 make safety
-
-tools/backup.sh "$LABEL" >/dev/null 2>&1 || true
 
 echo "CI: OK"

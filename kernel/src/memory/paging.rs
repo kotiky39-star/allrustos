@@ -576,39 +576,6 @@ impl AddressSpace {
         count
     }
 
-    /// Полная копия пространства (fork без copy-on-write).
-    /// WP5.1: оставлена как резервный путь (COW требует памяти под новый фрейм;
-    /// полная копия — fallback при отказе COW, и эталон для тестов корректности).
-    #[allow(dead_code)]
-    pub fn clone_user(&self) -> Result<AddressSpace, MapError> {
-        let child = AddressSpace::new_user()?;
-        let mut result = Ok(());
-        self.for_each_user_page(|virt, entry| {
-            if result.is_err() {
-                return;
-            }
-            let Some(phys) = frame::alloc() else {
-                result = Err(MapError::OutOfMemory);
-                return;
-            };
-            // SAFETY: оба фрейма отображены в HHDM; новый фрейм принадлежит нам,
-            // исходный — пространству родителя, которое не меняется во время копирования.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    phys_to_virt(entry & ADDR_MASK) as *const u8,
-                    phys_to_virt(phys) as *mut u8,
-                    PAGE_SIZE as usize,
-                );
-            }
-            let flags = entry & !ADDR_MASK & !(ACCESSED | DIRTY);
-            if let Err(e) = map_in(child.pml4, virt, phys, flags) {
-                frame::free(phys);
-                result = Err(e);
-            }
-        });
-        result.map(|_| child)
-    }
-
     /// WP5.1: COW-клон — страницы родителя и потомка разделяются (read-only + COW),
     /// счётчик ссылок на каждый фрейм = 2. При записи возникает #PF, ядро выделяет
     /// новый фрейм, копирует данные и обновляет PTE.

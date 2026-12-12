@@ -86,34 +86,6 @@ pub const LIGHT: Tokens = Tokens {
     shadow: 0x1B2130,
 };
 
-/// Обои — единственный градиент в системе (§5.7): верх, середина, низ.
-#[derive(Clone, Copy)]
-pub struct Wallpaper {
-    pub top: u32,
-    pub mid: u32,
-    pub bottom: u32,
-    /// Мягкое пятно акцента в углу.
-    pub glow: u32,
-    /// Точка-звезда: рисуется целиком, собственной альфы не имеет.
-    pub star: u32,
-}
-
-pub const WALLPAPER_DARK: Wallpaper = Wallpaper {
-    top: 0x0B0D14,
-    mid: 0x141A2C,
-    bottom: 0x0B0D14,
-    glow: 0x4FD1B5,
-    star: 0xFFFFFF,
-};
-
-pub const WALLPAPER_LIGHT: Wallpaper = Wallpaper {
-    top: 0xF7F9FD,
-    mid: 0xE3E9F5,
-    bottom: 0xF7F9FD,
-    glow: 0x0B8570,
-    star: 0x0B0D14,
-};
-
 // =============================================================================
 // Акценты (docs/DESIGN.md §4.2)
 // =============================================================================
@@ -174,23 +146,13 @@ pub const ACCENTS: [Accent; 4] = [
 pub const ACCENT_AURORA: usize = 0;
 pub const ACCENT_OCHRE: usize = 1;
 pub const ACCENT_INDIGO: usize = 2;
-#[allow(dead_code)]
-pub const ACCENT_MAGENTA: usize = 3;
 
 pub const THEME_DARK: usize = 0;
 pub const THEME_LIGHT: usize = 1;
 pub const THEMES: usize = 2;
 
-// #[allow(dead_code)] — дизайн-токены §4.3–4.4: используются при реализации WP15.4 (окно),
-// WP15.5 (остров), WP15.6 (launcher) и последующих этапов. См. DESIGN.md §4.4 значения в значение.
-// =============================================================================
-
-/// Радиусы скругления, px. `PILL` означает «полукруг»: фактический радиус
-/// равен половине высоты фигуры (см. [`capsule_radius`]).
-#[allow(dead_code)]
+/// Радиусы скругления, px. Для капсулы см. [`capsule_radius`].
 pub mod radius {
-    /// Флажок, подсказка, сегмент кассеты.
-    pub const XS: usize = 5;
     /// Кнопка, поле, строка списка, пункт меню.
     pub const SM: usize = 8;
     /// Задача на острове, значок рабочего стола.
@@ -199,73 +161,28 @@ pub mod radius {
     pub const LG: usize = 12;
     /// Остров панели.
     pub const XL: usize = 14;
-    /// Капсула: радиус = h/2.
-    pub const PILL: usize = usize::MAX;
 }
 
 /// Сетка отступов 4 px.
-#[allow(dead_code)]
 pub mod space {
-    pub const S1: usize = 4;
-    pub const S2: usize = 8;
-    pub const S3: usize = 12;
     pub const S4: usize = 16;
-    pub const S5: usize = 20;
-    pub const S6: usize = 24;
-    pub const S7: usize = 32;
-    pub const S8: usize = 40;
-    pub const S9: usize = 48;
-    pub const S10: usize = 64;
 }
 
 /// Целевые размеры элементов, px.
-#[allow(dead_code)]
 pub mod size {
     /// Высота заголовка окна.
     pub const TITLE_H: usize = 40;
     /// Кнопка заголовка.
     pub const CAPTION_BTN: usize = 24;
-    /// Высота капсулы кнопок заголовка.
-    pub const CAPTION_GROUP: usize = 28;
-    /// Отступ капсулы кнопок от правого/верхнего края окна.
-    pub const CAPTION_MARGIN: usize = 6;
-    /// Обводка окна.
-    pub const FRAME: usize = 1;
-    /// Зона захвата по краю окна (resize).
-    pub const GRAB_EDGE: usize = 6;
-    /// Зона захвата в углу окна (resize).
-    pub const GRAB_CORNER: usize = 14;
     /// Высота острова панели.
     pub const ISLAND: usize = 48;
     /// Отступ острова от края экрана.
     pub const EDGE_MARGIN: usize = 16;
-    /// Зазор между островами.
-    pub const ISLAND_GAP: usize = 12;
     /// Резерв снизу экрана под острова (ISLAND + 2*EDGE_MARGIN).
     pub const ISLAND_RESERVE: usize = 80;
-    /// Регулятор громкости.
-    pub const PUCK: usize = 56;
-    /// Плитка задачи на острове.
-    pub const TASK_TILE: usize = 44;
-    pub const TASK_TILE_H: usize = 40;
     /// «Луч» активного окна.
     pub const RAY_W: usize = 44;
     pub const RAY_H: usize = 3;
-    /// «Луч» задачи и строки списка.
-    pub const RAY_TILE_W: usize = 18;
-    /// Панель быстрых настроек.
-    pub const QUICK_W: usize = 340;
-    /// Строка списка / меню / контрол.
-    pub const ROW: usize = 32;
-    /// Контрол крупный / мелкий.
-    pub const CONTROL_LG: usize = 40;
-    pub const CONTROL_SM: usize = 24;
-    /// Иконка: базовая / в плитке / в кнопке заголовка.
-    pub const ICON: usize = 20;
-    pub const ICON_LG: usize = 24;
-    pub const ICON_SM: usize = 16;
-    /// Минимальная цель нажатия.
-    pub const HIT_MIN: usize = 24;
 }
 
 /// Радиус капсулы высотой `h`.
@@ -280,11 +197,8 @@ pub const fn alpha_of(percent: u32) -> u32 {
 
 /// Заливка выделения: `accent` с альфой 14 % поверх поверхности (§4.1).
 pub const SELECTION_ALPHA: u32 = alpha_of(14);
-/// Подложка значка приложения: 16 % (тёмная) / 12 % (светлая).
-#[allow(dead_code)]
+/// Подложка значка приложения: 16 % в тёмной теме.
 pub const ICON_CHIP_ALPHA_DARK: u32 = alpha_of(16);
-#[allow(dead_code)]
-pub const ICON_CHIP_ALPHA_LIGHT: u32 = alpha_of(12);
 /// Активная обводка окна: `accent` 45 % поверх `border`.
 pub const ACTIVE_BORDER_ALPHA: u32 = alpha_of(45);
 
@@ -292,22 +206,8 @@ pub const ACTIVE_BORDER_ALPHA: u32 = alpha_of(45);
 // Константы времени (для self_test и смоука)
 // =============================================================================
 
-/// Прежние константы: значения тёмной темы по умолчанию. Оставлены, потому
-/// что на них ссылается userland через `theme::TEXT`.
-#[allow(dead_code)]
-pub const BG: u32 = DARK.bg;
-#[allow(dead_code)]
-pub const PANEL: u32 = DARK.elevated;
 pub const ACCENT: u32 = ACCENTS[ACCENT_AURORA].dark;
 pub const ACCENT_HOVER: u32 = ACCENTS[ACCENT_AURORA].dark_hover;
-#[allow(dead_code)]
-pub const TEXT: u32 = DARK.text;
-#[allow(dead_code)]
-pub const TEXT_DIM: u32 = DARK.text_muted;
-#[allow(dead_code)]
-pub const ERROR: u32 = DARK.danger;
-#[allow(dead_code)]
-pub const BORDER: u32 = DARK.border;
 pub const WHITE: u32 = 0xFFFFFF;
 pub const BLACK: u32 = 0x000000;
 pub const CURSOR_PALETTE: [u32; 4] = [BLACK, BLACK, BLACK, WHITE];
@@ -333,12 +233,6 @@ static RT_SHADOW: AtomicU32 = AtomicU32::new(DARK.shadow);
 static RT_ACCENT: AtomicU32 = AtomicU32::new(ACCENT);
 static RT_ACCENT_HOVER: AtomicU32 = AtomicU32::new(ACCENT_HOVER);
 static RT_ON_ACCENT: AtomicU32 = AtomicU32::new(ACCENTS[ACCENT_AURORA].dark_on);
-/// Обои текущей темы.
-static RT_WP_TOP: AtomicU32 = AtomicU32::new(WALLPAPER_DARK.top);
-static RT_WP_MID: AtomicU32 = AtomicU32::new(WALLPAPER_DARK.mid);
-static RT_WP_BOTTOM: AtomicU32 = AtomicU32::new(WALLPAPER_DARK.bottom);
-static RT_WP_GLOW: AtomicU32 = AtomicU32::new(WALLPAPER_DARK.glow);
-static RT_WP_STAR: AtomicU32 = AtomicU32::new(WALLPAPER_DARK.star);
 
 static THEME: AtomicU32 = AtomicU32::new(THEME_DARK as u32);
 static ACCENT_IDX: AtomicU32 = AtomicU32::new(ACCENT_AURORA as u32);
@@ -385,16 +279,7 @@ fn store_accent() {
     RT_ON_ACCENT.store(if light { a.light_on } else { a.dark_on }, Ordering::Relaxed);
 }
 
-fn store_wallpaper() {
-    let w = if is_light() { &WALLPAPER_LIGHT } else { &WALLPAPER_DARK };
-    RT_WP_TOP.store(w.top, Ordering::Relaxed);
-    RT_WP_MID.store(w.mid, Ordering::Relaxed);
-    RT_WP_BOTTOM.store(w.bottom, Ordering::Relaxed);
-    RT_WP_GLOW.store(w.glow, Ordering::Relaxed);
-    RT_WP_STAR.store(w.star, Ordering::Relaxed);
-}
-
-/// Количество цветов в наборе темы (13).
+/// Количество цветов в наборе темы.
 pub const TOKEN_COUNT: usize = 13;
 
 /// Массив рантайм-токенов: [bg, surface, elevated, raised, border, border_strong,
@@ -450,15 +335,6 @@ pub fn active_border() -> u32 {
 }
 /// Текст на залитой акцентом поверхности.
 pub fn on_accent() -> u32 { RT_ON_ACCENT.load(Ordering::Relaxed) }
-pub fn wallpaper_top() -> u32 { RT_WP_TOP.load(Ordering::Relaxed) }
-#[allow(dead_code)]
-pub fn wallpaper_mid() -> u32 { RT_WP_MID.load(Ordering::Relaxed) }
-#[allow(dead_code)]
-pub fn wallpaper_bottom() -> u32 { RT_WP_BOTTOM.load(Ordering::Relaxed) }
-#[allow(dead_code)]
-pub fn wallpaper_glow() -> u32 { RT_WP_GLOW.load(Ordering::Relaxed) }
-#[allow(dead_code)]
-pub fn wallpaper_star() -> u32 { RT_WP_STAR.load(Ordering::Relaxed) }
 pub fn cursor_color(i: usize) -> u32 { CURSOR_PALETTE[i.min(3)] }
 
 /// Поколение палитры: растёт при set_palette/set_theme/set_accent.
@@ -473,7 +349,7 @@ fn bump() {
 // Переключение темы и акцента
 // =============================================================================
 
-/// Применить тему целиком (все 13 токенов + обои + акцентные производные).
+/// Применить тему целиком (все 13 токенов + акцентные производные).
 pub fn set_theme(idx: usize) {
     if idx >= THEMES {
         return;
@@ -481,7 +357,6 @@ pub fn set_theme(idx: usize) {
     THEME.store(idx as u32, Ordering::Relaxed);
     store_tokens(if idx == THEME_LIGHT { &LIGHT } else { &DARK });
     store_accent();
-    store_wallpaper();
     bump();
 }
 
@@ -552,7 +427,6 @@ pub fn set_palette(p: Palette) {
 }
 
 /// Вернуть палитру и тему к значениям по умолчанию (тёмная + «Аврора»).
-#[allow(dead_code)]
 pub fn reset() {
     set_theme(THEME_DARK);
     set_accent(ACCENT_AURORA);
@@ -565,7 +439,6 @@ pub fn reset() {
 /// Проверяет, что рантайм-значения совпадают с `docs/DESIGN.md` §4.1–4.4,
 /// переключение темы/акцента повышает поколение, а legacy-алиасы не
 /// расходятся с новыми токенами. Вызывается при загрузке ядра.
-#[allow(dead_code)]
 pub fn self_test() -> Result<&'static str, &'static str> {
     // 1. По умолчанию — тёмная тема и «Аврора».
     if theme() != THEME_DARK || accent_index() != ACCENT_AURORA {
@@ -592,7 +465,7 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     {
         return Err("accent dark");
     }
-    // 5. Переключение темы меняет токены, акцент и обои, повышает поколение.
+    // 5. Переключение темы меняет токены и акцент, повышает поколение.
     let g = generation();
     set_theme(THEME_LIGHT);
     if generation() == g {
@@ -602,10 +475,6 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     if bg() != LIGHT.bg || accent() != ACCENTS[ACCENT_AURORA].light {
         set_theme(THEME_DARK);
         return Err("theme light values");
-    }
-    if wallpaper_top() != WALLPAPER_LIGHT.top {
-        set_theme(THEME_DARK);
-        return Err("wallpaper light");
     }
     // 6. Смена акцента в светлой теме — на его светлое значение.
     let g = generation();

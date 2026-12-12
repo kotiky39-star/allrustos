@@ -431,13 +431,31 @@ pub fn visible_zordered() -> Vec<WindowId> {
 
 pub fn self_test() -> Result<&'static str, &'static str> {
     let fmt = PixelFormat::from_device_bgr(true);
-    WINDOWS.lock().clear();
-    NEXT_ID.store(1, Ordering::Relaxed);
-    GEN.store(0, Ordering::Relaxed);
-
+    // ktest можно запускать из работающей консоли. Проверяем только
+    // собственные окна, сохраняя идентификаторы и фокус приложений.
+    let previous = focused_id();
     let g0 = generation();
     let a = create("A", 10, 10, 300, 200, fmt).ok_or("alloc A")?;
-    let b = create("B", 100, 100, 300, 200, fmt).ok_or("alloc B")?;
+    let Some(b) = create("B", 100, 100, 300, 200, fmt) else {
+        destroy(a);
+        return Err("alloc B");
+    };
+    let result = check_pair(a, b, g0);
+    destroy(a);
+    destroy(b);
+    if let Some(id) = previous
+        && focused_id().is_none()
+        && with_window(id, |w| w.state != WindowState::Minimized) == Some(true)
+    {
+        raise_and_focus(id);
+    }
+    if WINDOWS.lock().iter().any(|w| w.id == a || w.id == b) {
+        return Err("destroy left windows");
+    }
+    result
+}
+
+fn check_pair(a: WindowId, b: WindowId, g0: u64) -> Result<&'static str, &'static str> {
     if generation() == g0 {
         return Err("create must bump generation");
     }
@@ -445,30 +463,18 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     // B создано позже → z выше → верхнее в пересечении (150,150).
     match top_at(150, 150) {
         Some((id, HitRegion::Client)) if id == b => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("top_at overlap");
-        }
+        _ => return Err("top_at overlap"),
     }
 
     raise_and_focus(a);
     match top_at(150, 150) {
         Some((id, _)) if id == a => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("raise did not top A");
-        }
+        _ => return Err("raise did not top A"),
     }
 
     match top_at(10 + 40, 10 + 12) {
         Some((id, HitRegion::Title)) if id == a => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("title hit");
-        }
+        _ => return Err("title hit"),
     }
 
     // Позиции кнопок — через helper (не дублируем формулу в тесте).
@@ -483,44 +489,26 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     let close_cy = ay + (btn_y + half) as i32;
     match top_at(close_cx, close_cy) {
         Some((id, HitRegion::Close)) if id == a => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("close hit");
-        }
+        _ => return Err("close hit"),
     }
     let max_cx = ax + (max_l + half) as i32;
     match top_at(max_cx, close_cy) {
         Some((id, HitRegion::Maximize)) if id == a => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("maximize hit");
-        }
+        _ => return Err("maximize hit"),
     }
     let min_cx = ax + (min_l + half) as i32;
     match top_at(min_cx, close_cy) {
         Some((id, HitRegion::Minimize)) if id == a => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("minimize hit");
-        }
+        _ => return Err("minimize hit"),
     }
     // C1d-2b: верхней рамки нет -> левый край окна под заголовком = Client
     // (раньше это была Border-проверка; рамки resize вернутся в C4).
     match top_at(10, 10 + 100) {
         Some((id, HitRegion::Client)) if id == a => {}
-        _ => {
-            destroy(a);
-            destroy(b);
-            return Err("left edge must be Client (no top border in 2b)");
-        }
+        _ => return Err("left edge must be Client (no top border in 2b)"),
     }
 
-    if top_at(900, 700).is_some() {
-        destroy(a);
-        destroy(b);
+    if top_at(900, 700).is_some_and(|(id, _)| id == a || id == b) {
         return Err("miss should be None");
     }
 
@@ -528,8 +516,6 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     let g_before = generation();
     with_window_mut(b, |w| w.surface.fill_rect(0, 0, 4, 4, 0x00FF00));
     if generation() == g_before {
-        destroy(a);
-        destroy(b);
         return Err("surface write must bump generation");
     }
 
@@ -537,17 +523,10 @@ pub fn self_test() -> Result<&'static str, &'static str> {
         w.state = WindowState::Minimized;
     }
     bump();
-    if top_at(350, 250).is_some() {
-        destroy(a);
-        destroy(b);
+    if top_at(350, 250).is_some_and(|(id, _)| id == b) {
         return Err("minimized must not hit");
     }
 
-    destroy(a);
-    destroy(b);
-    if !WINDOWS.lock().is_empty() {
-        return Err("destroy left windows");
-    }
     Ok("Window self-test passed (create, raise, hit-test, minimize, generation, destroy)")
 }
 
