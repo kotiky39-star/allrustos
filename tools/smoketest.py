@@ -17,6 +17,8 @@ import tempfile
 import time
 import json
 
+from wp124_visual import check_guest as check_wp124_guest
+
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
     ";": "semicolon", "'": "apostrophe", "[": "bracket_left", "]": "bracket_right", "\\": "backslash",
@@ -721,6 +723,8 @@ def main():
         shot = machine.screenshot(os.path.abspath(args.screenshot))
         if shot:
             print(f"screenshot: {shot}")
+
+        check_wp124_guest(machine, report)
     finally:
         machine.stop()
         try:

@@ -78,7 +78,10 @@ pub fn draw_taskbar(surface: &mut Surface) {
     let w = surface.width();
     let bar_top = surface.height().saturating_sub(TASKBAR_HEIGHT);
     
-    // Прозрачный фон панели (резерв 80 px без сплошной заливки, только острова)
+    // Эта offscreen-полоса переиспользуется. Сглаживание углов смешивает
+    // новый цвет с текущим пикселем, поэтому начинаем с фона новой Surface,
+    // а не со старых пикселей панели (в том числе предыдущей темы).
+    surface.clear(0);
     // Остров 1: «Ядро» (Core)
     let core_x = CORE_X;
     let island_y = bar_top + ISLAND_Y;
