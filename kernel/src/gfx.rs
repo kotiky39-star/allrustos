@@ -134,6 +134,14 @@ impl Surface {
         &mut self.pixels
     }
 
+    /// Полная замена растрового содержимого: одно новое поколение,
+    /// весь прямоугольник помечен изменённым.
+    pub fn pixels_mut_full_write(&mut self) -> &mut [u32] {
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = Rect { x: 0, y: 0, w: self.width, h: self.height };
+        &mut self.pixels
+    }
+
     /// Пиксели в нативном формате (для копирования во фреймбуфер).
     pub fn pixels(&self) -> &[u32] {
         &self.pixels

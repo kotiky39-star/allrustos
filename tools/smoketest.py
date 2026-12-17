@@ -71,6 +71,26 @@ def demo_error(text, n):
     return None
 
 
+def launcher_notes_mouse_points(log):
+    """Точки WP12.3 по текущей геометрии панели, лаунчера и Notes."""
+    fb = re.search(r"\bFramebuffer (\d+)x(\d+) stride ", log)
+    if not fb:
+        raise ValueError("нет размеров фреймбуфера в логе")
+    width, height = map(int, fb.groups())
+    if not 640 <= width <= 4096 or not 480 <= height <= 4096:
+        raise ValueError(f"неподдерживаемая геометрия WP12.3: {width}x{height}")
+
+    # desktop.rs: CORE_X=16, CORE_W=48, TASKBAR_HEIGHT=80,
+    # ISLAND_Y=16, ISLAND_H=48, LAUNCHER_H=220, зазор=8,
+    # первая строка Notes на +46 высотой 34. x=40 вне консоли (x>=80).
+    core = (40, height - 40)
+    notes = (40, height - 80 - 220 - 8 + 46 + 17)
+    # notes.rs: окно (200, 100, 400, 300). window.rs: кнопка Close,
+    # локально x=367..390, y=9..32; посылаем в середину.
+    close = (579, 121)
+    return core, notes, close
+
+
 class Machine:
     def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000"):
         self.log_path = os.path.join(workdir, "serial.log")
@@ -127,6 +147,20 @@ class Machine:
         self.mon.sendall((command + "\n").encode())
         time.sleep(0.02)
         self._drain()
+
+    def mouse_move(self, dx, dy):
+        """Относительные дельты HMP, в безопасном диапазоне PS/2 за пакет."""
+        while dx or dy:
+            x = max(-100, min(100, dx))
+            y = max(-100, min(100, dy))
+            self.monitor(f"mouse_move {x} {y}")
+            dx -= x
+            dy -= y
+
+    def mouse_click(self):
+        # monitor ждёт и вычитывает ответ между нажатием и отпусканием.
+        self.monitor("mouse_button 1")
+        self.monitor("mouse_button 0")
 
     def text(self):
         try:
@@ -543,7 +577,7 @@ def main():
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
-        ("ktest all", "ktest all\n", "ktest: 13/13 OK", 45),
+        ("ktest all", "ktest all\n", "ktest: 14/14 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
         ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
@@ -653,8 +687,8 @@ def main():
             machine.type("sleep 600\n")
             ok = ok and machine.wait_for("done, exit code 42", 15)
             record("orphan adopted and reaped by the shell", ok, "ring3")
-        # ============ C1: GUI-регрессия, только клавиатура ============
-        # Мышь не инжектим: тест остаётся headless. Фокус на окно, созданное
+        # ============ C1: GUI-регрессия, клавиатура и мышь HMP ============
+        # Клавиатурные сценарии ниже по-прежнему headless. Фокус на окно, созданное
         # из shell, переводится Alt+Tab (E4 cycle_focus) — это тоже проверка.
         # Сколько нажатий нужно:
         #   1 — если фокус на консоли (цикл из 2 окон: console -> app);
@@ -718,6 +752,34 @@ def main():
         # Убираем артефакты GUI-теста с образа.
         machine.type("rm /docs/gtest.txt /paint.bmp\n")
         time.sleep(0.5)
+
+        # WP12.3: первые события мыши с начала этой headless-фазы, без
+        # USB-tablet; PS/2 начинает с (0,0) и чувствительности 100%.
+        # Успех только после успешного create_window и первой отрисовки,
+        # а не по сообщению Notes, напечатанному до создания окна.
+        mouse_step = "gui: mouse launcher opens Notes window"
+        notes_ready = "notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits"
+        if selected is not None and "gui" not in selected:
+            record(mouse_step, True, "gui", notes_ready, skip=True, elapsed=0.0)
+        else:
+            try:
+                core, notes, close = launcher_notes_mouse_points(machine.text())
+                machine.mouse_move(*core)
+                machine.mouse_click()
+                machine.mouse_move(notes[0] - core[0], notes[1] - core[1])
+                machine.mark()
+                machine.mouse_click()
+                opened = machine.wait_for(notes_ready, 15)
+                closed = False
+                if opened:
+                    machine.mouse_move(close[0] - notes[0], close[1] - notes[1])
+                    machine.mark()
+                    machine.mouse_click()
+                    closed = machine.wait_for("notes: done", 10)
+                report(mouse_step, opened and closed, notes_ready + "; notes: done")
+            except (OSError, ValueError) as error:
+                print(f"WP12.3 HMP: {error}")
+                report(mouse_step, False, notes_ready)
 
         time.sleep(1.0)
         shot = machine.screenshot(os.path.abspath(args.screenshot))
