@@ -186,6 +186,7 @@ unit: $(SO_LIBS)
 	@mkdir -p build
 	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
 	build/crashdump-test
+	python3 -B tools/test_demo.py
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:
@@ -240,7 +241,7 @@ help:
 	@echo "make run-nographic       boot without a window (console on serial)"
 	@echo "make debug / make gdb    QEMU with GDB stub / attach GDB"
 	@echo "make test                automated smoke test (boot, shell commands, ring 3); runs make unit first"
-	@echo "make unit                host unit tests of abi (ELF) and fat (FAT16/32 on an in-memory disk)"
+	@echo "make unit                host unit tests of abi, fat, crash dumps and demo smoke checks"
 	@echo "make image               recreate the disk image from scratch (FAT=16|32)"
 	@echo "make inspect [DIR=/bin]  list the image contents on the host"
 	@echo "make fsck                check the image with fsck.fat"

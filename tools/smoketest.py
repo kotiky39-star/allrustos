@@ -30,6 +30,45 @@ SHIFTED = {
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
 
 
+def demo_error(text, n):
+    """Проверяем все потоки команды demo, допуская миграцию и любой порядок между потоками."""
+    count = max(3, n)
+    expected = {chr(ord("A") + i) if i < 26 else str(i + 1) for i in range(count)}
+    pids = {}
+    steps = {}
+    ran_on_ap = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("demo:"):
+            return line
+        if line.startswith("all demo threads finished"):
+            break
+        if "[thread " not in line:
+            continue
+        match = re.fullmatch(r"\[thread (\S+) pid (\d+) cpu (\d+)\] step (\d+) at tick \d+", line)
+        if not match:
+            return f"invalid demo output: {line}"
+        label, pid, cpu, step = match.groups()
+        if int(cpu) >= n or int(pid) == 0:
+            return f"invalid CPU or PID: {line}"
+        ran_on_ap |= int(cpu) != 0
+        if pids.setdefault(label, int(pid)) != int(pid):
+            return f"PID changed for thread {label}"
+        steps.setdefault(label, []).append(int(step))
+    else:
+        return "missing demo completion"
+    if pids.keys() != expected or len(set(pids.values())) != count:
+        return f"expected {count} distinct demo threads, got {pids}"
+    for label, sequence in steps.items():
+        if sequence != [1, 2, 3, 4]:
+            return f"thread {label} steps: {sequence}"
+    if not ran_on_ap:
+        return "no demo thread ran on an AP"
+    if line != f"all demo threads finished: {count}":
+        return f"wrong demo completion: {line}"
+    return None
+
+
 class Machine:
     def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000"):
         self.log_path = os.path.join(workdir, "serial.log")
@@ -155,6 +194,42 @@ class Machine:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+
+
+def notes_save_smoke(machine, report):
+    """Проверка настоящего окна, фокуса, сохранения и чтения из shell."""
+    contents = "gui regression line"
+    ready = "notes: drag=select"
+    dialog = "notes: smoke save dialog ready"
+    completion = f"notes: smoke save complete ({len(contents)} bytes)"
+    machine.mark()
+    machine.type("/bin/notes.elf --smoke-save &\n")
+    opened = machine.wait_for(ready, 20)
+    report("gui: notes window", opened, ready)
+    dialog_ready = saved = closed = readback = False
+    if opened:
+        machine.chord("alt-tab")
+        machine.type(contents)
+        machine.mark()
+        machine.chord("ctrl-s")
+        dialog_ready = machine.wait_for(dialog, 10)
+        if dialog_ready:
+            machine.mark()
+            machine.type("gtest.txt\n")
+            saved = machine.wait_for(completion, 15)
+        # Не переключаем фокус между подтверждением диалога и Esc. После
+        # отказа не повторяем ввод и не пишем файл через shell.
+        machine.mark()
+        machine.chord("esc")
+        closed = machine.wait_for("notes: done", 10)
+        if saved and closed:
+            machine.mark()
+            machine.type("cat /docs/gtest.txt\n")
+            readback = machine.wait_for("re:^" + re.escape(contents) + "$", 15)
+    missing = (ready if not opened else dialog if not dialog_ready
+               else completion if not saved else "notes: done" if not closed else contents)
+    report("gui: notes save + shell read-back", readback, missing)
+    report("gui: notes quit", closed, "notes: done")
 
 
 def main():
@@ -292,7 +367,7 @@ def main():
         "user #GP": {"ring3"},
         "background spin": {"ring3"},
         "ps": {"ring3"},
-        "demo threads": {"ring3"},
+        "demo threads": {"ring3", "smp"},
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
         "disk bench": {"fs", "smp"},
@@ -482,7 +557,8 @@ def main():
         ("background spin", "spin 300 &\n", "started in background", 15),
         ("ps", "ps\n", "spin", 10),
         # WP8.2: задачи, созданные на BSP без привязки, балансировщик переносит на AP.
-        ("demo threads", "demo\n", "re:\\[thread [A-Z] pid \\d+ cpu [1-9]\\d*\\][\\s\\S]*all demo threads finished", 30),
+        # Дождаться перевода строки: число завершившихся потоков печатается после текста.
+        ("demo threads", "demo\n", rf"re:\[thread (?:[A-Z]|[1-9]\d*) pid \d+ cpu [1-9]\d*\][\s\S]*^all demo threads finished: {max(3, n)}\n", 30),
         # Повторный обмен после нагрузки на планировщик.
         ("pipes after migration", "pipetest\n", "PIPETEST: ALL OK", 15),
         ("affinity mask", "affinity\n", "re:affinity: pid \\d+ mask 0x[0-9a-f]+", 10),
@@ -535,6 +611,12 @@ def main():
                 machine.mark()
                 machine.type(keys)
             ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
+            if name == "demo threads" and ok:
+                # WP8.8: одного сообщения с AP недостаточно. Проверяем каждый PID и все шаги.
+                problem = demo_error(machine.text()[machine.offset:], n)
+                if problem:
+                    print(f"demo: {problem}")
+                    ok = False
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
@@ -589,20 +671,8 @@ def main():
                 machine.chord("alt-tab")
                 time.sleep(0.4)
 
-        # notes: окно -> фокус -> ввод -> Ctrl+S -> чтение файла из shell.
-        gui("gui: notes window", "notes\n", "notes: creating window")
-        focus(1)
-        machine.type("gui regression line")
-        machine.chord("ctrl-s")
-        time.sleep(0.3)
-        machine.type("gtest.txt\n")
-        time.sleep(0.8)
-        focus(1)
-        gui("gui: notes save + shell read-back", "cat /docs/gtest.txt\n", "gui regression line", 15)
-        focus(1)
-        machine.mark()
-        machine.chord("esc")
-        report("gui: notes quit", machine.wait_for("notes: done", 10), "notes: done")
+        # Notes: состояние подтверждает само окно; байты независимо читает shell.
+        notes_save_smoke(machine, report)
 
         # settings: пресет темы с клавиатуры (проверяет SYS_SETTINGS_SET).
         gui("gui: settings window", "settings\n", "settings: opening")

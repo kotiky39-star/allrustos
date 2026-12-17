@@ -59,7 +59,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("sleep", "sleep <ms>: pause the shell"),
     ("cpuinfo", "CPU, APIC, timer and interrupt counters"),
     ("colors", "ANSI color test"),
-    ("demo", "three kernel threads: cooperative + preemptive scheduling"),
+    ("demo", "one kernel thread per online CPU (at least three): yield, sleep, preemption"),
     ("history", "command history"),
     ("net", "network: MAC, IP, gateway, counters"),
     ("ping", "ping [ip]: ICMP echo (default gateway)"),
@@ -183,13 +183,22 @@ extern "C" fn overflow_thread(_arg: u64) {
     core::hint::black_box(overflow_stack(0));
 }
 
-/// Тело демо-потока ядра: A уступает добровольно, B спит, C крутится и вытесняется таймером.
+/// После Z используем порядковые номера, чтобы не печатать знаки пунктуации.
+fn demo_label(index: u64) -> String {
+    if index < 26 {
+        format!("{}", (b'A' + index as u8) as char)
+    } else {
+        format!("{}", index + 1)
+    }
+}
+
+/// Тело демо-потока ядра: A уступает добровольно, B спит, остальные вытесняются таймером.
 extern "C" fn demo_thread(arg: u64) {
-    let letter = (b'A' + arg as u8) as char;
+    let label = demo_label(arg);
     for step in 1..=4 {
         crate::println!(
             "  [thread {} pid {} cpu {}] step {} at tick {}",
-            letter,
+            label,
             scheduler::current_pid(),
             percpu::current().cpu_id,
             step,
@@ -1180,24 +1189,45 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
     }
 
     fn cmd_demo(&mut self) {
-        outln!(self, "spawning kernel threads: A yields, B sleeps, C.. busy-loop (preempted by the timer)");
-        let n_cpus = crate::smp::online_cpus() as u64;
-        let mut pids = Vec::new();
-        // Не меньше трёх потоков и по одному на каждый онлайн CPU (до 8).
-        let threads = n_cpus.clamp(3, 8);
-        for i in 0..threads {
-            // WP8.2: без привязки — задачи создаются на BSP, а балансировщик
-            // переносит их на свободные AP.
-            let name = format!("demo-{}", (b'A' + i as u8) as char);
-            match scheduler::spawn_kernel(&name, demo_thread, i) {
-                Ok(pid) => pids.push(pid),
-                Err(e) => errln!("demo: {}", errno::describe(e)),
+        // WP8.8: по потоку на каждый онлайн CPU, но не меньше трёх разных режимов.
+        let threads = u64::from(crate::smp::online_cpus().max(3));
+        outln!(self, "spawning {} kernel threads: A yields, B sleeps, C.. busy-loop (preempted by the timer)", threads);
+        let mut finished = 0;
+        let mut pids = Vec::with_capacity(threads as usize);
+        while finished < threads {
+            let mut failed = false;
+            for i in finished..threads {
+                // WP8.2: привязку не задаём, работу распределяет балансировщик.
+                let name = format!("demo-{}", demo_label(i));
+                match scheduler::spawn_kernel(&name, demo_thread, i) {
+                    Ok(pid) => pids.push(pid),
+                    // При заполнении таблицы задач освобождаем свои слоты через wait.
+                    // Если не запустили ни одного потока, повторять попытку бессмысленно.
+                    Err(errno::EAGAIN) if !pids.is_empty() => break,
+                    Err(e) => {
+                        errln!("demo: {}: {}", name, errno::describe(e));
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            // Даже после ошибки собираем всех уже созданных потомков.
+            for pid in pids.drain(..) {
+                match process::wait(Some(pid)) {
+                    Ok((_, 0)) => {
+                        finished += 1;
+                        continue;
+                    }
+                    Ok((_, code)) => errln!("demo: pid {} exited with code {}", pid, code),
+                    Err(e) => errln!("demo: wait for pid {}: {}", pid, errno::describe(e)),
+                }
+                failed = true;
+            }
+            if failed {
+                return;
             }
         }
-        for pid in pids {
-            let _ = process::wait(Some(pid));
-        }
-        outln!(self, "all demo threads finished");
+        outln!(self, "all demo threads finished: {}", finished);
     }
 
     /// WP1.4: состояние сети.
