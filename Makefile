@@ -138,7 +138,7 @@ $(MOD_DIR)/%.ko: kernel/modules/%.rs
 check-modules: $(MOD_KOS)
 	$(call check_soft_float,$(MOD_KOS))
 
-$(IMG): $(KERNEL_ELF) $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
+$(IMG): $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
@@ -183,6 +183,9 @@ gdb:
 # WP4.3: хост-тесты abi (ELF, sysv_hash против таблицы rust-lld) и fat (mkfs.fat-образ).
 unit: $(SO_LIBS)
 	$(CARGO) test -p abi -p fat --target $(HOST)
+	@mkdir -p build
+	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
+	build/crashdump-test
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:

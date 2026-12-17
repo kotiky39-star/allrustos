@@ -6,8 +6,9 @@
 //! не сдвигаются. Область объявлена в `global_asm!`: для компилятора её
 //! содержимое неизвестно, и чтения не сворачиваются в константы.
 //!
-//! Формат (little-endian): заголовок 32 Б — магия `KSYMTAB1`, число записей,
-//! смещение и длина пула имён (от начала области), FNV-1a записей и имён;
+//! Формат (little-endian): заголовок 32 Б — магия `KSYMTAB2`, число записей,
+//! смещение и длина пула имён, FNV-1a от build-id, записей и имён, затем
+//! build-id (первые 8 байт SHA-256 ELF с нулевыми FNV и build-id);
 //! затем записи по 24 Б `{addr: u64, size: u32, name_off: u32, name_len: u32, _: u32}`,
 //! отсортированные по адресу; затем пул имён (UTF-8).
 //!
@@ -19,7 +20,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 const AREA: usize = 256 * 1024;
 const HEADER: usize = 32;
 const ENTRY: usize = 24;
-const MAGIC: &[u8; 8] = b"KSYMTAB1";
+const MAGIC: &[u8; 8] = b"KSYMTAB2";
 
 // Заполнитель: маркер (16 Б) + размер области (u32) + нули. Инструмент ищет
 // маркер в файле ядра и записывает таблицу на его место.
@@ -81,13 +82,18 @@ fn fnv1a(data: &[u8]) -> u32 {
 
 /// Проверяет таблицу при загрузке. Возвращает (символов, байт), если она встроена.
 pub fn init() -> Result<(usize, usize), &'static str> {
-    let data = area();
+    let result = validate(area())?;
+    VALID.store(true, Ordering::Release);
+    Ok(result)
+}
+
+pub(crate) fn validate(data: &[u8]) -> Result<(usize, usize), &'static str> {
+    if data.len() < HEADER { return Err("short symbol table"); }
     let (count, names_off, names_len) = layout(data).ok_or("symbol table is not embedded (tools/kallsyms.py)")?;
     let end = names_off + names_len;
-    if fnv1a(&data[HEADER..end]) != u32_at(data, 20) {
+    if fnv1a(&data[24..end]) != u32_at(data, 20) {
         return Err("symbol table checksum mismatch");
     }
-    VALID.store(true, Ordering::Release);
     Ok((count, end))
 }
 
@@ -96,12 +102,19 @@ pub fn available() -> bool {
     VALID.load(Ordering::Acquire)
 }
 
+pub fn build_id() -> u64 {
+    if available() { u64_at(area(), 24).swap_bytes() } else { 0 }
+}
+
 /// Имя функции, содержащей `addr`, и смещение от её начала.
 pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
     if !VALID.load(Ordering::Acquire) {
         return None;
     }
-    let data = area();
+    lookup_in(area(), addr)
+}
+
+pub(crate) fn lookup_in(data: &[u8], addr: u64) -> Option<(&str, u64)> {
     let (count, names_off, names_len) = layout(data)?;
     // Последняя запись с адресом <= addr.
     let (mut lo, mut hi) = (0usize, count);
@@ -116,7 +129,7 @@ pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
     let e = HEADER + lo.checked_sub(1)? * ENTRY;
     let start = u64_at(data, e);
     let size = u64::from(u32_at(data, e + 8));
-    if size != 0 && addr >= start + size {
+    if size != 0 && addr >= start.checked_add(size)? {
         return None;
     }
     let name_off = u32_at(data, e + 12) as usize;

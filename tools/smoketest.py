@@ -504,6 +504,21 @@ def main():
         ("ctrl-c", "spin 30\n", "busy loop", 20),
     ]
 
+    if should_run("tcp"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen(1)
+                with socket.create_connection(listener.getsockname(), timeout=2):
+                    pass
+        except OSError as error:
+            reason = f"loopback TCP unavailable before QEMU: {error}"
+            os.makedirs(os.path.dirname(args.report) or ".", exist_ok=True)
+            with open(args.report, "w", encoding="utf-8") as report:
+                json.dump(dict(ok=False, status="BLOCKED", reason=reason, smp=n, only=args.only,
+                               total=0, passed=0, failed=0, failures=0, skipped=0, steps=[]), report, indent=2)
+            sys.exit(f"BLOCKED: {reason}")
+
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir)
     try:
@@ -659,6 +674,8 @@ def main():
         try:
             steps_all = [(f"{label}: boot to shell prompt", None, "cos:/$", 90)] + script
             for name, keys, expect, timeout in steps_all:
+                if keys == "crash panic\n":
+                    time.sleep(2)
                 if keys is not None:
                     if name == "external NMI: kernel stays live":
                         m.monitor("nmi")
@@ -666,6 +683,10 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "crashdump", expect)
+                if name == "dumpcat: panic time":
+                    stamps = re.search(r"booted ([0-9 :-]{19}) \(RTC\).*\n\s*crash time: ([0-9 :-]{19}) \(RTC\)",
+                                       m.text()[m.offset:])
+                    record("dumpcat: later than boot", bool(stamps and stamps[2] > stamps[1]), "crashdump")
                 if not ok and keys is None and expect == "cos:/$":
                     break
             time.sleep(0.5)
@@ -847,6 +868,8 @@ def main():
         ("dump survives reboot", None, "previous crash dump #1 found (kernel panic)", 5),
         ("dumpcat: panic dump", "dumpcat\n", "crash dump #1: kernel panic on cpu", 15),
         ("dumpcat: checksum", None, "checksum OK", 5),
+        ("dumpcat: panic time", None, r"re:crash time: [0-9 :-]{19} \(RTC\)", 5),
+        ("dumpcat: matching kernel", None, r"re:build-id: [0-9a-f]{16} \(match\)", 5),
         ("dumpcat: halted CPUs recorded", None, f"other CPUs halted: {n - 1}/{n - 1}", 5),
         ("dumpcat: message", None, "message: deliberate panic from the shell (crash panic)", 5),
         ("dumpcat: location", None, "location: kernel/src/shell.rs:", 5),

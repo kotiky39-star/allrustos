@@ -292,7 +292,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         Err(e) => log_warn!("File system unavailable: {}", e),
     }
     // WP3.3: резерв файла дампа и LBA его секторов (до любой возможной паники задач).
-    match crashdump::init() {
+    match crashdump::init(now) {
         Ok(msg) => log_ok!("{}", msg),
         Err(e) => log_warn!("{}", e),
     }

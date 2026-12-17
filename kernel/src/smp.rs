@@ -428,6 +428,7 @@ pub(crate) fn on_crash_nmi(frame: &TrapFrame) {
 
 /// Доказательство полной остановки перед принудительным освобождением замков.
 pub(crate) struct CrashStop {
+    pub crash_rtc: u64,
     pub acknowledged: u32,
     pub targets: u32,
     pub observed_masked_sample: bool,
@@ -473,6 +474,7 @@ pub(crate) fn halt_others() -> CrashStop {
                 cpu::halt_forever();
             }
             return CrashStop {
+                crash_rtc: crate::rtc::crash_time(),
                 acknowledged: acknowledged.count_ones(),
                 targets: targets.count_ones(),
                 observed_masked_sample: SAMPLE_CONFIRMED.load(Ordering::Relaxed),

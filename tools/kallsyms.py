@@ -8,13 +8,14 @@
 (маркер `COSKSYM_EMPTY___` + размер области) прямо в файл ELF. Перелинковка
 не нужна, адреса функций не меняются. Только стандартная библиотека Python.
 """
+import hashlib
 import re
 import struct
 import subprocess
 import sys
 
 MARKER = b"COSKSYM_EMPTY___"
-MAGIC = b"KSYMTAB1"
+MAGIC = b"KSYMTAB2"
 HEADER = 32
 ENTRY = 24
 KERNEL_BASE = 0xFFFFFFFF80000000
@@ -60,7 +61,7 @@ def build(syms):
         names += raw
     names_off = HEADER + len(entries)
     body = bytes(entries) + bytes(names)
-    header = MAGIC + struct.pack("<IIII", len(syms), names_off, len(names), fnv1a(body)) + bytes(8)
+    header = MAGIC + struct.pack("<III", len(syms), names_off, len(names)) + bytes(12)
     assert len(header) == HEADER
     return header + body
 
@@ -77,6 +78,10 @@ def main():
     if len(blob) > area:
         sys.exit(f"kallsyms: table {len(blob)} B does not fit the {area} B area (kernel/src/kallsyms.rs)")
     data[at:at + area] = blob + bytes(area - len(blob))
+    build_id = hashlib.sha256(data).digest()[:8]
+    data[at + 24:at + HEADER] = build_id
+    struct.pack_into("<I", data, at + 20, fnv1a(build_id + blob[HEADER:]))
+    print(f"kernel build-id: {build_id.hex()}")
     open(elf, "wb").write(data)
     print(f"kallsyms: {len(syms)} symbols, {len(blob)} of {area} B embedded into {elf}")
 
