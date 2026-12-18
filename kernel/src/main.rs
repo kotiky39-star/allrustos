@@ -237,7 +237,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             a.revision,
             core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
             a.table_count,
-            a.cpu_count,
+            a.cpus.as_slice().len(),
             if a.s5_found { "found" } else { "missing" }
         ),
         None => log_warn!("ACPI tables not found"),
@@ -333,7 +333,7 @@ match interrupts::self_test_ipi() {
 
     smp::init();
     // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
-    let mut apic_ids = [0u32; 32];
+    let mut apic_ids = [0u32; arch::percpu::CPU_SLOTS];
     let cpu_n = smp::apic_ids(&mut apic_ids);
     let moved = interrupts::apic::ioapic_distribute(&apic_ids[..cpu_n]);
     if moved > 0 {

@@ -59,6 +59,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("sleep", "sleep <ms>: pause the shell"),
     ("cpuinfo", "CPU, APIC, timer and interrupt counters"),
     ("colors", "ANSI color test"),
+    ("wp86check", "verify a real pinned task on every online CPU"),
     ("demo", "one kernel thread per online CPU (at least three): yield, sleep, preemption"),
     ("history", "command history"),
     ("net", "network: MAC, IP, gateway, counters"),
@@ -215,6 +216,33 @@ extern "C" fn demo_thread(arg: u64) {
             }
         }
     }
+}
+
+/// Mix enough independent input to exercise a real scheduled kernel task, not
+/// just a per-CPU boot marker. Host oracle reproduces both rounds.
+fn wp86_round(mut v: u64, round: u64) -> u64 {
+    for k in 0..128u64 {
+        v = (v ^ k.wrapping_add(round * 131)).rotate_left(17);
+        v = v.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(0xd1b5_4a32_d192_ed03);
+    }
+    v
+}
+
+extern "C" fn wp86_worker(arg: u64) {
+    let slot = arg as u32;
+    let seed = (arg >> 32) as u32;
+    let first = percpu::current().cpu_id;
+    let hw1 = crate::interrupts::apic::id();
+    let pid = scheduler::current_pid();
+    let value = wp86_round(core::hint::black_box(arg), 0);
+    scheduler::yield_now();
+    let second = percpu::current().cpu_id;
+    let hw2 = crate::interrupts::apic::id();
+    let result = wp86_round(core::hint::black_box(value), 1);
+    crate::serial_println!(
+        "WP86 WORK seed={} slot={} before={} after={} hw_before={} hw_after={} pid={} result={:016x}",
+        seed, slot, first, second, hw1, hw2, pid, result
+    );
 }
 
 /// WP8.3: нагрузочный замер MCS-замка против ticket-замка (`lockbench`).
@@ -583,6 +611,7 @@ impl Shell {
             },
             "cpuinfo" => self.cmd_cpuinfo(),
             "colors" => self.cmd_colors(),
+            "wp86check" => self.cmd_wp86check(args),
             "demo" => self.cmd_demo(),
             "crash" => self.cmd_crash(args),
             "dumpcat" => self.cmd_dumpcat(args),
@@ -1107,8 +1136,11 @@ impl Shell {
             cpu::has(cpu::Feature::Apic),
             cpu::has(cpu::Feature::Tsc)
         );
-        let cpus = acpi::info().map(|a| a.cpu_count).unwrap_or(1);
-if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count as usize).min(crate::acpi::MAX_CPUS)].iter().map(|id| alloc::format!("{}", id)).collect(); outln!(self, "MADT APIC IDs: {}", ids.join(", ")); }
+        let cpus = acpi::info().map(|a| a.cpus.as_slice().len()).unwrap_or(1);
+        if let Some(a) = acpi::info() {
+            let ids: Vec<String> = a.cpus.as_slice().iter().map(|id| alloc::format!("{}", id)).collect();
+            outln!(self, "MADT APIC IDs: {}{}", ids.join(", "), if a.cpus.truncated { " (truncated)" } else { "" });
+        }
         outln!(
             self,
             "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
@@ -1186,6 +1218,29 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
             }
             _ => errln!("usage: crash <bp|ud|pf|df|panic|hang-ap>"),
         }
+    }
+
+    /// One pinned kernel task at a time; each is reaped before advancing, so
+    /// the task table is not the bound on how many CPU slots can be checked.
+    fn cmd_wp86check(&mut self, args: &[&str]) {
+        let [seed] = args else { errln!("usage: wp86check <nonzero decimal u32>"); return; };
+        let Ok(seed) = seed.parse::<u32>() else { errln!("wp86check: bad seed"); return; };
+        if seed == 0 { errln!("wp86check: zero seed rejected"); return; }
+        let slots = scheduler::online_mask();
+        crate::serial_println!("WP86 WORK BEGIN seed={} slots={}", seed, slots.iter().count());
+        for slot in slots.iter() {
+            let arg = (u64::from(seed) << 32) | u64::from(slot);
+            let pid = match scheduler::spawn_kernel_pinned(slot, "wp86-proof", wp86_worker, arg) {
+                Ok(pid) => pid,
+                Err(e) => { errln!("wp86check: slot {} spawn: {}", slot, errno::describe(e)); return; }
+            };
+            match process::wait(Some(pid)) {
+                Ok((reaped, 0)) if pid == reaped =>
+                    crate::serial_println!("WP86 REAP seed={} slot={} pid={} status=0", seed, slot, pid),
+                _ => { errln!("wp86check: slot {} did not exit cleanly", slot); return; }
+            }
+        }
+        crate::serial_println!("WP86 WORK END seed={} slots={}", seed, slots.iter().count());
     }
 
     fn cmd_demo(&mut self) {
@@ -1488,9 +1543,9 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
             None => scheduler::current_pid(),
         };
         if let Some(mask) = args.get(1) {
-            let mask = match u32::from_str_radix(mask.trim_start_matches("0x"), 16) {
-                Ok(m) => m,
-                Err(_) => {
+            let mask = match scheduler::CpuSet::parse_hex(mask) {
+                Some(m) => m,
+                None => {
                     errln!("affinity: invalid mask '{}'", mask);
                     return;
                 }
@@ -1511,25 +1566,25 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
     /// вектора на назначенный CPU. Значения не суммируются с другими IRQ.
     fn cmd_irq(&mut self) {
         use crate::interrupts::{IRQ_BASE, apic, msi};
-        let mut ids = [0; 32];
-        crate::smp::apic_ids(&mut ids);
         let received = |dest: u32, vector: u8| {
-            let mut count = 0;
-            let cpu = if dest == ids[0] { 0 } else { dest };
+            let mut receipt = None;
             crate::arch::percpu::for_each_cpu(|pc| {
-                if pc.cpu_id == cpu {
-                    count = pc.irq_vectors[(vector - IRQ_BASE) as usize].load(Ordering::Relaxed);
+                if pc.apic_id() == dest {
+                    receipt = Some((pc.cpu_id, pc.irq_vectors[(vector - IRQ_BASE) as usize].load(Ordering::Relaxed)));
                 }
             });
-            (cpu, count)
+            receipt
         };
         if apic::ioapic_active() {
             outln!(self, "irq: IOAPIC routing (irq -> apic id):");
             for irq in 0..16u8 {
                 if let Some(dest) = apic::irq_dest(irq) {
                     let vector = IRQ_BASE + irq;
-                    let (cpu, count) = received(dest, vector);
-                    outln!(self, "  irq {:2} -> apic {} vector {:#x} cpu {} handled {}", irq, dest, vector, cpu, count);
+                    if let Some((cpu, count)) = received(dest, vector) {
+                        outln!(self, "  irq {:2} -> apic {} vector {:#x} cpu {} handled {}", irq, dest, vector, cpu, count);
+                    } else {
+                        outln!(self, "  irq {:2} -> apic {} vector {:#x} has no online receipt", irq, dest, vector);
+                    }
                 }
             }
         } else {
@@ -1537,9 +1592,12 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
         }
         for route in msi::ROUTES {
             if let Some(dest) = route.destination() {
-                let (cpu, count) = received(dest, route.vector);
-                outln!(self, "  msi {} -> apic {} vector {:#x} cpu {} handled {}",
-                       route.name, dest, route.vector, cpu, count);
+                if let Some((cpu, count)) = received(dest, route.vector) {
+                    outln!(self, "  msi {} -> apic {} vector {:#x} cpu {} handled {}",
+                           route.name, dest, route.vector, cpu, count);
+                } else {
+                    outln!(self, "  msi {} -> apic {} vector {:#x} has no online receipt", route.name, dest, route.vector);
+                }
             }
         }
         outln!(self, "irq: external NMIs {}", crate::smp::EXTERNAL_NMIS.load(Ordering::Relaxed));
@@ -1560,12 +1618,8 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
         let t0 = time::ticks();
         let mut pids = Vec::new();
         for i in 0..cpus {
-            match scheduler::spawn_kernel(name, entry, u64::from(i)) {
-                Ok(pid) => {
-                    // Привязка к своему CPU: замер именно многопроцессорного спора.
-                    let _ = scheduler::set_affinity(pid, 1u32 << i);
-                    pids.push(pid);
-                }
+            match scheduler::spawn_kernel_pinned(i, name, entry, u64::from(i)) {
+                Ok(pid) => pids.push(pid),
                 Err(e) => {
                     errln!("{}: {}", name, errno::describe(e));
                     return None;
