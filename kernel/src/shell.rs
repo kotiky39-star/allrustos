@@ -21,6 +21,7 @@ use abi::sys::errno;
 use crate::arch::{cpu, percpu};
 use crate::keyboard::{self, Key};
 use crate::scheduler::{self, Pid, TaskKind};
+use crate::shell_jobs::{Jobs, StartError, State as JobState};
 use crate::{acpi, console, desktop, interrupts, memory, process, rtc, time, tty, vfs};
 
 const HISTORY_MAX: usize = 32;
@@ -39,6 +40,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mkdir", "mkdir <dir...>: create directories"),
     ("cd", "cd [dir]: change directory"),
     ("pwd", "print the current directory"),
+    ("export", "export NAME=VALUE to new processes"),
+    ("unset", "remove variable from future children"),
+    ("env", "list exported variables"),
     ("hexdump", "hexdump <file> [bytes]: hex view of a file"),
     ("df", "file system usage"),
     ("sync", "flush cached writes to disk"),
@@ -54,6 +58,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("accent", "accent <aurora|ochre|indigo|magenta>: switch Orbita accent"),
     ("notes", "open notes window (text editor demo)"),
     ("ps", "list tasks and processes"),
+    ("jobs", "list shell background jobs; jobs -c clears completed"),
     ("kill", "kill <pid...>: terminate processes"),
     ("run", "run <program> [args]: start an ELF program"),
     ("sleep", "sleep <ms>: pause the shell"),
@@ -88,6 +93,7 @@ struct Shell {
     cwd: String,
     history: Vec<String>,
     capture: Option<String>,
+    jobs: Jobs,
 }
 
 macro_rules! out {
@@ -105,48 +111,6 @@ fn err(args: fmt::Arguments) {
 
 macro_rules! errln {
     ($($arg:tt)*) => { err(format_args!($($arg)*)) };
-}
-
-/// Разбивает строку на слова с учётом кавычек и экранирования.
-fn tokenize(line: &str) -> Result<Vec<String>, &'static str> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => current.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                in_token = true;
-            }
-            (None, '\\') => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_token = true;
-                }
-            }
-            (None, c) if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(core::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            (None, c) => {
-                current.push(c);
-                in_token = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("unterminated quote");
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    Ok(tokens)
 }
 
 fn parse_number(s: &str) -> Option<u64> {
@@ -272,7 +236,7 @@ extern "C" fn bench_ticket_thread(_arg: u64) {
 
 impl Shell {
     fn new() -> Self {
-        Shell { cwd: String::from("/"), history: Vec::new(), capture: None }
+        Shell { cwd: String::from("/"), history: Vec::new(), capture: None, jobs: Jobs::new() }
     }
 
     /// Вывод команды: в консоль или в буфер перенаправления.
@@ -477,56 +441,47 @@ impl Shell {
 
     fn reap_background(&mut self) {
         while let Some((pid, code)) = process::try_wait() {
+            self.jobs.reaped(pid, code);
             crate::println!("\x1b[2m[{}] done, exit code {}\x1b[0m", pid, code);
         }
     }
 
     fn execute(&mut self, line: &str) {
-        let mut tokens = match tokenize(line) {
-            Ok(t) => t,
+        use crate::shell_syntax::Command;
+        // Hold one immutable environment snapshot, never the scheduler lock,
+        // while expanding both standalone commands and every pipeline stage.
+        let env = scheduler::with_current(|task| task.env.clone());
+        let (tokens, redirect, background) = match crate::shell_syntax::parse(line, &env) {
+            Ok(Command::Empty) => return,
+            Ok(Command::Pipeline(stages)) => return self.run_pipeline(stages),
+            Ok(Command::Simple { argv, redirect, background }) => (argv, redirect, background),
             Err(e) => return errln!("shell: {}", e),
         };
-        if tokens.is_empty() {
+        let cmd = tokens[0].as_str();
+        let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+        if cmd == "run" {
+            if redirect.is_some() {
+                return errln!("shell: output redirection works for built-in commands only");
+            }
+            match args.split_first() {
+                Some((prog, rest)) => self.run_program(prog, rest, background),
+                None => errln!("usage: run <program> [args]"),
+            }
             return;
         }
-        let mut background = false;
-        if tokens.last().map(|t| t.as_str()) == Some("&") {
-            tokens.pop();
-            background = true;
-        } else if let Some(last) = tokens.last_mut()
-            && last.len() > 1
-            && last.ends_with('&')
-        {
-            last.pop();
-            background = true;
-        }
-        let mut redirect: Option<(String, bool)> = None;
-        if let Some(pos) = tokens.iter().position(|t| t == ">" || t == ">>") {
-            let Some(file) = tokens.get(pos + 1).cloned() else {
-                return errln!("shell: missing file name after {}", tokens[pos]);
-            };
-            redirect = Some((file, tokens[pos] == ">>"));
-            tokens.truncate(pos);
-        }
-        if tokens.is_empty() {
-            return;
-        }
-        let cmd = tokens[0].clone();
-        let args: Vec<&str> = tokens[1..].iter().map(|s| s.as_str()).collect();
         if redirect.is_some() {
             self.capture = Some(String::new());
         }
-        let builtin = self.builtin(&cmd, &args);
+        let builtin = self.builtin(cmd, &args);
         let captured = self.capture.take();
-        if let (Some((file, append)), Some(text)) = (redirect, captured) {
+        if let (Some(output), Some(text)) = (redirect, captured) {
             if !builtin {
                 errln!("shell: output redirection works for built-in commands only");
-            } else if let Err(e) = vfs::write_file(&self.cwd, &file, text.as_bytes(), append) {
-                errln!("shell: {}: {}", file, errno::describe(e));
+            } else if let Err(e) = vfs::write_file(&self.cwd, &output.filename, text.as_bytes(), output.append) {
+                errln!("shell: {}: {}", output.filename, errno::describe(e));
             }
-        }
-        if !builtin {
-            self.run_program(&cmd, &args, background);
+        } else if !builtin {
+            self.run_program(cmd, &args, background);
         }
     }
 
@@ -540,10 +495,69 @@ impl Shell {
         candidates.into_iter().find(|p| vfs::stat("/", p).is_ok_and(|e| !e.is_dir()))
     }
 
+    fn run_pipeline(&mut self, stages: Vec<Vec<String>>) {
+        // Resolve every stage before any stage may start. Pipeline commands are ring-3
+        // executables; an ordinary standalone ls still uses the existing builtin.
+        let mut commands = Vec::with_capacity(stages.len());
+        for mut args in stages {
+            let Some(path) = self.find_program(&args[0]) else {
+                return errln!("{}: executable not found for pipeline", args[0]);
+            };
+            args[0] = process::program_name(&path);
+            commands.push((path, args));
+        }
+        let mut output = None;
+        let mut pids = Vec::with_capacity(commands.len());
+        tty::flush();
+        // Start consumers first. Each endpoint moves straight into its owner's
+        // descriptor table: the shell never retains a spare writer that hides EOF.
+        for (index, (path, args)) in commands.into_iter().enumerate().rev() {
+            let mut files = vfs::FileTable::new_std();
+            if let Some(end) = output.take() {
+                files.set(1, vfs::Handle::Pipe(end)).expect("stdout slot");
+            }
+            if index != 0 {
+                let (read, write) = crate::pipe::create();
+                files.set(0, vfs::Handle::Pipe(read)).expect("stdin slot");
+                output = Some(write);
+            }
+            match process::spawn_with_files(&path, &args, &self.cwd, files, index == 0) {
+                Ok(pid) => pids.push(pid),
+                Err(e) => {
+                    drop(output);
+                    for &pid in &pids {
+                        let _ = process::kill(pid);
+                    }
+                    for pid in pids {
+                        let _ = process::wait(Some(pid));
+                    }
+                    return errln!("{}: {}", args[0], errno::describe(e));
+                }
+            }
+        }
+        for pid in pids.into_iter().rev() {
+            match process::wait(Some(pid)) {
+                Ok((_, 0)) | Ok((_, abi::sys::EXIT_INTERRUPTED)) => {}
+                Ok((_, code)) => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
+                Err(e) => errln!("wait: {}", errno::describe(e)),
+            }
+        }
+        scheduler::set_foreground(0);
+    }
+
     fn run_program(&mut self, name: &str, args: &[&str], background: bool) {
         let Some(path) = self.find_program(name) else {
             return errln!("{}: command not found (try 'help' or 'ls /bin')", name);
         };
+        if background {
+            // Children may exit while read_line waits at the prompt.
+            self.reap_background();
+            match self.jobs.reserve_start() {
+                Ok(()) => {}
+                Err(StartError::Limit) => return errln!("jobs: background job limit or ID limit reached"),
+                Err(StartError::NoMemory) => return errln!("jobs: cannot reserve a background job"),
+            }
+        }
         let mut argv = vec![process::program_name(&path)];
         argv.extend(args.iter().map(|a| String::from(*a)));
         let pid = match process::spawn(&path, &argv, &self.cwd) {
@@ -552,6 +566,7 @@ impl Shell {
         };
         if background {
             crate::println!("[{}] {} started in background", pid, argv[0]);
+            self.jobs.started(pid, argv.remove(0));
             return;
         }
         tty::flush();
@@ -562,6 +577,18 @@ impl Shell {
             Ok((_, 0)) | Ok((_, abi::sys::EXIT_INTERRUPTED)) => {}
             Ok((_, code)) => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
             Err(e) => errln!("wait: {}", errno::describe(e)),
+        }
+    }
+
+    fn change_env(&self, name: &str, value: Option<&str>) {
+        let current = scheduler::with_current(|task| task.env.clone());
+        match crate::environment::updated(current, name, value) {
+            Ok(next) => {
+                // Release the prior snapshot outside SCHED.
+                let old = scheduler::with_current(|task| core::mem::replace(&mut task.env, next));
+                drop(old);
+            }
+            Err(e) => errln!("environment: {}", errno::describe(e)),
         }
     }
 
@@ -578,6 +605,25 @@ impl Shell {
             "mkdir" => self.for_each_path("mkdir", args, vfs::mkdir),
             "cd" => self.cmd_cd(args),
             "pwd" => outln!(self, "{}", self.cwd.clone()),
+            "export" => match args {
+                [assignment] => match assignment.split_once('=') {
+                    Some((name, value)) => self.change_env(name, Some(value)),
+                    None => errln!("usage: export NAME=VALUE"),
+                },
+                _ => errln!("usage: export NAME=VALUE"),
+            },
+            "unset" => match args {
+                [name] => self.change_env(name, None),
+                _ => errln!("usage: unset NAME"),
+            },
+            "env" => {
+                if !args.is_empty() { errln!("usage: env"); }
+                else if let Some(vars) = scheduler::with_current(|task| task.env.clone()) {
+                    for (name, value) in vars.iter() {
+                        outln!(self, "{}={}", name, value);
+                    }
+                }
+            },
             "hexdump" | "xxd" => self.cmd_hexdump(args),
             "df" => self.cmd_df(),
             "sync" => self.cmd_sync(),
@@ -596,15 +642,8 @@ impl Shell {
             "theme" => self.cmd_theme(args),
             "accent" => self.cmd_accent(args),
             "ps" => self.cmd_ps(),
+            "jobs" => self.cmd_jobs(args),
             "kill" => self.cmd_kill(args),
-            "run" => match args.split_first() {
-                Some((prog, rest)) => {
-                    let background = rest.last() == Some(&"&");
-                    let rest = if background { &rest[..rest.len() - 1] } else { rest };
-                    self.run_program(prog, rest, background);
-                }
-                None => errln!("usage: run <program> [args]"),
-            },
             "sleep" => match args.first().and_then(|a| parse_number(a)) {
                 Some(ms) => time::sleep_ms(ms),
                 None => errln!("usage: sleep <milliseconds>"),
@@ -677,6 +716,7 @@ impl Shell {
         outln!(self, "Run a program by name; append '&' to run it in the background.");
         outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+L clears.");
         outln!(self, "Redirect built-in output with '> file' or '>> file'.");
+        outln!(self, "Use $NAME for an exported value. Single quotes and backslash preserve literals.");
     }
 
     fn cmd_ls(&mut self, args: &[&str]) {
@@ -857,10 +897,11 @@ impl Shell {
         }
     }
 
-    /// WP6.1: сброс отложенных записей кэша данных на диск.
+    /// Явный барьер записи на устройстве после сброса кэша FAT.
     fn cmd_sync(&mut self) {
         match vfs::sync() {
-            Ok(()) => outln!(self, "sync: done"),
+            Ok(()) => outln!(self, "sync: done (device flush)"),
+            Err(errno::ENOSYS) => errln!("sync: device flush unsupported; durability unconfirmed"),
             Err(e) => errln!("sync: {}", errno::describe(e)),
         }
     }
@@ -1080,6 +1121,32 @@ impl Shell {
                 t.mem_limit * 4
             );
         }
+    }
+
+    fn cmd_jobs(&mut self, args: &[&str]) {
+        if !matches!(args, [] | ["-c"]) {
+            return errln!("usage: jobs [-c]");
+        }
+        self.reap_background();
+        if args == ["-c"] {
+            let removed = self.jobs.clear_completed();
+            outln!(self, "jobs: cleared {} completed", removed);
+            return;
+        }
+        if self.jobs.rows().is_empty() {
+            outln!(self, "jobs: no background jobs");
+            return;
+        }
+        // Format without subscribing to scheduler state and before borrowing
+        // the shell emitter (which can collect a redirected listing).
+        let mut listing = String::new();
+        for job in self.jobs.rows() {
+            let _ = match job.state {
+                JobState::Running => writeln!(listing, "%{} pid={} running {}", job.id, job.pid, job.name),
+                JobState::Done(code) => writeln!(listing, "%{} pid={} done({}) {}", job.id, job.pid, code, job.name),
+            };
+        }
+        out!(self, "{}", listing);
     }
 
     fn cmd_ps(&mut self) {

@@ -20,6 +20,8 @@ import json
 from wp86_observer import Observer
 from wp86_wide_verify import work_receipt
 from wp124_visual import check_guest as check_wp124_guest
+from boot_health_smoke import STEPS as BOOT_HEALTH_STEPS, check_guest as check_boot_health_guest
+from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as check_assistant_preview
 
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
@@ -300,6 +302,7 @@ def main():
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
+    ap.add_argument("--volume-inventory", action="store_true")
     args = ap.parse_args()
     n = args.smp
     if n < 2:
@@ -368,13 +371,44 @@ def main():
         "netdemo udp": {"net"},
         "netd waits without spinning": {"net"},
         "nslookup": {"net"},
+        "release preflight matching pin": {"ring3"},
+        "release preflight rejects altered bytes": {"ring3"},
+        "release preflight rejects wrong pin": {"ring3"},
+        "release preflight rejects rollback": {"ring3"},
+        "release preflight rejects wrong base": {"ring3"},
+        "release preflight rejects short package": {"ring3"},
         "sigtest signals": {"ring3"},
+        "slot preview exact capacity B": {"ring3"},
+        "slot preview exact geometry A": {"ring3"},
+        "slot preview capacity shortage": {"ring3"},
+        "slot preview overlap rejected": {"ring3"},
+        "slot preview missing data rejected": {"ring3"},
+        "slot preview GPT mismatch rejected": {"ring3"},
+        "cert inspect exact DNS metadata": {"ring3"},
+        "cert inspect one wildcard label": {"ring3"},
+        "cert inspect deep wildcard mismatch": {"ring3"},
+        "cert inspect CN is not identity": {"ring3"},
+        "cert inspect URI is not DNS identity": {"ring3"},
+        "cert inspect invalid validity field": {"ring3"},
+        "sigtest v2 delivery": {"ring3"},
+        "sigtest v2 alarm and EINTR": {"ring3"},
+        "sigtest v2 SA_RESTART": {"ring3"},
+        "sigtest v2 SA_NODEFER": {"ring3"},
         "mmap/munmap/mprotect": {"ring3"},
         "mmap kernel range rejected": {"ring3"},
         "mmap vma split": {"ring3"},
         "mmap independent shared files": {"ring3"},
         "userland heap": {"ring3"},
         "pipes and dup2": {"ring3"},
+        "shell pipeline": {"ring3"},
+        "shell nested pipeline": {"ring3"},
+        "shell pipeline no match": {"ring3"},
+        "shell export inheritance": {"ring3"},
+        "environment through pipe": {"ring3"},
+        "shell unset": {"ring3"},
+        "shell expanded pipeline argument": {"ring3"},
+        "shell expansion quoting": {"ring3"},
+        "shell expanded destination": {"ring3"},
         "pipes after migration": {"ring3", "smp"},
         "cow fork": {"ring3"},
         "mem limit": {"ring3"},
@@ -427,6 +461,7 @@ def main():
         "greet (stdin)": {"ring3"},
         "greet reply": {"ring3"},
         "filetest": {"ring3"},
+        "spin: zero seconds parsed": {"ring3"},
         "user page fault": {"ring3"},
         "fault isolated": {"ring3"},
         "user #GP": {"ring3"},
@@ -441,9 +476,14 @@ def main():
         "data cache": {"fs"},
         "fsck clean volume": {"fs"},
         "sync command": {"fs"},
+        "ahci: synced bytes": {"fs"},
         "devfs": {"fs"},
         "procfs meminfo": {"fs"},
         "procfs tasks": {"fs"},
+        "volume read-only inventory root": {"fs"},
+        "volume read-only inventory write refused": {"fs"},
+        "volume read-only inventory remove refused": {"fs"},
+        "volume read-only inventory stable": {"fs"},
         "ctrl-c": {"ring3"},
     }
 
@@ -541,6 +581,32 @@ def main():
         ("e1000 irq delivery", "cpuinfo\n", "re:e1000 (msi|irq): .*[1-9][0-9]* interrupts", 10),
         # WP2.1: POSIX-подобные сигналы (sigaction, sigprocmask, sigreturn, kill_sig).
         ("sigtest signals", "sigtest\n", "SIGTEST: ALL OK", 15),
+        # WP16.2 prototype: only SHA-256 pin and integrity preflight, no signing/staging.
+        ("release preflight matching pin", "release-preflight /relcheck/good.qrf /relcheck/good.chk\n", "release preflight: integrity matched (sequence 42); not authorized for install", 15),
+        ("release preflight rejects altered bytes", "release-preflight /relcheck/change.qrf /relcheck/good.chk\n", "release preflight: rejected: ComponentDigest(3)", 15),
+        ("release preflight rejects wrong pin", "release-preflight /relcheck/good.qrf /relcheck/wrong.chk\n", "release preflight: rejected: ManifestPin", 15),
+        ("release preflight rejects rollback", "release-preflight /relcheck/old.qrf /relcheck/old.chk\n", "release preflight: rejected: Rollback", 15),
+        ("release preflight rejects wrong base", "release-preflight /relcheck/good.qrf /relcheck/base.chk\n", "release preflight: rejected: Base", 15),
+        ("release preflight rejects short package", "release-preflight /relcheck/short.qrf /relcheck/good.chk\n", "release preflight: rejected: Short", 15),
+        # WP16.3 isolated capacity preview: regular GPT fixture file, never a target disk.
+        ("slot preview exact capacity B", 'slot-preview /slotimg/layout.img A 42 30720\n', 'slot-preview: raw-fit surplus=0; not filesystem free space; read-only; no install', 15),
+        ("slot preview exact geometry A", 'slot-preview /slotimg/layout.img B 42 27000\n', 'slot-preview: raw-fit surplus=1672; not filesystem free space; read-only; no install', 15),
+        ("slot preview capacity shortage", 'slot-preview /slotimg/layout.img A 42 30721\n', 'slot-preview: insufficient raw capacity; not filesystem free space; read-only; no install', 15),
+        ("slot preview overlap rejected", 'slot-preview /slotimg/overlap.img A 42 1\n', 'slot-preview: refused partition-overlap; read-only; no install', 15),
+        ("slot preview missing data rejected", 'slot-preview /slotimg/missing.img A 42 1\n', 'slot-preview: refused slot-roles; read-only; no install', 15),
+        ("slot preview GPT mismatch rejected", 'slot-preview /slotimg/copybad.img A 42 1\n', 'slot-preview: refused gpt-copy-mismatch; read-only; no install', 15),
+        # WP16.5 offline diagnostic; only real DER regular files, never TLS authority.
+        ("cert inspect exact DNS metadata", 'cert-inspect api.example.test /certcheck/dns.der\n', 'cert-inspect: host=api.example.test DNS SAN matches; metadata only; not authenticated; no network', 15),
+        ("cert inspect one wildcard label", 'cert-inspect p.wild.example.test /certcheck/dns.der\n', 'cert-inspect: host=p.wild.example.test DNS SAN matches; metadata only; not authenticated; no network', 15),
+        ("cert inspect deep wildcard mismatch", 'cert-inspect q.p.wild.example.test /certcheck/dns.der\n', 'cert-inspect: host=q.p.wild.example.test DNS SAN does not match; metadata only; not authenticated; no network', 15),
+        ("cert inspect CN is not identity", 'cert-inspect cn-only.test /certcheck/cn.der\n', 'cert-inspect: host=cn-only.test no DNS SAN (CN not used); metadata only; not authenticated; no network', 15),
+        ("cert inspect URI is not DNS identity", 'cert-inspect uri-only.test /certcheck/other.der\n', 'cert-inspect: host=uri-only.test no DNS SAN (CN not used); metadata only; not authenticated; no network', 15),
+        ("cert inspect invalid validity field", 'cert-inspect api.example.test /certcheck/badtime.der\n', 'cert-inspect: refused invalid-validity-fields; not authenticated; no network', 15),
+        # WP11.5: полный make test требует все четыре ring-3 сценария.
+        ("sigtest v2 delivery", "sigtest delivery\n", "SIGTEST DELIVERY: ALL OK", 25),
+        ("sigtest v2 alarm and EINTR", "sigtest alarm\n", "SIGTEST ALARM: ALL OK", 25),
+        ("sigtest v2 SA_RESTART", "sigtest restart\n", "SIGTEST RESTART: ALL OK", 25),
+        ("sigtest v2 SA_NODEFER", "sigtest nodefer\n", "SIGTEST NODEFER: ALL OK", 25),
         # WP2.2: mmap/munmap/mprotect (анонимная и файловая память).
         ("mmap/munmap/mprotect", "mmaptest\n", "MMAPTEST: ALL OK", 15),
         # WP2.2-fix: адреса ядра в mmap/munmap/mprotect отвергаются.
@@ -552,6 +618,25 @@ def main():
         ("userland heap", "heaptest\n", "HEAPTEST: ALL OK", 15),
         # WP6.6: каналы (блокировка без опроса, EOF, EPIPE) и dup2.
         ("pipes and dup2", "pipetest\n", "PIPETEST: ALL OK", 15),
+        # Match exactly one standalone filename, not the serial echo of the command.
+        ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 15),
+        ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 15),
+        ("shell pipeline no match", "ls /bin|grep hello|grep never\n", r"re:\[exit code 1\]", 15),
+        ("shell export inheritance", 'export WP113_ENV="QAH with spaces&"\nexport WP113_EMPTY=\ngetenv --wp113-check\n',
+         r"re:^WP113 ENV: INHERITED$", 15),
+        ("environment through pipe", "getenv WP113_ENV | grep spaces\n",
+         r"re:^QAH with spaces&$", 15),
+        ("shell unset", "unset WP113_ENV\nunset WP113_EMPTY\ngetenv WP113_ENV\n",
+         r"re:^getenv: WP113_ENV is not set$", 15),
+        ("shell expanded pipeline argument",
+         'export WP113_LITERAL="literal | > &"\ngetenv WP113_LITERAL | grep "$WP113_LITERAL"\n',
+         r"re:^literal \| > &$", 20),
+        ("shell expansion quoting",
+         "export WP113_WORD=solid\nexport WP113_OP='>'\necho before $WP113_OP \"${WP113_WORD}-after\" '$WP113_WORD' \\$WP113_WORD [${WP113_MISSING}]\n",
+         r"re:^before > solid-after \$WP113_WORD \$WP113_WORD \[\]$", 20),
+        ("shell expanded destination",
+         "export WP113_FILE=wp113exp.txt\necho wp113 expanded redirect>$WP113_FILE\ncat $WP113_FILE\n",
+         r"re:^wp113 expanded redirect$", 20),
         ("cow fork", "cowtest\n", "COWTEST: ALL OK", 15),
         ("mem limit", "memlimit\n", "MEMLIMIT: ALL OK", 15),
         # WP2.3: загрузка .so, все типы релокаций, RELRO, наследование при fork.
@@ -602,12 +687,19 @@ def main():
         ("meminfo", "meminfo\n", "kernel heap", 10),
         # WP6.7: ручная проверка тома и сброс кэша (до фоновой нагрузки).
         ("fsck clean volume", "fsck\n", "fsck: 0 lost cluster(s) freed", 15),
-        ("sync command", "sync\n", "sync: done", 10),
+        ("sync command", "write /bahci.txt wp161-ahci-bytes\nsync\n", "sync: done (device flush)", 15),
+        ("ahci: synced bytes", "cat /bahci.txt\n", r"re:^wp161-ahci-bytes$", 15),
         # WP6.5: псевдофайловые системы /dev и /proc поверх VFS.
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
-        ("ktest all", "ktest all\n", "ktest: 14/14 OK", 45),
+    ] + ([
+        ("volume read-only inventory root", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
+        ("volume read-only inventory write refused", 'write /PROC/VOLUMES never-write\n', 'write: /PROC/VOLUMES: operation not permitted', 10),
+        ("volume read-only inventory remove refused", 'rm /proc/volumes\n', 'rm: /proc/volumes: operation not permitted', 10),
+        ("volume read-only inventory stable", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
+    ] if args.volume_inventory else []) + [
+        ("ktest all", "ktest all\n", "ktest: 15/15 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
         ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
@@ -617,6 +709,9 @@ def main():
         ("greet (stdin)", "greet\n", "What is your name?", 15),
         ("greet reply", "Tester\n", "Nice to meet you, Tester", 10),
         ("filetest", "filetest\n", "filetest: OK", 20),
+        # WP11.4: десятичный аргумент "000" должен дать ноль, а не 10 секунд по умолчанию.
+        ("spin: zero seconds parsed", "spin 000\n",
+         r"re:^\[spin (\d+)\] busy loop for 0 s[^\n]*\n\[spin \1\] done\n", 10),
         ("user page fault", "fault pf\n", "Page Fault", 15),
         ("fault isolated", None, "system keeps running", 5),
         ("user #GP", "fault gp\n", "General Protection", 15),
@@ -680,6 +775,20 @@ def main():
                 machine.mark()
                 machine.type(keys)
             ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
+            if name.startswith("slot preview ") and ok:
+                shown = machine.wait_for("cos:/$", 10)
+                exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
+                expected_exits = (["3"] if name == "slot preview capacity shortage" else
+                                  [] if name in {"slot preview exact capacity B", "slot preview exact geometry A"}
+                                  else ["2"])
+                ok = shown and exits == expected_exits
+            if name.startswith("cert inspect ") and ok:
+                shown = machine.wait_for("cos:/$", 10)
+                exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
+                expected_exits = (["2"] if name == "cert inspect invalid validity field" else
+                                  [] if name in {"cert inspect exact DNS metadata", "cert inspect one wildcard label"}
+                                  else ["3"])
+                ok = shown and exits == expected_exits
             if name == "demo threads" and ok:
                 # WP8.8: одного сообщения с AP недостаточно. Проверяем каждый PID и все шаги.
                 problem = demo_error(machine.text()[machine.offset:], n)
@@ -696,6 +805,22 @@ def main():
                 except ValueError as exc:
                     print(f"WP8.6 pinned work: {exc}")
                     ok = False
+            if ok and name.startswith("release preflight "):
+                # Await program completion, not just its printed result; the
+                # input command echo cannot stand in for the exact result line.
+                ok = machine.wait_for("re:^" + re.escape(expect) + r"$[\s\S]*^cos:/[$]", 5)
+                output = machine.text()[machine.offset:]
+                exits = re.findall(r"^\[exit code (\d+)\]$", output, re.M)
+                ok = ok and exits == ([] if name == "release preflight matching pin" else ["1"])
+            if ok and name in {"shell pipeline", "shell nested pipeline", "shell pipeline no match"}:
+                # Ignore a preceding shell prompt (the previous test may have just finished).
+                ok = machine.wait_for(expect + r"[\s\S]*cos:/[$]", 5)
+                output = machine.text()[machine.offset:]
+                names = re.findall(r"^([^\r\n]+\.elf)\r?$", output, re.M)
+                if name == "shell pipeline no match":
+                    ok = ok and not names and re.findall(r"\[exit code (\d+)\]", output) == ["1"]
+                else:
+                    ok = ok and names == ["hello.elf"] and "[exit code " not in output
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
@@ -830,6 +955,16 @@ def main():
             print(f"screenshot: {shot}")
 
         check_wp124_guest(machine, report)
+        if selected is None or "gui" in selected:
+            check_boot_health_guest(machine, report)
+        else:
+            for name, marker in BOOT_HEALTH_STEPS.items():
+                record(name, True, "gui", marker, skip=True, elapsed=0.0)
+        if selected is None or "gui" in selected:
+            check_assistant_preview(machine, report)
+        else:
+            for name, marker in ASSISTANT_PREVIEW_STEPS.items():
+                record(name, True, "gui", marker, skip=True, elapsed=0.0)
     finally:
         machine.stop()
         try:
@@ -891,7 +1026,8 @@ def main():
                 ("virtio: volume", None, "Storage: virtio0", 10),
                 ("virtio: ls /", "ls /\n", "readme.txt", 15),
                 ("virtio: read file", "cat /hello.txt\n", "Hello from FAT", 15),
-                # Чистое выключение: том закрывается, метка clean, QEMU выходит.
+                ("virtio: sync device", "write /bvirtio.txt wp161-virtio-bytes\nsync\n", "sync: done (device flush)", 15),
+                ("virtio: synced bytes", "cat /bvirtio.txt\n", r"re:^wp161-virtio-bytes$", 15),
                 ("virtio: shutdown", "shutdown\n", "Powering off...", 15),
             ]
             for name, keys, expect, timeout in steps_v:
@@ -935,7 +1071,8 @@ def main():
                 ("nvme: volume", None, "Storage: nvme0", 10),
                 ("nvme: ls /", "ls /\n", "readme.txt", 15),
                 ("nvme: read file", "cat /hello.txt\n", "Hello from FAT", 15),
-                # Чистое выключение: том закрывается, метка clean, QEMU выходит.
+                ("nvme: sync device", "write /bnvme.txt wp161-nvme-bytes\nsync\n", "sync: done (device flush)", 15),
+                ("nvme: synced bytes", "cat /bnvme.txt\n", r"re:^wp161-nvme-bytes$", 15),
                 ("nvme: shutdown", "shutdown\n", "Powering off...", 15),
             ]
             for name, keys, expect, timeout in steps_n:

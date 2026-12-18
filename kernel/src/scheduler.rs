@@ -123,6 +123,7 @@ pub struct Task {
     pub files: FileTable,
     /// Текущий каталог.
     pub cwd: String,
+    pub env: crate::environment::Snapshot,
     /// Задачу попросили завершиться.
     pub killed: bool,
     /// С каким кодом завершиться по kill.
@@ -137,6 +138,10 @@ pub struct Task {
     pub blocked: u64,
     /// WP2.1: отложенные сигналы.
     pub pending: u64,
+    /// WP11.5: таймер не наследуется новым Task; exec его сохраняет.
+    alarm: crate::alarm::Alarm,
+    /// Только до доставки на выходе из SYS_READ или SYS_SIGRETURN.
+    pub restart_pipe_read: bool,
     /// WP2.1: стек сохранённых кадров обработчиков (для `sigreturn`).
     pub sig_frames: Vec<signal::SigCtx>,
     /// WP2.2: таблица mmap-областей.
@@ -464,6 +469,7 @@ pub fn init() {
         fs_base: 0,
         files: FileTable::new_std(),
         cwd: String::from("/"),
+        env: None,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -471,6 +477,8 @@ pub fn init() {
         actions: signal::DEFAULT_ACTIONS,
         blocked: 0,
         pending: 0,
+        alarm: crate::alarm::Alarm::DISARMED,
+        restart_pipe_read: false,
         sig_frames: signal::new_frames(),
         vmas: VmaList::new(),
         libs: Vec::new(),
@@ -512,6 +520,7 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         fs_base: 0,
         files: FileTable::new_std(),
         cwd: String::from("/"),
+        env: None,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -519,6 +528,8 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         actions: signal::DEFAULT_ACTIONS,
         blocked: 0,
         pending: 0,
+        alarm: crate::alarm::Alarm::DISARMED,
+        restart_pipe_read: false,
         sig_frames: signal::new_frames(),
         vmas: VmaList::new(),
         libs: Vec::new(),
@@ -544,7 +555,7 @@ pub fn is_running() -> bool {
     SCHED.lock().is_some()
 }
 
-fn insert_task(mut task: Task) -> Result<Pid, i64> {
+fn insert_task(mut task: Task, foreground: bool) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
     if sched.tasks.len() - sched.idle_count >= MAX_NONIDLE_TASKS {
@@ -559,6 +570,9 @@ fn insert_task(mut task: Task) -> Result<Pid, i64> {
     let affinity = task.affinity;
     if home as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
     sched.tasks.insert(pid, Box::new(task));
+    if foreground {
+        sched.foreground = pid;
+    }
     // WP1.1f-d: задача привязана к своему home_cpu; кладём в ЕГО runqueue.
     ready::with_queue(home as usize, |q| q.push_back(pid));
     // WP1.1f-c: появилась готовая задача — пнуть прикладные CPU.
@@ -605,6 +619,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         fs_base: 0,
         files: FileTable::new_std(),
         cwd: String::from("/"),
+        env: None,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -612,13 +627,15 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         actions: signal::DEFAULT_ACTIONS,
         blocked: 0,
         pending: 0,
+        alarm: crate::alarm::Alarm::DISARMED,
+        restart_pipe_read: false,
         sig_frames: signal::new_frames(),
         vmas: VmaList::new(),
         libs: Vec::new(),
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
-    })
+    }, false)
 }
 
 /// Параметры нового пользовательского процесса.
@@ -629,6 +646,7 @@ pub struct UserTaskSpec {
     pub frame: TrapFrame,
     pub files: FileTable,
     pub cwd: String,
+    pub env: crate::environment::Snapshot,
     pub fs_base: u64,
     /// WP2.2/2.3: mmap-области и загруженные .so (fork наследует, новый процесс — пусто).
     pub vmas: VmaList,
@@ -637,6 +655,12 @@ pub struct UserTaskSpec {
 
 /// Создаёт пользовательский процесс: первый запуск — `trap_exit` с кадром `spec.frame` (iretq в ring 3).
 pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
+    spawn_user_with_foreground(spec, false)
+}
+
+/// When opening the terminal for a pipeline's first task, publish the
+/// foreground PID before the ready task can reach ring 3 on another CPU.
+pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Result<Pid, i64> {
     let stack = KernelStack::new().ok_or(ENOMEM)?;
     let top = stack.top();
     let frame_addr = top - size_of::<TrapFrame>() as u64;
@@ -660,6 +684,7 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
         fs_base: spec.fs_base,
         files: spec.files,
         cwd: spec.cwd,
+        env: spec.env,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -667,13 +692,15 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
         actions: signal::DEFAULT_ACTIONS,
         blocked: 0,
         pending: 0,
+        alarm: crate::alarm::Alarm::DISARMED,
+        restart_pipe_read: false,
         sig_frames: signal::new_frames(),
         vmas: spec.vmas,
         libs: spec.libs,
         rss_peak: 0,
         mem_limit: DEFAULT_MEM_LIMIT_PAGES,
         slice: TIME_SLICE,
-    })
+    }, foreground)
 }
 
 /// Пустой AP не ждёт в общей очереди ради попытки забрать чужую задачу.
@@ -802,13 +829,25 @@ pub fn on_tick(now: u64) {
     // WP1.1f-d: проспавшиеся кладём в runqueue своего CPU; чужой CPU пнём IPI.
     let mut wakes: Vec<u32> = Vec::new();
     for task in sched.tasks.values_mut() {
+        let alarm_due = !matches!(task.state, TaskState::Zombie(_)) && task.alarm.take_expired(now);
+        let mut alarm_deliverable = false;
+        if alarm_due {
+            let bit = 1u64 << (signal::SIGALRM - 1);
+            task.pending |= bit;
+            alarm_deliverable = signal::effective(bit, task.blocked, &task.actions) != 0;
+        }
         let ready = match task.state {
             TaskState::Sleeping(until) => now >= until,
             // WP7.5: ожидание с таймаутом истекло (poll, recvfrom).
             TaskState::BlockedOnUntil(_, deadline) => now >= deadline,
             _ => false,
         };
-        if ready {
+        let interrupted = alarm_deliverable && matches!(
+            task.state,
+            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
+                | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
+        );
+        if ready || interrupted {
             task.state = TaskState::Ready;
             let home = task.home_cpu;
             if enqueue_wake(task.pid, home, false) {
@@ -1170,6 +1209,19 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
     }
     // Другой CPU примет reschedule-IPI; свой (текущий) переключим здесь.
     percpu::current().need_resched.store(true, Ordering::Relaxed);
+}
+
+/// WP11.5: замена таймера под тем же замком, что и обработка тика.
+pub fn replace_current_alarm(seconds: u64) -> Result<u64, i64> {
+    with_current(|task| {
+        let now = crate::time::ticks();
+        // BSP мог инкрементировать TICKS и ещё не получить SCHED.
+        // Истёкший сигнал не теряется при одновременной отмене/замене.
+        if task.alarm.take_expired(now) {
+            task.pending |= 1u64 << (signal::SIGALRM - 1);
+        }
+        task.alarm.replace(now, crate::time::HZ, seconds).ok_or(abi::sys::errno::EINVAL)
+    })
 }
 
 /// WP2.1: откладывает сигнал задаче и будит её. `None` — задачи нет.

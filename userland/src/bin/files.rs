@@ -4,6 +4,9 @@
 use userland::{create_window, window_fill, window_text, destroy_window, println, entry,
     Args, get_event, sleep_ms, error_text, readdir, spawn, uptime_ms};
 entry!(main);
+#[path = "files_icons/mod.rs"]
+mod row_icons;
+
 const TOP_Y: usize = 40; const ROW: usize = 18; const PAD: usize = 8;
 const MAXE: usize = 128; const NAMEL: usize = 64;
 static mut NAMES: [[u8; NAMEL]; MAXE] = [[0; NAMEL]; MAXE];
@@ -58,6 +61,8 @@ fn load_dir() {
         let _size = parts.next().unwrap_or(b"");
         let name = parts.next().unwrap_or(b"");
         if name.is_empty() { continue; }
+        // The icon uses the full directory record, not the truncated display buffer.
+        row_icons::remember(c, name, kind == b"D");
         let nl = name.len().min(NAMEL);
         // SAFETY: один поток; цикл выше отбрасывает c >= MAXE, поэтому NAMES[c]/NLEN[c]/ISDIR[c]
         // — существующие элементы статических массивов [_; MAXE], а nl <= NAMEL — размер элемента.
@@ -110,7 +115,12 @@ fn redraw(win: u64) {
     let bg = userland::theme_color(0);
     let text = userland::theme_color(4);
     let dim = userland::theme_color(5);
-    let selc = userland::theme_color(2);
+    let dir_color = userland::theme_color(3);
+    let selc = dir_color; // Strong accent variant pairs with theme background ink.
+    const INVERT_TEXT: u32 = 0x8000_0000;
+    let right = if count() > rows() { w.saturating_sub(8) } else { w };
+    let text_x = PAD + row_icons::SIZE + 6;
+
     window_fill(win, 0, 0, w as u32, h as u32, bg);
     window_text(win, PAD as u32, 28, cwd_str().as_bytes(), dim);
     // SAFETY: один поток; TOP — usize-статик, чтение через addr_of! без создания ссылки.
@@ -122,9 +132,17 @@ fn redraw(win: u64) {
         let i = top + r;
         if i >= count() { break; }
         if i == sel { window_fill(win, 0, y as u32, w as u32, ROW as u32, selc); }
-        let fg = if is_dir(i) { userland::theme_color(3) } else { text };
+        let fg = if is_dir(i) { dir_color } else { text };
+        row_icons::paint(win, i, PAD, y + 1, right, h, if i == sel { bg } else { fg });
         let nm = name_str(i);
-        window_text(win, (PAD + 4) as u32, (y + 1) as u32, nm.as_bytes(), fg);
+        let mut len = nm.len().min(right.saturating_sub(text_x) / 8);
+        while !nm.is_char_boundary(len) { len -= 1; }
+        if len != 0 {
+            // ABI WINDOW_TEXT inverse mode fills the selected cell with accent
+            // and uses the same theme background ink as its glyph.
+            let ink = if i == sel { selc | INVERT_TEXT } else { fg };
+            window_text(win, text_x as u32, (y + 1) as u32, &nm.as_bytes()[..len], ink);
+        }
         y += ROW;
     }
     // D2: scrollbar списка (целочисленно, как в notes).

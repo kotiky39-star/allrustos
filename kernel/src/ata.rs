@@ -6,7 +6,7 @@
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
-use fat::{BlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
+use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
 
 use crate::arch::port::{io_wait, Port};
 use crate::sync::SpinLock;
@@ -272,6 +272,9 @@ pub struct AtaDisk {
 }
 
 impl AtaDisk {
+    #[cfg(feature = "volume-inventory")]
+    pub fn reported_lbas(self) -> u64 { sectors(usize::from(self.index)) }
+
     fn params(&self) -> (&'static Bus, bool, bool) {
         let i = usize::from(self.index);
         (bus_of(i), i % 2 == 1, FLAGS[i].load(Ordering::Acquire) & 0x02 != 0)
@@ -286,6 +289,30 @@ impl AtaDisk {
 pub unsafe fn force_unlock_io() {
     // SAFETY: инвариант функции.
     unsafe { IO.force_unlock() };
+}
+
+impl DurableBlockDevice for AtaDisk {
+    fn flush_persistent(&mut self) -> Result<()> {
+        let i = usize::from(self.index);
+        if FLAGS[i].load(Ordering::Acquire) & 0x01 == 0 {
+            return Err(FatError::Io);
+        }
+        let (bus, slave, lba48) = self.params();
+        let _io = IO.lock();
+        wait_not_busy(bus)?;
+        select(bus, slave);
+        wait_not_busy(bus)?;
+        let status = bus.status.read();
+        if status == 0 || status & (ST_BSY | ST_DRQ | ST_ERR | ST_DF) != 0 {
+            return Err(FatError::Io);
+        }
+        flush(bus, lba48)?;
+        let status = bus.status.read();
+        if status == 0 || status & (ST_BSY | ST_DRQ | ST_ERR | ST_DF) != 0 {
+            return Err(FatError::Io);
+        }
+        Ok(())
+    }
 }
 
 impl BlockDevice for AtaDisk {
