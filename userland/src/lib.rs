@@ -402,6 +402,12 @@ pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
 pub fn getenv(name: &str, out: &mut [u8]) -> i64 {
     syscall4(SYS_GETENV, name.as_ptr() as u64, name.len() as u64, out.as_mut_ptr() as u64, out.len() as u64)
 }
+/// Одна строка аргумента, без разбора пробелов и без интерпретации оболочкой.
+pub fn spawn_arg(path: &str, arg: &str) -> io::Result<u64> {
+    io::decode(syscall4(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64,
+        arg.as_ptr() as u64, SPAWN_ONE_ARG | arg.len() as u64))
+}
+
 /// A5: запустить ELF (args — строка, делится по пробелам). Возвращает pid или -errno.
 pub fn spawn(path: &str, args: &str) -> i64 {
     syscall4(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64, args.as_ptr() as u64, args.len() as u64)

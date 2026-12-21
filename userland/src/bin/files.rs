@@ -2,24 +2,28 @@
 #![no_std]
 #![no_main]
 use userland::{create_window, window_fill, window_text, destroy_window, println, entry,
-    Args, get_event, sleep_ms, error_text, readdir, spawn, uptime_ms};
+    Args, get_event, sleep_ms, error_text, readdir, spawn, spawn_arg, uptime_ms};
 entry!(main);
 #[path = "files_icons/mod.rs"]
 mod row_icons;
 
 const TOP_Y: usize = 40; const ROW: usize = 18; const PAD: usize = 8;
-const MAXE: usize = 128; const NAMEL: usize = 64;
-static mut NAMES: [[u8; NAMEL]; MAXE] = [[0; NAMEL]; MAXE];
-static mut NLEN: [usize; MAXE] = [0; MAXE];
+const MAXE: usize = 128;
+const DIR_CAP: usize = 8192;
+const PATH_CAP: usize = 1024; // kernel syscall::user_string: bytes, not scalars.
+static mut DIR_DATA: [u8; DIR_CAP] = [0; DIR_CAP];
+// Byte ranges in the current complete readdir response, never display prefixes.
+static mut NAME_SPANS: [(u16, u16); MAXE] = [(0, 0); MAXE];
 static mut ISDIR: [bool; MAXE] = [false; MAXE];
 static mut COUNT: usize = 0;
-static mut CWD: [u8; 256] = [0; 256];
+static mut CWD: [u8; PATH_CAP] = [0; PATH_CAP];
 static mut CWDLEN: usize = 0;
 static mut SEL_I: usize = 0; static mut TOP: usize = 0;
 static mut CUR_W: u32 = 480; static mut CUR_H: u32 = 420;
 static mut MX: i32 = 0; static mut MY: i32 = 0;
 static mut LAST_I: usize = usize::MAX; static mut LAST_T: u64 = 0;
 fn cwd_ptr() -> *mut u8 { core::ptr::addr_of_mut!(CWD) as *mut u8 }
+fn dir_ptr() -> *mut u8 { core::ptr::addr_of_mut!(DIR_DATA) as *mut u8 }
 // SAFETY: files — один поток (без fork и потоков); addr_of!(CWDLEN) не создаёт ссылку, поле Copy.
 fn cwd_len() -> usize { unsafe { *core::ptr::addr_of!(CWDLEN) } }
 // SAFETY: один поток; COUNT — usize-статик, читается через addr_of! без образования ссылки.
@@ -29,84 +33,101 @@ fn cw() -> usize { unsafe { *core::ptr::addr_of!(CUR_W) as usize } }
 // SAFETY: один поток; CUR_H — u32-статик, addr_of! даёт адрес, заимствования нет.
 fn chh() -> usize { unsafe { *core::ptr::addr_of!(CUR_H) as usize } }
 fn rows() -> usize { ((chh().saturating_sub(TOP_Y + 8)) / ROW).max(1) }
-fn set_cwd(s: &[u8]) {
-    let n = s.len().min(255);
-    // SAFETY: один поток; n <= 255 < sizeof(CWD) = 256, области copy_nonoverlapping не
-    // пересекаются (источник — аргумент, приёмник — статический CWD).
-    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), cwd_ptr(), n); *core::ptr::addr_of_mut!(CWDLEN) = n; }
+fn set_cwd(s: &[u8]) -> bool {
+    if s.is_empty() || s.len() > PATH_CAP || core::str::from_utf8(s).is_err() { return false; }
+    // SAFETY: single thread; s is the literal root or the caller's separate path buffer.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr(), cwd_ptr(), s.len());
+        *core::ptr::addr_of_mut!(CWDLEN) = s.len();
+    }
+    true
 }
 fn cwd_str() -> &'static str {
-    // SAFETY: cwd_ptr() — начало статического CWD[256], CWDLEN пишется только в set_cwd (<= 255).
+    // SAFETY: CWD storage is static and CWDLEN is set only to valid UTF-8 prefix lengths.
     unsafe { core::str::from_utf8(core::slice::from_raw_parts(cwd_ptr(), cwd_len())).unwrap_or("/") }
 }
-fn name_str(i: usize) -> &'static str {
-    // SAFETY: i всегда < count() <= MAXE (проверка у вызывающих); NLEN[i] <= NAMEL (см. load_dir),
-    // поэтому срез NAMES[i][..NLEN[i]] целиком внутри статического элемента.
-    unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(NAMES[i]) as *const u8,
-        *core::ptr::addr_of!(NLEN[i]))).unwrap_or("?") }
+fn go_up() {
+    let len = cwd_str().rfind('/').unwrap_or(0).max(1);
+    // SAFETY: single thread; this shortens the UTF-8 view at an ASCII slash, without copying.
+    unsafe { *core::ptr::addr_of_mut!(CWDLEN) = len; }
 }
-// SAFETY: один поток; вызывается с i < count() <= MAXE, ISDIR — статический массив [bool; MAXE].
+fn name_str(i: usize) -> &'static str {
+    // SAFETY: callers check i < count(); load_dir records only complete validated ranges.
+    // The returned view is consumed before any later reload changes DIR_DATA.
+    unsafe {
+        let (start, len) = *core::ptr::addr_of!(NAME_SPANS[i]);
+        core::str::from_utf8(core::slice::from_raw_parts(dir_ptr().add(usize::from(start)), usize::from(len))).unwrap_or("?")
+    }
+}
+// SAFETY: single thread; caller checks i < count().
 fn is_dir(i: usize) -> bool { unsafe { *core::ptr::addr_of!(ISDIR[i]) } }
 fn load_dir() {
-    let mut buf = [0u8; 8192];
-    let n = readdir(cwd_str(), &mut buf);
-    // SAFETY: один поток; сброс счётников списка перед загрузкой, все три поля — Copy-статики.
-    unsafe { *core::ptr::addr_of_mut!(COUNT) = 0; *core::ptr::addr_of_mut!(SEL_I) = 0; *core::ptr::addr_of_mut!(TOP) = 0; }
-    if n <= 0 { return; }
-    let mut c = 0usize;
-    for line in buf[..n as usize].split(|b| *b == b'\n') {
-        if line.len() < 3 || c >= MAXE { continue; }
-        let mut parts = line.split(|b| *b == b'\t');
-        let kind = parts.next().unwrap_or(b"");
-        let _size = parts.next().unwrap_or(b"");
-        let name = parts.next().unwrap_or(b"");
-        if name.is_empty() { continue; }
-        // The icon uses the full directory record, not the truncated display buffer.
-        row_icons::remember(c, name, kind == b"D");
-        let nl = name.len().min(NAMEL);
-        // SAFETY: один поток; цикл выше отбрасывает c >= MAXE, поэтому NAMES[c]/NLEN[c]/ISDIR[c]
-        // — существующие элементы статических массивов [_; MAXE], а nl <= NAMEL — размер элемента.
-        unsafe {
-            core::ptr::copy_nonoverlapping(name.as_ptr(), core::ptr::addr_of_mut!(NAMES[c]) as *mut u8, nl);
-            *core::ptr::addr_of_mut!(NLEN[c]) = nl;
-            *core::ptr::addr_of_mut!(ISDIR[c]) = kind == b"D";
-            c += 1;
-        }
+    // SAFETY: один поток; индексы клика из предыдущего списка недействительны после чтения.
+    unsafe {
+        *core::ptr::addr_of_mut!(LAST_I) = usize::MAX;
+        *core::ptr::addr_of_mut!(LAST_T) = 0;
     }
-    // SAFETY: один поток; c <= MAXE (ограничение цикла), COUNT — usize-статик этого процесса.
+    // SAFETY: single thread; no previous NAME_SPANS view survives this reload.
+    let n = unsafe { readdir(cwd_str(), core::slice::from_raw_parts_mut(dir_ptr(), DIR_CAP)) };
+    // SAFETY: single thread; reset logical rows before admitting new ranges.
+    unsafe { *core::ptr::addr_of_mut!(COUNT) = 0; *core::ptr::addr_of_mut!(SEL_I) = 0; *core::ptr::addr_of_mut!(TOP) = 0; }
+    if n <= 0 || n as usize > DIR_CAP { return; }
+    // SAFETY: readdir wrote exactly the checked prefix of the static byte buffer.
+    let data = unsafe { core::slice::from_raw_parts(dir_ptr(), n as usize) };
+    let mut c = 0usize;
+    let mut offset = 0usize;
+    for raw in data.split_inclusive(|&b| b == b'\n') {
+        if c >= MAXE { break; }
+        let base = offset;
+        offset += raw.len();
+        let Some(line) = raw.strip_suffix(b"\n") else { continue; };
+        let mut parts = line.splitn(3, |&b| b == b'\t');
+        let folder = match parts.next() { Some(b"D") => true, Some(b"F") => false, _ => continue };
+        let _size = parts.next();
+        let Some(name) = parts.next() else { continue; };
+        if name.is_empty() || name.contains(&b'/') || name.iter().any(|&b| b < 0x20)
+            || core::str::from_utf8(name).is_err() { continue; }
+        let start = base + line.len() - name.len();
+        row_icons::remember(c, name, folder);
+        // SAFETY: c < MAXE; both byte indices belong to DIR_DATA (8192), so fit in u16.
+        unsafe {
+            *core::ptr::addr_of_mut!(NAME_SPANS[c]) = (start as u16, name.len() as u16);
+            *core::ptr::addr_of_mut!(ISDIR[c]) = folder;
+        }
+        c += 1;
+    }
+    // SAFETY: single thread; the loop admits at most MAXE complete rows.
     unsafe { *core::ptr::addr_of_mut!(COUNT) = c; }
 }
-fn build_path(i: usize, out: &mut [u8]) -> usize {
-    let cw = cwd_str().as_bytes(); let nm = name_str(i).as_bytes();
-    let mut n = 0;
-    for &b in cw { if n < out.len() { out[n] = b; n += 1; } }
-    if n > 0 && out[n - 1] != b'/' && n < out.len() { out[n] = b'/'; n += 1; }
-    for &b in nm { if n < out.len() { out[n] = b; n += 1; } }
-    n
+fn build_path<'a>(cwd: &str, name: &str, out: &'a mut [u8]) -> Option<&'a str> {
+    let split = cwd.len();
+    let slash = usize::from(!cwd.ends_with('/'));
+    let start = split.checked_add(slash)?;
+    let len = start.checked_add(name.len())?;
+    let out = out.get_mut(..len)?;
+    out[..split].copy_from_slice(cwd.as_bytes());
+    if slash != 0 { out[split] = b'/'; }
+    out[start..].copy_from_slice(name.as_bytes());
+    core::str::from_utf8(out).ok()
 }
 fn open_item(i: usize) {
     if i >= count() { return; }
-    let mut path = [0u8; 320];
-    let n = build_path(i, &mut path);
-    let p = core::str::from_utf8(&path[..n]).unwrap_or("/");
-    if is_dir(i) {
-        if name_str(i) == ".." {
-            let c = cwd_str();
-            let cut = c.rfind('/').unwrap_or(0);
-            let np = if cut == 0 { "/" } else { &c[..cut] };
-            set_cwd(np.as_bytes());
-        } else { set_cwd(p.as_bytes()); }
+    let name = name_str(i);
+    if is_dir(i) && name == ".." {
+        go_up();
         load_dir();
         return;
     }
-    let low = name_str(i);
-    if low.ends_with(".txt") || low.ends_with(".TXT") {
-        let mut args = [0u8; 320];
-        let mut an = 0;
-        for &b in p.as_bytes() { if an < args.len() { args[an] = b; an += 1; } }
-        let a = core::str::from_utf8(&args[..an]).unwrap_or("");
-        spawn("/bin/notes.elf", a);
-    } else if low.ends_with(".elf") || low.ends_with(".ELF") {
+    let mut path = [0u8; PATH_CAP];
+    let Some(p) = build_path(cwd_str(), name, &mut path) else {
+        println!("files: path exceeds the syscall limit");
+        return;
+    };
+    if is_dir(i) {
+        if set_cwd(p.as_bytes()) { load_dir(); }
+    } else if name.ends_with(".txt") || name.ends_with(".TXT") {
+        let _ = spawn_arg("/bin/notes.elf", p);
+    } else if name.ends_with(".elf") || name.ends_with(".ELF") {
         spawn(p, "");
     }
 }
@@ -135,8 +156,9 @@ fn redraw(win: u64) {
         let fg = if is_dir(i) { dir_color } else { text };
         row_icons::paint(win, i, PAD, y + 1, right, h, if i == sel { bg } else { fg });
         let nm = name_str(i);
-        let mut len = nm.len().min(right.saturating_sub(text_x) / 8);
-        while !nm.is_char_boundary(len) { len -= 1; }
+        // A rendered cell occupies 8px; clipping never changes the action name.
+        let cols = right.saturating_sub(text_x) / 8;
+        let len = nm.char_indices().nth(cols).map_or(nm.len(), |(at, _)| at);
         if len != 0 {
             // ABI WINDOW_TEXT inverse mode fills the selected cell with accent
             // and uses the same theme background ink as its glyph.
@@ -237,9 +259,7 @@ fn main(_args: Args) -> i32 {
                 let sel = *core::ptr::addr_of!(SEL_I);
                 if c == 13 { open_item(sel); }
                 else if c == 8 {
-                    let cwv = cwd_str(); let cut = cwv.rfind('/').unwrap_or(0);
-                    let np = if cut == 0 { "/" } else { &cwv[..cut] };
-                    set_cwd(np.as_bytes()); load_dir();
+                    go_up(); load_dir();
                 }
                 else if c == 0 && sc == 0x48 { if sel > 0 { *core::ptr::addr_of_mut!(SEL_I) = sel - 1; } }
                 else if c == 0 && sc == 0x50 { if sel + 1 < count() { *core::ptr::addr_of_mut!(SEL_I) = sel + 1; } }

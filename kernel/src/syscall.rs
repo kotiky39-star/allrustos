@@ -522,10 +522,19 @@ fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysR
 }
 fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
-    let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
+    let len = args_len & !SPAWN_ONE_ARG;
+    let args = if len > 0 { user_string(args_ptr, len)? } else { String::new() };
     let abs = vfs::resolve(&current_cwd(), &path);
     let mut argv = vec![process::program_name(&abs)];
-    argv.extend(args.split_whitespace().map(String::from));
+    if args_len & SPAWN_ONE_ARG != 0 {
+        // Строки argv на стеке завершаются NUL, укороченный путь недопустим.
+        if args.contains('\0') {
+            return Err(errno::EINVAL);
+        }
+        argv.push(args);
+    } else {
+        argv.extend(args.split_whitespace().map(String::from));
+    }
     let cwd = current_cwd();
     process::spawn(&abs, &argv, &cwd).map(u64::from)
 }
