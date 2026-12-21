@@ -2,6 +2,7 @@
 from pathlib import Path
 import tempfile
 import time
+from shell_prompt import ROOT_PROMPT_EXPECT, starts_root_prompt
 from wp124_visual import capture, crop, difference
 
 PAGE1='assistant-preview: page 1/2 bytes 0..620; offline'
@@ -52,13 +53,13 @@ def snapshot(m, seq, dest, first=None, previous=None):
 
 
 def _expect_return(m, prefix, status):
-    if not m.wait_for(prefix,10) or not m.wait_for('cos:/$',10):
+    if not m.wait_for(prefix,10) or not m.wait_for(ROOT_PROMPT_EXPECT,10):
         return False
     lines=m.text()[m.offset:].splitlines()
     if lines.count(prefix)!=1:
         return False
     after=lines[lines.index(prefix)+1:]
-    prompt=next((i for i,line in enumerate(after) if line.startswith('cos:/$')),None)
+    prompt=next((i for i,line in enumerate(after) if starts_root_prompt(line)),None)
     if prompt is None:
         return False
     codes=[line for line in after[:prompt] if line.startswith('[exit code ')]

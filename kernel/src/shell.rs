@@ -255,7 +255,7 @@ impl Shell {
     }
 
     fn prompt(&self) {
-        crate::print!("\x1b[1;32mcos\x1b[0m:\x1b[1;34m{}\x1b[0m$ ", self.cwd);
+        crate::print!("\x1b[1;32mqah\x1b[0m:\x1b[1;34m{}\x1b[0m$ ", self.cwd);
     }
 
     // ------------------------------------------------------------------
@@ -676,7 +676,7 @@ impl Shell {
             }
             "uname" | "about" => outln!(
                 self,
-                "COS {} x86_64 - UEFI loader, higher-half kernel, preemptive scheduler, FAT, ELF ring 3 (Rust, no crates)",
+                "QAH {} x86_64 - UEFI loader, higher-half kernel, preemptive scheduler, FAT, ELF ring 3 (Rust, no crates)",
                 env!("CARGO_PKG_VERSION")
             ),
             "reboot" => {
@@ -1798,7 +1798,7 @@ impl Shell {
 pub extern "C" fn shell_main(_arg: u64) {
     let mut shell = Shell::new();
     crate::println!();
-    crate::println!("\x1b[1;36mWelcome to COS!\x1b[0m Type \x1b[1mhelp\x1b[0m for commands. Try: \x1b[1mls /bin\x1b[0m, \x1b[1mhello\x1b[0m, \x1b[1mgreet\x1b[0m, \x1b[1mspin 5 &\x1b[0m, \x1b[1mps\x1b[0m");
+    crate::println!("\x1b[1;36mWelcome to QAH!\x1b[0m Type \x1b[1mhelp\x1b[0m for commands. Try: \x1b[1mls /bin\x1b[0m, \x1b[1mhello\x1b[0m, \x1b[1mgreet\x1b[0m, \x1b[1mspin 5 &\x1b[0m, \x1b[1mps\x1b[0m");
     loop {
         shell.reap_background();
         shell.prompt();

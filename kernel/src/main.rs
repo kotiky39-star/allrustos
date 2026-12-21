@@ -139,7 +139,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
 
     let graphics = fb_present && console::init();
 
-    println!("\x1b[1;36mCOS\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
+    println!("\x1b[1;36mQAH\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
     println!();
 
     if graphics {

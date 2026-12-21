@@ -91,7 +91,7 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
 
     con::clear();
     con::set_color(EFI_LIGHTCYAN);
-    println!("COS UEFI loader v{}", env!("CARGO_PKG_VERSION"));
+    println!("QAH UEFI loader v{}", env!("CARGO_PKG_VERSION"));
     con::set_color(EFI_LIGHTGRAY);
     print_firmware_info(st);
 

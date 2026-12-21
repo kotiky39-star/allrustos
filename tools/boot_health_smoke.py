@@ -1,6 +1,8 @@
 """WP16.4 input/read-only diagnostic smoke, not trial/rollback acceptance."""
 import re
 
+from shell_prompt import ROOT_PROMPT_EXPECT, starts_root_prompt
+
 READY = 'boot-health: window drawn; click, then press K'
 MOUSE = 'boot-health: mouse press and release observed; press K'
 KEY = 'boot-health: keyboard press and release observed'
@@ -41,7 +43,7 @@ def _pointer(m):
 
 
 def _finished(m, expected, rc):
-    if not m.wait_for(expected, 12) or not m.wait_for('cos:/$', 10):
+    if not m.wait_for(expected, 12) or not m.wait_for(ROOT_PROMPT_EXPECT, 10):
         return False
     lines = _text(m).splitlines()
     if lines.count(ROOT) != 1 or lines.count(READY) != 1 or lines.count(expected) != 1:
@@ -49,7 +51,7 @@ def _finished(m, expected, rc):
     if not lines.index(ROOT) < lines.index(READY) < lines.index(expected):
         return False
     after = lines[lines.index(expected)+1:]
-    prompt = next((i for i,line in enumerate(after) if line.startswith('cos:/$')), None)
+    prompt = next((i for i,line in enumerate(after) if starts_root_prompt(line)), None)
     if prompt is None:
         return False
     exits = [line for line in after[:prompt] if line.startswith('[exit code ')]

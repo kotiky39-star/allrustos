@@ -99,8 +99,8 @@ pub fn draw_taskbar(surface: &mut Surface) {
     let island_y = bar_top + ISLAND_Y;
     gfx::rect_rounded_fill(surface, core_x, island_y, CORE_W, ISLAND_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, core_x, island_y, CORE_W, ISLAND_H, theme::radius::LG, theme::border());
-    // Знак Ядра (COSMARK) в центре
-    crate::icons::draw(surface, core_x + (CORE_W - 24) / 2, island_y + (ISLAND_H - 24) / 2, &crate::icons::COSMARK, theme::accent());
+    // Center the 16px ink region of the approved 20px navigation icon.
+    crate::icons::draw(surface, core_x + (CORE_W - 16) / 2, island_y + (ISLAND_H - 16) / 2, &crate::icons::LAUNCHER, theme::accent());
 
     // Остров 2: «Задачи» (Tasks island)
     let items = window::list();
@@ -439,7 +439,7 @@ pub fn draw_launcher(surface: &mut Surface) {
     gfx::rect_rounded_fill(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::border());
 
-    let title = b"CosmoOS Core";
+    let title = b"QAH";
     for (i, &ch) in title.iter().enumerate() {
         surface.draw_char(lx + 16 + i * 8, ly + 16, ch, theme::accent(), theme::elevated());
     }

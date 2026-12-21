@@ -1,2 +1,2 @@
 This file has a long name stored with VFAT LFN entries.
-The COS FAT driver reads and writes long names.
+The QAH FAT driver reads and writes long names.

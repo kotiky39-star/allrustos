@@ -17,6 +17,7 @@ import tempfile
 import time
 import json
 
+from shell_prompt import ROOT_PROMPT_EXPECT, ROOT_PROMPT_REGEX, root_prompt_after
 from wp86_observer import Observer
 from wp86_wide_verify import work_receipt
 from wp124_visual import check_guest as check_wp124_guest
@@ -34,6 +35,7 @@ SHIFTED = {
     "{": "bracket_left", "}": "bracket_right", "|": "backslash", "~": "grave_accent",
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
+DUMP_TAIL_PROMPT = r"re:\| " + ROOT_PROMPT_REGEX + " crash panic"
 
 
 def demo_error(text, n):
@@ -529,7 +531,7 @@ def main():
         print(f"[{status}] {name}{suffix}")
 
     steps = [
-    ("boot to shell prompt", None, "cos:/$", 90),
+    ("boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
         ("sync mcs lock", None, "force-unlock + waiters OK", 1),
         # WP15.2: скруглённая растеризация (coverage/blend/rect_rounded/capsule)
         # и токены «Орбиты» — оба self-теста на загрузке.
@@ -776,14 +778,14 @@ def main():
                 machine.type(keys)
             ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
             if name.startswith("slot preview ") and ok:
-                shown = machine.wait_for("cos:/$", 10)
+                shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
                 exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
                 expected_exits = (["3"] if name == "slot preview capacity shortage" else
                                   [] if name in {"slot preview exact capacity B", "slot preview exact geometry A"}
                                   else ["2"])
                 ok = shown and exits == expected_exits
             if name.startswith("cert inspect ") and ok:
-                shown = machine.wait_for("cos:/$", 10)
+                shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
                 exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
                 expected_exits = (["2"] if name == "cert inspect invalid validity field" else
                                   [] if name in {"cert inspect exact DNS metadata", "cert inspect one wildcard label"}
@@ -808,13 +810,13 @@ def main():
             if ok and name.startswith("release preflight "):
                 # Await program completion, not just its printed result; the
                 # input command echo cannot stand in for the exact result line.
-                ok = machine.wait_for("re:^" + re.escape(expect) + r"$[\s\S]*^cos:/[$]", 5)
+                ok = machine.wait_for(root_prompt_after("re:^" + re.escape(expect) + "$", at_line_start=True), 5)
                 output = machine.text()[machine.offset:]
                 exits = re.findall(r"^\[exit code (\d+)\]$", output, re.M)
                 ok = ok and exits == ([] if name == "release preflight matching pin" else ["1"])
             if ok and name in {"shell pipeline", "shell nested pipeline", "shell pipeline no match"}:
                 # Ignore a preceding shell prompt (the previous test may have just finished).
-                ok = machine.wait_for(expect + r"[\s\S]*cos:/[$]", 5)
+                ok = machine.wait_for(root_prompt_after(expect), 5)
                 output = machine.text()[machine.offset:]
                 names = re.findall(r"^([^\r\n]+\.elf)\r?$", output, re.M)
                 if name == "shell pipeline no match":
@@ -830,7 +832,7 @@ def main():
             # Ctrl+C прерывает процесс переднего плана; затем убиваем фоновый spin.
             machine.mark()
             machine.monitor("sendkey ctrl-c")
-            ok = machine.wait_for("^C", 10) and machine.wait_for("cos:/$", 10)
+            ok = machine.wait_for("^C", 10) and machine.wait_for(ROOT_PROMPT_EXPECT, 10)
             record("ctrl-c interrupts the foreground process", ok, "ring3")
             text = machine.text()
             pids = re.findall(r"\[(\d+)\] spin started in background", text)
@@ -986,7 +988,7 @@ def main():
         log_keep = args.keep_log.replace(".log", f"-{label}.log")
         m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"))
         try:
-            steps_all = [(f"{label}: boot to shell prompt", None, "cos:/$", 90)] + script
+            steps_all = [(f"{label}: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90)] + script
             for name, keys, expect, timeout in steps_all:
                 if keys == "crash panic\n":
                     time.sleep(2)
@@ -1001,7 +1003,7 @@ def main():
                     stamps = re.search(r"booted ([0-9 :-]{19}) \(RTC\).*\n\s*crash time: ([0-9 :-]{19}) \(RTC\)",
                                        m.text()[m.offset:])
                     record("dumpcat: later than boot", bool(stamps and stamps[2] > stamps[1]), "crashdump")
-                if not ok and keys is None and expect == "cos:/$":
+                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
                     break
             time.sleep(0.5)
         finally:
@@ -1021,7 +1023,7 @@ def main():
         m = Machine(args, tempfile.mkdtemp(prefix="cos-virtio-"), disk="virtio")
         try:
             steps_v = [
-                ("virtio: boot to shell prompt", None, "cos:/$", 90),
+                ("virtio: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
                 ("virtio: controller", None, "virtio-blk: IO", 10),
                 ("virtio: volume", None, "Storage: virtio0", 10),
                 ("virtio: ls /", "ls /\n", "readme.txt", 15),
@@ -1047,7 +1049,7 @@ def main():
                         print(f"WP8.6: {error}")
                         natural_exit = False
                     record("WP8.6: guest shutdown and natural process exit", natural_exit, "virtio")
-                if not ok and keys is None and expect == "cos:/$":
+                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
                     break
         finally:
             m.stop()
@@ -1066,7 +1068,7 @@ def main():
         m = Machine(args, tempfile.mkdtemp(prefix="cos-nvme-"), disk="nvme")
         try:
             steps_n = [
-                ("nvme: boot to shell prompt", None, "cos:/$", 90),
+                ("nvme: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
                 ("nvme: controller", None, "nvme: BAR", 10),
                 ("nvme: volume", None, "Storage: nvme0", 10),
                 ("nvme: ls /", "ls /\n", "readme.txt", 15),
@@ -1081,7 +1083,7 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "nvme", expect)
-                if not ok and keys is None and expect == "cos:/$":
+                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
                     break
         finally:
             m.stop()
@@ -1104,7 +1106,7 @@ def main():
         log_keep = args.keep_log.replace(".log", "-tcp.log")
         m = Machine(args, tempfile.mkdtemp(prefix="cos-tcp-"), hostfwd=host_port)
         try:
-            step_boot = ("tcp: boot to shell prompt", None, "cos:/$", 90)
+            step_boot = ("tcp: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90)
             ok = m.wait_for(step_boot[2], step_boot[3])
             record(step_boot[0], ok, "tcp", step_boot[2])
             if not ok:
@@ -1154,7 +1156,7 @@ def main():
         m = Machine(args, tempfile.mkdtemp(prefix="cos-virtio-net-"), netdev="virtio")
         try:
             steps_vn = [
-                ("virtio-net: boot to shell prompt", None, "cos:/$", 90),
+                ("virtio-net: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
                 ("virtio-net: driver", None, "virtio-net: IO", 10),
                 ("virtio-net: icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
                 ("virtio-net: ping", "ping\n", "3 received", 15),
@@ -1166,7 +1168,7 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "netvirtio", expect)
-                if not ok and keys is None and expect == "cos:/$":
+                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
                     break
         finally:
             m.stop()
@@ -1204,7 +1206,7 @@ def main():
         # Свой трейс dumpcat (отступ 4), а не те же строки в хвосте журнала ("    | ").
         ("dumpcat: symbolized backtrace", None, "re:^    #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
         ("dumpcat: stack memory", None, "bytes saved (first 64 shown)", 5),
-        ("dumpcat: console tail", None, "| cos:/$ crash panic", 5),
+        ("dumpcat: console tail", None, DUMP_TAIL_PROMPT, 5),
         ("crash pf: dump saved", "crash pf\n", "crash dump: saved #2 to /crash.dmp", 30),
         ], expect_fatal=True)
         crash_phase("crash-exception", [
