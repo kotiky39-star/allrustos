@@ -107,10 +107,12 @@ SO_LINK := $(RUST_LLD) -flavor gnu -shared --hash-style=sysv -z relro -z now
 # бэктрейсов ядра. Модуль с SSE/AVX-регистрами отвергается при сборке.
 MOD_DIR := build/modules
 MOD_NAMES := hello badimport lpfix
-WP94_HEAP := $(findstring wp94-module-heap,$(KERNEL_FEATURES))
+WP94_HEAP := $(filter wp94-module-heap wp94-heap-witness,$(KERNEL_FEATURES))
+WP94_WITNESS := $(filter wp94-heap-witness,$(KERNEL_FEATURES))
+WP94_MODE := $(if $(WP94_WITNESS),witness,$(if $(WP94_HEAP),heap,off))
 ifneq ($(WP94_HEAP),)
 MOD_NAMES += wp94_leakcheck wp94_initfail
-WP94_SMOKE := --wp94-module-heap
+WP94_SMOKE := --wp94-module-heap $(if $(WP94_WITNESS),--wp94-heap-witness)
 endif
 MOD_KOS := $(addprefix $(MOD_DIR)/,$(addsuffix .ko,$(MOD_NAMES)))
 
@@ -170,8 +172,8 @@ build/.volume-inventory-mode: volume-inventory-mode-check
 .PHONY: wp94-heap-mode-check
 build/.wp94-heap-mode: wp94-heap-mode-check
 	@mkdir -p build
-	@if [[ "$$(cat $@ 2>/dev/null)" != "$(if $(WP94_HEAP),on,off)" ]]; then \
-		printf '%s\n' "$(if $(WP94_HEAP),on,off)" > $@.tmp && mv -- $@.tmp $@; \
+	@if [[ "$$(cat $@ 2>/dev/null)" != "$(WP94_MODE)" ]]; then \
+		printf '%s\n' "$(WP94_MODE)" > $@.tmp && mv -- $@.tmp $@; \
 	fi
 
 $(IMG): build/.volume-inventory-mode build/.wp94-heap-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules

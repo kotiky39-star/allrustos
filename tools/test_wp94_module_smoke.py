@@ -1,5 +1,4 @@
 """Хост-проверки парсера. Синтетическая стенограмма никогда не считается гостевой."""
-from copy import deepcopy
 import re
 import unittest
 
@@ -20,8 +19,37 @@ UNLOAD = ("lkm: wp94_leakcheck unloaded: freed 5 frames (4 pages + 1 page table)
 FAILED = ("\x1b[31minsmod: /lib/modules/wp94_initfail.ko: I/O error "
           "(cos_module_init_heap_v1 returned 9; reclaimed 87 requested bytes)\x1b[0m\n"
           "\x1b[31minsmod: rolled back, module frames in use: 0\x1b[0m\n")
-OUTPUTS = [smoke.BEGIN+"\n", EMPTY, LOADED, LIVE, CALL, LIVE, UNLOAD, EMPTY,
-           FAILED, EMPTY, LOADED, LIVE, CALL, UNLOAD, EMPTY, smoke.END+"\n"]
+# Эти строки набраны независимо от native Rust и проверяющего парсера.
+UNLOAD_WITNESS = (
+    "id=1 phase=init op=alloc requested=63 charged=64 used_delta=64 op_delta=1 free_span=absent",
+    "id=2 phase=init op=alloc requested=29 charged=32 used_delta=32 op_delta=1 free_span=absent",
+    "id=2 phase=init op=free requested=29 charged=32 used_delta=32 op_delta=1 free_span=whole",
+    "id=3 phase=init op=alloc requested=11 charged=16 used_delta=16 op_delta=1 free_span=absent",
+    "id=4 phase=call op=alloc requested=17 charged=32 used_delta=32 op_delta=1 free_span=absent",
+    "id=4 phase=call op=free requested=17 charged=32 used_delta=32 op_delta=1 free_span=whole",
+    "id=3 phase=exit op=free requested=11 charged=16 used_delta=16 op_delta=1 free_span=whole",
+    "id=1 phase=reclaim op=free requested=63 charged=64 used_delta=64 op_delta=1 free_span=whole",
+    "boundary=before-unmap path=unload events=8 verdict=observed",
+)
+FAILED_WITNESS = (
+    "id=1 phase=init op=alloc requested=87 charged=96 used_delta=96 op_delta=1 free_span=absent",
+    "id=1 phase=rollback op=free requested=87 charged=96 used_delta=96 op_delta=1 free_span=whole",
+    "boundary=before-unmap path=init-rollback events=2 verdict=observed",
+)
+
+
+def witness(case, run, fields):
+    return "".join(f"WP94 backing: case={case} run={run} {row}\n" for row in fields)
+
+
+FIRST = witness("wp94_leakcheck", 1, UNLOAD_WITNESS)
+SECOND = witness("wp94_initfail", 2, FAILED_WITNESS)
+THIRD = witness("wp94_leakcheck", 3, UNLOAD_WITNESS)
+LEDGER = [smoke.BEGIN+"\n", EMPTY, LOADED, LIVE, CALL, LIVE, UNLOAD, EMPTY,
+          FAILED, EMPTY, LOADED, LIVE, CALL, UNLOAD, EMPTY, smoke.END+"\n"]
+OUTPUTS = list(LEDGER)
+for i, proof in ((6, FIRST), (8, SECOND), (13, THIRD)):
+    OUTPUTS[i] = proof + OUTPUTS[i]
 
 
 def archive(outputs=OUTPUTS, *, finish=True):
@@ -38,13 +66,6 @@ def altered(index, output):
     result[index] = output
     return archive(result)
 
-
-def report_for_control(raw):
-    steps = [{"name": smoke.label(s), "status": "PASS"} for s in smoke.STEPS]
-    steps += [{"name": smoke.REPLAY, "status": "PASS"}, {"name": "ordinary test", "status": "PASS"}]
-    return {"ok": True, "failed": 0, "failures": 0, "only": "", "steps": steps,
-            "total": len(steps), "passed": len(steps), "skipped": 0,
-            "wp94_module_heap": smoke.verify_serial(raw)}
 
 
 class SerialModel:
@@ -74,9 +95,14 @@ class SerialModel:
 
 class WP94Parser(unittest.TestCase):
     def test_complete_commands_strict_serial_round_trip(self):
-        raw = archive()
-        result = smoke.verify_report(raw, report_for_control(raw))
+        result = smoke.verify_serial(archive())
         self.assertEqual((result["steps"], result["live_requested_bytes"], result["frame_baseline"]), (16, 74, 0))
+        groups = result["native_backing"]["groups"]
+        self.assertEqual([(g["run"], g["path"], g["event_count"]) for g in groups],
+                         [(1, "unload", 8), (2, "init-rollback", 2), (3, "unload", 8)])
+        self.assertEqual([(g["last_return"]["requested_bytes"], g["last_return"]["charged_bytes"])
+                          for g in groups], [(63, 64), (87, 96), (63, 64)])
+        self.assertEqual(len({g["lines_sha256"] for g in groups}), 3)
 
     def test_wrong_live_heap_or_count_or_table_header(self):
         for value in (LIVE.replace("74", "73"), LIVE.replace("5 frames", "6 frames"), LIVE.replace("HEAP_BYTES", "BYTES")):
@@ -101,16 +127,83 @@ class WP94Parser(unittest.TestCase):
                       UNLOAD.replace("in use: 0", "in use: 1"),
                       UNLOAD + "lkm: wp94_leakcheck leaked 2 bytes, reclaimed 1 bytes\n"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                smoke.verify_serial(altered(6, value))
+                smoke.verify_serial(altered(6, FIRST + value))
 
     def test_init_failure_and_reload_same_slot(self):
         for value in (FAILED.replace("returned 9", "returned 8"), FAILED.replace("87", "86"),
                       FAILED.replace("rolled back", "slot retained"),
                       FAILED + "[INFO] notification: lkm: wp94_initfail loaded\n"):
             with self.subTest(value=value), self.assertRaises(ValueError):
-                smoke.verify_serial(altered(8, value))
+                smoke.verify_serial(altered(8, SECOND + value))
         with self.assertRaises(ValueError):
             smoke.verify_serial(altered(10, LOADED.replace(BASE, "0xffffd00000200000")))
+
+    def test_ledger_only_diagnostic_cannot_replace_or_smuggle_native_evidence(self):
+        raw = archive(LEDGER)
+        with self.assertRaisesRegex(ValueError, "наблюдение native backing"):
+            smoke.verify_serial(raw)
+        self.assertNotIn("native_backing", smoke.verify_serial(raw, require_backing=False))
+        with self.assertRaisesRegex(ValueError, "режима наблюдения"):
+            smoke.verify_serial(archive(), require_backing=False)
+        machine = SerialModel(LEDGER)
+        records = []
+        smoke.check_guest(machine, lambda *args: records.append(args))
+        self.assertEqual(len(machine.commands), 7)
+        self.assertEqual([r[1] for r in records], [True] * 6 + [False] * 10)
+        diag = SerialModel(LEDGER)
+        records.clear()
+        smoke.check_guest(diag, lambda *args: records.append(args), require_backing=False)
+        self.assertTrue(all(ok for _name, ok, _group, _detail in records))
+
+    def test_missing_or_false_event_and_boundary_are_rejected(self):
+        cases = (
+            (6, "".join(FIRST.splitlines(keepends=True)[1:]) + UNLOAD),
+            (6, FIRST.replace("events=8", "events=7") + UNLOAD),
+            (6, FIRST.replace("verdict=observed", "verdict=counter-delta") + UNLOAD),
+            (6, FIRST.replace("used_delta=64", "used_delta=63") + UNLOAD),
+            (6, FIRST.replace("op_delta=1", "op_delta=0") + UNLOAD),
+            (6, FIRST.replace("free_span=whole", "free_span=absent") + UNLOAD),
+            (6, FIRST.replace("id=1 phase=reclaim", "id=2 phase=reclaim") + UNLOAD),
+            (8, SECOND.replace("charged=96", "charged=87") + FAILED),
+            (8, SECOND.replace("path=init-rollback", "path=unload") + FAILED),
+            (13, THIRD.replace("boundary=before-unmap", "boundary=after-unmap") + UNLOAD),
+            (13, THIRD.replace("WP94 backing:", "wrong WP94 backing:", 1) + UNLOAD),
+        )
+        for i, bad in cases:
+            with self.subTest(step=i, first=bad[:100]), self.assertRaisesRegex(ValueError, "наблюдение native backing"):
+                smoke.verify_serial(altered(i, bad))
+
+    def test_groups_cannot_be_moved_past_actual_command_result_or_to_other_steps(self):
+        for i, missed_deadline in ((6, UNLOAD + FIRST), (8, FAILED + SECOND), (13, UNLOAD + THIRD)):
+            with self.subTest(step=i), self.assertRaisesRegex(ValueError, "предшествовать результату"):
+                smoke.verify_serial(altered(i, missed_deadline))
+        for i, wrong_command in ((4, FIRST + CALL), (9, SECOND + EMPTY), (15, THIRD + smoke.END + "\n")):
+            with self.subTest(step=i), self.assertRaisesRegex(ValueError, "вне нужной команды"):
+                smoke.verify_serial(altered(i, wrong_command))
+        for bad in (FIRST.encode() + archive(), archive() + b"\n" + THIRD.encode()):
+            with self.assertRaisesRegex(ValueError, "вне архивного блока"):
+                smoke.verify_serial(bad)
+
+    def test_stale_replayed_duplicate_and_reordered_group_are_rejected(self):
+        lines = FIRST.splitlines(keepends=True)
+        for i, bad in ((6, "".join([lines[1], lines[0], *lines[2:]]) + UNLOAD),
+                       (6, FIRST + FIRST + UNLOAD),
+                       (8, SECOND.replace("run=2", "run=1") + FAILED),
+                       (13, FIRST + UNLOAD),
+                       (13, THIRD.replace("run=3", "run=4") + UNLOAD)):
+            with self.subTest(step=i), self.assertRaisesRegex(ValueError, "наблюдение native backing"):
+                smoke.verify_serial(altered(i, bad))
+
+    def test_live_driver_refuses_late_proof_even_if_both_ledger_and_boundary_are_present(self):
+        outputs = list(OUTPUTS)
+        outputs[8] = FAILED + SECOND
+        machine = SerialModel(outputs)
+        records = []
+        smoke.check_guest(machine, lambda *args: records.append(args))
+        self.assertEqual(len(machine.commands), 9)
+        self.assertEqual(len(records), 16)
+        self.assertEqual([r[1] for r in records], [True] * 8 + [False] * 8)
+        self.assertIn("предшествовать результату", records[8][3])
 
     def test_serial_block_has_one_begin_one_end_and_final_prompt(self):
         raw = archive()
@@ -118,21 +211,6 @@ class WP94Parser(unittest.TestCase):
                       raw + b"\nKERNEL PANIC\n"):
             with self.subTest(size=len(value)), self.assertRaises(ValueError):
                 smoke.verify_serial(value)
-
-    def test_report_bound_to_raw_bytes_and_full_success(self):
-        raw = archive()
-        good = report_for_control(raw)
-        with self.assertRaises(ValueError):
-            smoke.verify_report(raw + b"\r\n", good)
-        for key, value in (("only", "lkm"), ("failed", 1), ("failures", 1), ("passed", 0), ("wp94_module_heap", None)):
-            diff = deepcopy(good)
-            diff[key] = value
-            with self.subTest(key=key), self.assertRaises(ValueError):
-                smoke.verify_report(raw, diff)
-        incomplete = deepcopy(good)
-        incomplete["steps"][4]["name"] = incomplete["steps"][3]["name"]
-        with self.assertRaises(ValueError):
-            smoke.verify_report(raw, incomplete)
 
     def test_driver_verifies_each_command_and_restores_offset(self):
         machine = SerialModel()

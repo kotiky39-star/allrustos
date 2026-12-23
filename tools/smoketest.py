@@ -308,10 +308,22 @@ def main():
     ap.add_argument("--volume-inventory", action="store_true")
     ap.add_argument("--wp94-module-heap", action="store_true",
                     help="обязательные проверки модулей WP9.4 в образе wp94-module-heap")
+    ap.add_argument("--wp94-heap-witness", action="store_true",
+                    help="требовать наблюдение реального свободного диапазона WP9.4 до снятия образа")
     args = ap.parse_args()
+    if args.wp94_heap_witness and not args.wp94_module_heap:
+        ap.error("--wp94-heap-witness требует --wp94-module-heap")
     if args.wp94_module_heap and args.only and "lkm" not in {part.strip() for part in args.only.split(",")}:
         ap.error("--wp94-module-heap требует полный набор либо lkm в --only")
     n = args.smp
+    if args.wp94_module_heap and not args.only:
+        if not args.wp94_heap_witness:
+            ap.error("полный WP9.4 требует --wp94-heap-witness")
+        if n not in (2, 4) or args.volume_inventory or any(os.getenv(key) for key in
+                ("QAH_WP86_WORK_SEED", "QAH_WP86_OBSERVE_POWEROFF", "QAH_WP87_MATRIX")):
+            ap.error("полный WP9.4: только SMP2/SMP4 без дополнительных экспериментальных профилей")
+        if not args.keep_log.endswith(".log") or args.keep_log.count(".log") != 1:
+            ap.error("полный WP9.4 требует однозначное окончание пути COM1 .log")
     if n < 2:
         ap.error("SMP tests require at least two CPUs")
     wp86_seed = None
@@ -848,7 +860,7 @@ def main():
             # insmod должен завершиться. Флаг WP9.4 добавляет, но не заменяет тесты.
             if wp94 is not None and name == "insmod non-module" and ok:
                 wp94_attempted = True
-                wp94.check_guest(machine, record)
+                wp94.check_guest(machine, record, require_backing=args.wp94_heap_witness)
             if name == "boot to shell prompt" and not ok:
                 break
         if should_run("ctrl-c"):
@@ -1010,7 +1022,7 @@ def main():
         try:
             if wp94_raw is None:
                 raise ValueError("байты основного журнала COM1 не сохранены")
-            wp94_evidence = wp94.verify_serial(wp94_raw)
+            wp94_evidence = wp94.verify_serial(wp94_raw, require_backing=args.wp94_heap_witness)
         except ValueError as error:
             record(wp94.REPLAY, False, "lkm", str(error))
         else:
@@ -1274,6 +1286,16 @@ def main():
         except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
             record("WP8.7 evidence incomplete", False, "smp", str(error))
 
+    wp94_profile = None
+    if wp94 is not None and not args.only:
+        from wp94_full_archive import prove, read_phases
+        try:
+            if wp94_raw is None or wp94_evidence is None:
+                raise ValueError("нет сверенного основного COM1 WP9.4")
+            labels = [wp94.label(step) for step in wp94.STEPS]
+            wp94_profile = prove(n, results, wp94_raw, read_phases(args.keep_log), labels, wp94.REPLAY)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            record("WP9.4: full archive incomplete", False, "lkm", str(error))
     failures = sum(r["status"] == "FAIL" for r in results)
     print("RESULT:", "OK" if failures == 0 else f"{failures} failure(s)")
     report_path = args.report
@@ -1290,6 +1312,8 @@ def main():
     }
     if wp94 is not None:
         summary["wp94_module_heap"] = wp94_evidence
+        if not args.only:
+            summary["wp94_full_profile"] = wp94_profile
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"test report: {report_path}")

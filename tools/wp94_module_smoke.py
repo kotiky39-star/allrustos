@@ -23,6 +23,26 @@ LOAD = re.compile(
 )
 COUNTS = re.compile(r"([0-9]+) module\(s\), ([0-9]+) frames held by modules")
 REPLAY = "WP9.4: raw serial replay"
+BACKING_TOKEN = "WP94 backing"
+# Порядок трёх новых поколений на чистой основной COM1. Записи отчёта
+# сверяются, а не определяют ожидаемые размеры или путь возврата.
+BACKING_ORDER = ("unload", "failed", "unload")
+BACKING_PROTOCOL = {
+    "unload": (MODULE, "unload", (
+        (1, "init", "alloc", 63, 64),
+        (2, "init", "alloc", 29, 32),
+        (2, "init", "free", 29, 32),
+        (3, "init", "alloc", 11, 16),
+        (4, "call", "alloc", 17, 32),
+        (4, "call", "free", 17, 32),
+        (3, "exit", "free", 11, 16),
+        (1, "reclaim", "free", 63, 64),
+    )),
+    "failed": (FAILED, "init-rollback", (
+        (1, "init", "alloc", 87, 96),
+        (1, "rollback", "free", 87, 96),
+    )),
+}
 
 # Каждый шаг — обычная команда оболочки. Метки echo только связывают два конца
 # стенограммы; успех между ними подтверждают полные строки вывода ядра.
@@ -82,16 +102,52 @@ def table(lines):
 
 
 class Transcript:
-    def __init__(self):
+    def __init__(self, *, require_backing=True):
         self.baseline = None
         self.module = None
+        self.require_backing = require_backing
+        self.backing = []
+
+    def prove_backing(self, kind, lines, result_at=None):
+        markers = [(i, s) for i, s in enumerate(lines) if BACKING_TOKEN in s]
+        if not self.require_backing or kind not in BACKING_PROTOCOL:
+            need(not markers, "строка native backing вне нужной команды или без режима наблюдения")
+            return
+        run = len(self.backing) + 1
+        need(run <= len(BACKING_ORDER) and BACKING_ORDER[run - 1] == kind,
+             "неверный порядок поколений native backing")
+        fixture, path, operations = BACKING_PROTOCOL[kind]
+        prefix = f"{BACKING_TOKEN}: case={fixture} run={run} "
+        expected = []
+        for block, phase, op, requested, charged in operations:
+            span = "whole" if op == "free" else "absent"
+            expected.append(prefix + f"id={block} phase={phase} op={op} requested={requested} "
+                            f"charged={charged} used_delta={charged} op_delta=1 free_span={span}")
+        expected.append(prefix + f"boundary=before-unmap path={path} events={len(operations)} verdict=observed")
+        seen = [s for _, s in markers]
+        need(seen == expected, f"{fixture} run={run}: неполное или неверное наблюдение native backing")
+        need(result_at is not None and markers[-1][0] < result_at,
+             f"{fixture} run={run}: граница native backing должна предшествовать результату команды")
+        block, phase, _op, requested, charged = operations[-1]
+        self.backing.append({
+            "fixture": fixture, "run": run, "path": path, "event_count": len(operations),
+            "boundary": "before-unmap", "last_return": {
+                "id": block, "phase": phase, "requested_bytes": requested, "charged_bytes": charged,
+                "used_delta": charged, "op_delta": 1, "free_span": "whole",
+            },
+            "lines_sha256": hashlib.sha256(("\n".join(seen) + "\n").encode()).hexdigest(),
+        })
 
     def prove(self, kind, output):
         lines = output.splitlines()
         need(not FATAL.search(output), "авария ядра в стенограмме шага")
         need(not any(line.startswith("[exit code ") for line in lines), "неожиданный код выхода программы")
+        if kind not in BACKING_PROTOCOL:
+            self.prove_backing(kind, lines)
         if kind in {"begin", "end"}:
             exactly(lines, BEGIN if kind == "begin" else END)
+            if self.require_backing and kind == "end":
+                need(len(self.backing) == len(BACKING_ORDER), "в COM1 нет трёх завершённых поколений native backing")
         elif kind in {"baseline", "empty"}:
             rows, frames = table(lines)
             need(not rows and frames == 0, f"ожидался пустой lsmod с 0 фреймов, получено {rows!r}, {frames}")
@@ -129,6 +185,7 @@ class Transcript:
             need(no_errors and frame_at < heap_at, "неоднозначный отчёт выгрузки")
             need(sum(line.startswith((f"lkm: {MODULE} unloaded:", f"lkm: {MODULE} leaked ")) for line in lines) == 2,
                  "лишнее или противоречивое сообщение выгрузки")
+            self.prove_backing(kind, lines, frame_at)
         elif kind == "failed":
             error = (f"insmod: /lib/modules/{FAILED}.ko: I/O error "
                      "(cos_module_init_heap_v1 returned 9; reclaimed 87 requested bytes)")
@@ -137,6 +194,7 @@ class Transcript:
                  "ожидаются код init 9, возврат 87 байтов и штатный откат в этом порядке")
             need(not any(line.startswith((f"lkm: {FAILED} loaded", f"[INFO] notification: lkm: {FAILED} loaded"))
                          for line in lines), "модуль объявлен загруженным после ошибки init")
+            self.prove_backing(kind, lines, lines.index(error))
         else:
             raise ValueError(f"неизвестный шаг WP9.4: {kind}")
 
@@ -161,8 +219,8 @@ def unavailable(record, why):
         record(label(step), False, "lkm", why)
 
 
-def check_guest(machine, record):
-    proof = Transcript()
+def check_guest(machine, record, *, require_backing=True):
+    proof = Transcript(require_backing=require_backing)
     problem = None
     mark_before = machine.offset
     try:
@@ -182,7 +240,7 @@ def check_guest(machine, record):
         machine.offset = mark_before
 
 
-def verify_serial(raw):
+def verify_serial(raw, *, require_backing=True):
     """Перечитать ровно те же завершённые команды из архивного COM1."""
     serial = ANSI.sub(b"", raw).decode("utf-8", "replace")
     need(not FATAL.search(serial), "авария ядра в основном журнале COM1")
@@ -193,7 +251,9 @@ def verify_serial(raw):
          "в COM1 нет единственного полного блока команд WP9.4")
     start = begin[0]
     need(end[0] + 1 < len(matches), "после последней команды WP9.4 нет приглашения")
-    proof = Transcript()
+    outside = serial[:matches[start].start()] + serial[matches[end[0] + 1].start():]
+    need(BACKING_TOKEN not in outside, "строка native backing вне архивного блока WP9.4")
+    proof = Transcript(require_backing=require_backing)
     for i, step in enumerate(STEPS, start):
         _name, text, _expect, kind = step
         need(matches[i][1] == text, f"неожиданная команда в COM1 вместо {text}")
@@ -201,38 +261,46 @@ def verify_serial(raw):
             proof.prove(kind, serial[matches[i].end():matches[i + 1].start()])
         except ValueError as error:
             raise ValueError(f"{text}: {error}") from error
-    return {"serial_sha256": hashlib.sha256(raw).hexdigest(),
-            "steps": len(STEPS), "frame_baseline": proof.baseline,
-            "module_range": [*proof.module[:2]], "live_requested_bytes": 74,
-            "unload_reclaimed_bytes": 63, "init_failure_reclaimed_bytes": 87}
+    receipt = {"serial_sha256": hashlib.sha256(raw).hexdigest(),
+               "steps": len(STEPS), "frame_baseline": proof.baseline,
+               "module_range": [*proof.module[:2]], "live_requested_bytes": 74,
+               "unload_reclaimed_bytes": 63, "init_failure_reclaimed_bytes": 87}
+    if require_backing:
+        receipt["native_backing"] = {"format": "wp94-free-list-v1", "groups": proof.backing}
+    return receipt
 
 
-def verify_report(raw, report):
-    need(report.get("ok") is True and report.get("failed") == 0 and report.get("only") == "",
+def verify_report(raw, report, *, smp, stdout, phase_logs):
+    from wp94_full_archive import confirm_stdout, prove
+    need(isinstance(report, dict) and report.get("ok") is True
+         and report.get("failed") == 0 and report.get("only") == "",
          "нужен успешный полный make test, не фильтрованный диагностический прогон")
     records = report.get("steps", [])
-    need(isinstance(records, list) and all(isinstance(s, dict) for s in records), "некорректный отчёт шагов")
-    statuses = [s.get("status") for s in records]
-    need(set(statuses) <= {"PASS", "SKIP"} and report.get("failures") == 0
-         and report.get("total") == len(records) and report.get("passed") == statuses.count("PASS")
-         and report.get("skipped") == statuses.count("SKIP"), "расхождение счётчиков полного отчёта")
-    names = {label(step) for step in STEPS} | {REPLAY}
-    selected = [s for s in records if s.get("name") in names]
-    need(len(selected) == len(names) and {s["name"] for s in selected} == names
-         and all(s.get("status") == "PASS" for s in selected), "не все шаги WP9.4 прошли")
-    evidence = verify_serial(raw)
-    need(report.get("wp94_module_heap") == evidence, "отчёт не связан с этими байтами COM1")
-    return evidence
+    archive = prove(smp, records, raw, phase_logs, [label(step) for step in STEPS], REPLAY)
+    need(report.get("failures") == 0 and report.get("skipped") == 0
+         and report.get("total") == report.get("passed") == len(records),
+         "расхождение счётчиков полного отчёта")
+    confirm_stdout(stdout, records)
+    evidence = verify_serial(raw, require_backing=True)
+    need(json.dumps(report.get("wp94_module_heap"), sort_keys=True) == json.dumps(evidence, sort_keys=True),
+         "отчёт не связан с этими байтами COM1 и группами native backing")
+    need(report.get("wp94_full_profile") == archive, "профиль или байты хотя бы одного COM1 не совпали с отчётом")
+    return {"module_heap": evidence, "full_profile": archive}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Сверить полный отчёт WP9.4 с исходными байтами COM1.")
-    parser.add_argument("--verify-log", type=Path, required=True)
+    from wp94_full_archive import read_phases
+    parser = argparse.ArgumentParser(description="Сверить полный WP9.4 с планом, stdout и всеми COM1.")
+    parser.add_argument("--verify-log", type=Path, required=True, help="основной COM1; остальные фазы по соседству")
     parser.add_argument("--report", type=Path, required=True)
+    parser.add_argument("--make-log", type=Path, required=True)
+    parser.add_argument("--smp", type=int, choices=(2, 4), required=True)
     args = parser.parse_args()
     try:
-        result = verify_report(args.verify_log.read_bytes(), json.loads(args.report.read_text()))
-    except (OSError, ValueError) as error:
+        result = verify_report(args.verify_log.read_bytes(), json.loads(args.report.read_text()),
+                               smp=args.smp, stdout=args.make_log.read_bytes(),
+                               phase_logs=read_phases(args.verify_log))
+    except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"WP9.4: {error}\n")
     print(json.dumps(result, ensure_ascii=False, sort_keys=True))
 
