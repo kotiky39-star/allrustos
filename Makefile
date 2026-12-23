@@ -110,7 +110,7 @@ cargo: kernel stub user tools
 
 kernel:
 	RUSTFLAGS="$(strip $(KERNEL_RUSTFLAGS) $(RUSTFLAGS))" \
-		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD)
+		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(KERNEL_FEATURES),--features $(KERNEL_FEATURES))
 	$(call check_soft_float,$(KERNEL_ELF))
 
 stub:
@@ -186,6 +186,10 @@ unit: $(SO_LIBS)
 	@mkdir -p build
 	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
 	build/crashdump-test
+	rustc --edition=2024 --test -D warnings tools/scheduler_affinity_test.rs -o build/scheduler-affinity-test
+	build/scheduler-affinity-test
+	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
+	build/wp86-lapic-test
 	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
 	build/slot-preview-test
 	python3 -B tools/test_demo.py

@@ -17,6 +17,8 @@ import tempfile
 import time
 import json
 
+from wp86_observer import Observer
+from wp86_wide_verify import work_receipt
 from wp124_visual import check_guest as check_wp124_guest
 
 KEYS = {
@@ -125,7 +127,20 @@ class Machine:
             "-serial", f"file:{self.log_path}",
             "-monitor", f"unix:{self.sock_path},server,nowait",
         ] + shlex.split(args.extra)
+        self.wp86_qmp = None
+        if disk == "virtio" and os.environ.get("QAH_WP86_OBSERVE_POWEROFF") == "1":
+            qp = os.path.join(workdir, "poweroff-qmp.sock")
+            cmd += ["-qmp", f"unix:{qp},server=on,wait=off"]
+        else:
+            qp = None
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if qp:
+            try:
+                self.wp86_qmp = Observer(qp)
+            except Exception:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+                raise
         for _ in range(100):
             if os.path.exists(self.sock_path):
                 break
@@ -135,6 +150,7 @@ class Machine:
         self.mon.settimeout(0.5)
         self._drain()
         self.offset = 0
+        self.wp86_slow_profile = args.smp if args.smp in (33, 256) and os.getenv("QAH_WP86_WORK_SEED") else 0
 
     def _drain(self):
         try:
@@ -191,6 +207,8 @@ class Machine:
         self.offset = len(self.text())
 
     def wait_for(self, pattern, timeout=15.0):
+        if self.wp86_slow_profile and timeout >= 30:
+            timeout = max(timeout, 4 * self.wp86_slow_profile)
         """Ждёт подстроку; с префиксом `re:` — регулярное выражение (многострочное)."""
         regex = re.compile(pattern[3:], re.M) if pattern.startswith("re:") else None
         deadline = time.time() + timeout
@@ -222,6 +240,8 @@ class Machine:
         return None
 
     def stop(self):
+        if self.wp86_qmp is not None:
+            self.wp86_qmp.close()
         try:
             self.monitor("quit")
         except OSError:
@@ -284,6 +304,15 @@ def main():
     n = args.smp
     if n < 2:
         ap.error("SMP tests require at least two CPUs")
+    wp86_seed = None
+    wp86_seed_raw = os.getenv("QAH_WP86_WORK_SEED")
+    if wp86_seed_raw is not None:
+        try:
+            wp86_seed = int(wp86_seed_raw)
+            if args.only or n not in (33, 256) or not 1 <= wp86_seed < 2**32:
+                raise ValueError()
+        except ValueError:
+            ap.error("WP8.6 wide work requires full suite, 33/256 CPU and a nonzero uint32 seed")
     aps = range(1, n)
     # Проверки каждого прикладного CPU (раньше был захардкожен только AP 1).
     ap_steps = []
@@ -410,6 +439,7 @@ def main():
         "background spin": {"ring3"},
         "ps": {"ring3"},
         "demo threads": {"ring3", "smp"},
+        "WP8.6: pinned work and reap on every CPU": {"smp"},
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
         "disk bench": {"fs", "smp"},
@@ -603,7 +633,8 @@ def main():
         ("user page fault", "fault pf\n", "Page Fault", 15),
         ("fault isolated", None, "system keeps running", 5),
         ("user #GP", "fault gp\n", "General Protection", 15),
-        ("background spin", "spin 300 &\n", "started in background", 15),
+        # Нагрузка остаётся активной до kill. Периодический вывод портил общий журнал COM1.
+        ("background spin", "spin 300 --quiet &\n", "started in background", 15),
         ("ps", "ps\n", "spin", 10),
         # WP8.2: задачи, созданные на BSP без привязки, балансировщик переносит на AP.
         # Дождаться перевода строки: число завершившихся потоков печатается после текста.
@@ -618,6 +649,8 @@ def main():
         ("irq routed to AP", "irq\n", rf"re:irq\s+1 -> apic {1 + 1 % (n-1)} vector 0x21 cpu {1 + 1 % (n-1)} handled [1-9]\d*", 10),
         ("irq timer remains on bsp", None, "re:irq\\s+0 -> apic 0 vector 0x20 cpu 0 handled", 5),
     ] + [
+        *([("WP8.6: pinned work and reap on every CPU", f"wp86check {wp86_seed}\n",
+             f"WP86 WORK END seed={wp86_seed} slots={n}", min(650, max(90, n * 3)))] if wp86_seed is not None else []),
         ("tlb runtime shootdown", "cpuinfo\n", "re:tlb: AP shootdown active", 15),
         ("ahci msi interrupts", "cpuinfo\n", "re:ahci msi: vector 0x46, [1-9][0-9]* interrupts", 5),
         # WP6.2: многосекторное чтение и завершение команд по прерыванию (без опроса).
@@ -672,6 +705,16 @@ def main():
                 problem = demo_error(machine.text()[machine.offset:], n)
                 if problem:
                     print(f"demo: {problem}")
+                    ok = False
+            if name == "WP8.6: pinned work and reap on every CPU" and ok:
+                try:
+                    current = machine.text()
+                    pairs = re.findall(r"(?m)^(?:\[ OK \] )?WP86 MODE slot=(\d+) apic_id=(\d+) mode=x2apic apic_base=0x[0-9a-fA-F]+$", current)
+                    if len(pairs) != n:
+                        raise ValueError("per-CPU x2APIC mode receipts missing/duplicated")
+                    work_receipt(current[machine.offset:], n, wp86_seed, dict((int(a), int(b)) for a,b in pairs))
+                except ValueError as exc:
+                    print(f"WP8.6 pinned work: {exc}")
                     ok = False
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
@@ -877,6 +920,17 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "virtio", expect)
+                if name == "virtio: shutdown" and m.wp86_qmp is not None:
+                    try:
+                        if not ok:
+                            raise ValueError("serial shutdown request did not complete")
+                        receipt = os.path.join(os.path.dirname(args.keep_log), "wp86-poweroff.json")
+                        m.wp86_qmp.finish(m.proc, m.log_path, receipt)
+                        natural_exit = True
+                    except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
+                        print(f"WP8.6: {error}")
+                        natural_exit = False
+                    record("WP8.6: guest shutdown and natural process exit", natural_exit, "virtio")
                 if not ok and keys is None and expect == "cos:/$":
                     break
         finally:

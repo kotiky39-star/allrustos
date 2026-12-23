@@ -8,3 +8,7 @@ pub mod percpu;
 pub mod port;
 pub mod pci;
 pub mod ap_trampoline;
+
+pub(crate) mod ap_tables;
+mod gdt_store;
+mod idt_store;

@@ -11,6 +11,8 @@
 //! * PID 0 — задача idle (контекст загрузки), выбирается, только если больше
 //!   никто не готов.
 
+pub use abi::cpuset::CpuSet;
+
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::collections::VecDeque;
@@ -28,7 +30,7 @@ use crate::memory::kstack::KernelStack;
 use crate::memory::paging::{self, ADDR_MASK, AddressSpace};
 use crate::ld::LoadedSo;
 use crate::signal;
-use crate::sync::SpinLock;
+use crate::sync::{SpinLock, SpinLockGuard};
 use crate::vfs::FileTable;
 use crate::vma::VmaList;
 
@@ -37,7 +39,8 @@ pub type Pid = u32;
 /// PID задачи idle.
 pub const IDLE_PID: Pid = 0;
 /// Предел числа задач.
-pub const MAX_TASKS: usize = 64;
+/// Keep the BSP-only non-idle budget independent from admitted idle CPUs.
+const MAX_NONIDLE_TASKS: usize = 63;
 /// Квант времени в тиках таймера (30 мс при 100 Гц).
 const TIME_SLICE: u32 = 3;
 
@@ -97,7 +100,7 @@ pub struct Task {
     /// смениться при балансировке).
     pub home_cpu: u32,
     /// WP8.2: маска допустимых CPU (бит `i` — можно исполняться на CPU `i`).
-    pub affinity: u32,
+    pub affinity: CpuSet,
     /// WP8.2: зомби уже переключился со своего стека и его можно забрать `wait`.
     pub exited: bool,
     /// WP1.1f-d: idle-задача (у каждого CPU своя). Признак вместо `pid == IDLE_PID`.
@@ -170,6 +173,7 @@ pub struct TaskInfo {
 
 struct Scheduler {
     tasks: BTreeMap<Pid, Box<Task>>,
+    idle_count: usize,
     next_pid: Pid,
     foreground: Pid,
 }
@@ -181,7 +185,7 @@ impl Scheduler {
     /// WP8.2: если своя очередь пуста, забираем Ready-задачу с самой длинной
     /// чужой очереди (смена `home_cpu`), соблюдая маску допустимых CPU.
     fn pick_next(&mut self, cpu_id: usize) -> Pid {
-        let cpu = cpu_id.min(RUNQUEUE_CPUS - 1);
+        let cpu = cpu_id;
         if let Some(pid) = self.pop_ready(cpu) {
             return pid;
         }
@@ -194,58 +198,70 @@ impl Scheduler {
 
     /// Снимает первую живую Ready-задачу из очереди `cpu`.
     fn pop_ready(&self, cpu: usize) -> Option<Pid> {
-        let rq = &RUNQUEUES[cpu];
-        let mut guard = rq.lock();
-        for _ in 0..guard.len() {
-            let pid = guard.pop_front()?;
-            let Some(t) = self.tasks.get(&pid) else { continue };
-            if t.state != TaskState::Ready || t.home_cpu as usize != cpu || t.is_idle {
-                continue;
+        if ready::len(cpu) == 0 { return None; }
+        ready::with_queue(cpu, |queue| {
+            for _ in 0..queue.len() {
+                let pid = queue.pop_front()?;
+                let Some(t) = self.tasks.get(&pid) else { continue };
+                if t.state != TaskState::Ready || t.home_cpu as usize != cpu || t.is_idle {
+                    continue;
+                }
+                if t.context.load(Ordering::Acquire) != 0 {
+                    return Some(pid);
+                }
+                // Пока старый CPU не отпустил стек, работа остаётся в очереди.
+                queue.push_back(pid);
             }
-            if t.context.load(Ordering::Acquire) != 0 {
-                return Some(pid);
-            }
-            // Пробуждение опередило смену стека. Сохраняем место в очереди.
-            guard.push_back(pid);
-        }
-        None
+            None
+        })
     }
 
-    /// WP8.2: переносит одну Ready-задачу с самой длинной чужой очереди в `cpu`.
+    /// Под SCHED длины очередей стабильны. Среди очередей с подходящей задачей
+    /// выбираем самую длинную, при равенстве сохраняем порядок логических слотов.
     fn steal(&mut self, cpu: usize) -> Option<Pid> {
-        let bit = 1u32 << (cpu & 31);
-        let mut order: Vec<usize> = (0..RUNQUEUE_CPUS).filter(|&c| c != cpu).collect();
-        order.sort_by_key(|&c| core::cmp::Reverse(RUNQUEUES[c].lock().len()));
-        for victim in order {
-            let mut rq = RUNQUEUES[victim].lock();
-            let pos = rq.iter().position(|&pid| {
-                self.tasks
-                    .get(&pid)
-                    .is_some_and(|t| {
-                        t.state == TaskState::Ready && !t.is_idle && t.affinity & bit != 0
-                            && t.home_cpu as usize == victim && t.context.load(Ordering::Acquire) != 0
-                    })
-            });
-            let Some(pos) = pos else { continue };
-            let pid = rq.remove(pos).expect("position from iter");
-            drop(rq);
-            if let Some(task) = self.tasks.get_mut(&pid) {
-                task.home_cpu = cpu as u32;
+        if cpu >= RUNQUEUE_CPUS { return None; }
+        let can_take = |pid: Pid, from: usize| {
+            self.tasks.get(&pid).is_some_and(|t| {
+                t.state == TaskState::Ready && !t.is_idle && t.affinity.contains(cpu as u32)
+                    && t.home_cpu as usize == from && t.context.load(Ordering::Acquire) != 0
+            })
+        };
+        let mut best: Option<(usize, usize, usize, Pid)> = None;
+        for from in 0..RUNQUEUE_CPUS {
+            let len = ready::len(from);
+            if from == cpu || len == 0 || best.is_some_and(|b| len <= b.0) { continue; }
+            if from != 0 && !crate::smp::is_ap_irq_ready(from as u32) { continue; }
+            if let Some((pos, pid)) = ready::with_queue(from, |q| {
+                q.iter().copied().enumerate().find(|&(_, pid)| can_take(pid, from))
+            }) {
+                best = Some((len, from, pos, pid));
             }
-            return Some(pid);
         }
-        None
+        let (_, from, pos, pid) = best?;
+        let taken = ready::with_queue(from, |q| {
+            if q.get(pos) != Some(&pid) || !can_take(pid, from) { return None; }
+            q.remove(pos)
+        })?;
+        self.tasks.get_mut(&taken).expect("task selected under SCHED").home_cpu = cpu as u32;
+        Some(taken)
     }
 }
 
 /// WP8.2: маска онлайн CPU (для affinity по умолчанию и проверки пересечения).
-pub fn online_mask() -> u32 {
-    let n = crate::smp::online_cpus().min(RUNQUEUE_CPUS as u32);
-    if n >= 32 { u32::MAX } else { (1u32 << n) - 1 }
+pub fn online_mask() -> CpuSet {
+    // Не выводим допустимость конкретного CPU из одного лишь числа онлайн-CPU:
+    // просроченный или пропущенный слот не может получить работу вместо соседа.
+    let mut mask = CpuSet::BSP;
+    for slot in 1..RUNQUEUE_CPUS as u32 {
+        if crate::smp::is_ap_irq_ready(slot) {
+            mask = mask.union(CpuSet::only(slot).expect("слот вне маски планировщика"));
+        }
+    }
+    mask
 }
 
 /// WP8.2: маска допустимых CPU задачи.
-pub fn affinity(pid: Pid) -> Option<u32> {
+pub fn affinity(pid: Pid) -> Option<CpuSet> {
     let guard = SCHED.lock();
     guard.as_ref()?.tasks.get(&pid).map(|t| t.affinity)
 }
@@ -253,22 +269,32 @@ pub fn affinity(pid: Pid) -> Option<u32> {
 /// WP8.2: задаёт маску допустимых CPU (пересекается с онлайн-маской).
 /// Ready-задача, чей `home_cpu` больше не разрешён, сразу переносится.
 /// Возвращает применённую маску.
-pub fn set_affinity(pid: Pid, mask: u32) -> Result<u32, i64> {
-    let mask = mask & online_mask();
-    if mask == 0 {
-        return Err(EINVAL);
-    }
+pub fn set_affinity(pid: Pid, mask: CpuSet) -> Result<CpuSet, i64> {
+    let mask = mask.intersection(online_mask());
+    let new = mask.iter().next().ok_or(EINVAL)?;
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
     let Some(task) = sched.tasks.get_mut(&pid) else { return Err(ESRCH) };
-    task.affinity = mask;
     let old = task.home_cpu;
-    if task.state == TaskState::Ready && mask & (1 << (old & 31)) == 0 {
-        let new = mask.trailing_zeros();
-        RUNQUEUES[(old as usize).min(RUNQUEUE_CPUS - 1)].lock().retain(|&p| p != pid);
-        task.home_cpu = new;
-        RUNQUEUES[(new as usize).min(RUNQUEUE_CPUS - 1)].lock().push_back(pid);
-        crate::smp::reschedule_cpu(new);
+    if old as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
+    // Idle принадлежит процессору на весь срок его работы.
+    if task.is_idle && mask != task.affinity { return Err(EINVAL); }
+    task.affinity = mask;
+    if !mask.contains(old) {
+        match task.state {
+            TaskState::Ready => {
+                ready::with_queue(old as usize, |q| q.retain(|&p| p != pid));
+                task.home_cpu = new;
+                ready::with_queue(new as usize, |q| q.push_back(pid));
+                crate::smp::reschedule_cpu(new);
+            }
+            // Спящая задача ещё не в очереди; следующее пробуждение должно
+            // поставить её сразу на допустимый CPU, не на прежний.
+            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
+            | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..) => task.home_cpu = new,
+            // Выполняющуюся задачу переносим после освобождения её стека.
+            TaskState::Running | TaskState::Zombie(_) => {}
+        }
     }
     Ok(mask)
 }
@@ -279,21 +305,19 @@ pub fn set_affinity(pid: Pid, mask: u32) -> Result<u32, i64> {
 /// ожидание завершения команды диска иначе занимает весь квант каждого крутящегося
 /// соседа). Возвращает true, если очередь изменилась (нужен reschedule-IPI).
 fn enqueue_wake(pid: Pid, home: u32, front: bool) -> bool {
-    let rq = &RUNQUEUES[(home as usize).min(RUNQUEUE_CPUS - 1)];
-    let mut guard = rq.lock();
-    let pos = guard.iter().position(|&p| p == pid);
-    if let Some(pos) = pos {
-        if !front || pos == 0 {
-            return false;
+    if home as usize >= RUNQUEUE_CPUS { return false; }
+    ready::with_queue(home as usize, |queue| {
+        if let Some(pos) = queue.iter().position(|&p| p == pid) {
+            if !front || pos == 0 { return false; }
+            queue.remove(pos);
         }
-        guard.remove(pos);
-    }
-    if front {
-        guard.push_front(pid);
-    } else {
-        guard.push_back(pid);
-    }
-    true
+        if front {
+            queue.push_front(pid);
+        } else {
+            queue.push_back(pid);
+        }
+        true
+    })
 }
 
 /// WP1.1f-d: под `SCHED` переводит задачу в Ready, кладёт в runqueue своего
@@ -324,10 +348,41 @@ fn wake_task(pid: Pid, expected: TaskState) {
 static SCHED: SpinLock<Option<Scheduler>> = SpinLock::new("scheduler", None);
 
 /// Очереди готовых задач, по одной на процессор. Доступ только под `SCHED`.
-const RUNQUEUE_CPUS: usize = 32;
-static RUNQUEUES: [SpinLock<VecDeque<Pid>>; RUNQUEUE_CPUS] = [const {
-    SpinLock::new("runqueue", VecDeque::new())
-}; RUNQUEUE_CPUS];
+const RUNQUEUE_CPUS: usize = percpu::CPU_SLOTS;
+
+const _: () = assert!(RUNQUEUE_CPUS <= CpuSet::CAPACITY);
+
+fn slot_bit(slot: u32) -> Option<CpuSet> {
+    if slot as usize >= RUNQUEUE_CPUS { None } else { CpuSet::only(slot) }
+}
+
+/// Единственный путь изменения очередей. Под SCHED длина совпадает
+/// с очередью. Снаружи длина служит подсказкой для холостого AP.
+mod ready {
+    use super::{Pid, RUNQUEUE_CPUS, SpinLock, VecDeque};
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static QUEUES: [SpinLock<VecDeque<Pid>>; RUNQUEUE_CPUS] = [const {
+        SpinLock::new("runqueue", VecDeque::new())
+    }; RUNQUEUE_CPUS];
+    static LENGTHS: [AtomicUsize; RUNQUEUE_CPUS] = [const { AtomicUsize::new(0) }; RUNQUEUE_CPUS];
+
+    pub(super) fn len(cpu: usize) -> usize {
+        LENGTHS[cpu].load(Ordering::Acquire)
+    }
+
+    pub(super) fn with_queue<T>(cpu: usize, update: impl FnOnce(&mut VecDeque<Pid>) -> T) -> T {
+        let mut queue = QUEUES[cpu].lock();
+        let before = queue.len();
+        let result = update(&mut queue);
+        if queue.len() != before {
+            LENGTHS[cpu].store(queue.len(), Ordering::Release);
+        }
+        result
+    }
+}
+
+static AP_IDLE_TICKS: [AtomicU64; RUNQUEUE_CPUS] = [const { AtomicU64::new(0) }; RUNQUEUE_CPUS];
 
 /// WP8.2: `pid + 1` зомби, который только что переключился с этого CPU.
 /// Пока запись не обработана, забирать зомби через `wait` нельзя: его стек
@@ -399,7 +454,7 @@ pub fn init() {
         kind: TaskKind::Kernel,
         state: TaskState::Running,
         home_cpu: 0,
-        affinity: 1,
+        affinity: CpuSet::BSP,
         exited: false,
         is_idle: true,
         context: Arc::new(AtomicU64::new(0)),
@@ -425,7 +480,8 @@ pub fn init() {
     };
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
-    *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1, foreground: 0 });
+    *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1,
+        idle_count: 1, foreground: 0 });
     percpu::current().current_pid.store(IDLE_PID, Ordering::Relaxed);
     percpu::current().idle_pid.store(IDLE_PID, Ordering::Relaxed);
 }
@@ -436,6 +492,9 @@ pub fn init() {
 /// на реальную задачу сохраняет RSP трамплинного стека (главный цикл `ap_entry`,
 /// `schedule() + enable_and_hlt()`) в это поле, переключение обратно его восстанавливает.
 pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
+    let affinity = slot_bit(id).ok_or(EINVAL)?;
+    let pc = percpu::current();
+    if id == 0 || id != pc.cpu_id || pc.idle_pid.load(Ordering::Relaxed) != 0 { return Err(EINVAL); }
     let mut task = Task {
         pid: 0,
         parent: IDLE_PID,
@@ -443,7 +502,7 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         kind: TaskKind::Kernel,
         state: TaskState::Running,
         home_cpu: id,
-        affinity: 1 << (id & 31),
+        affinity,
         exited: false,
         is_idle: true,
         context: Arc::new(AtomicU64::new(0)),
@@ -469,11 +528,12 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
     };
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
+    if sched.idle_count >= RUNQUEUE_CPUS { return Err(EAGAIN); }
     let pid = sched.next_pid;
     sched.next_pid += 1;
     task.pid = pid;
     sched.tasks.insert(pid, Box::new(task));
-    let pc = percpu::current();
+    sched.idle_count += 1;
     pc.current_pid.store(pid, Ordering::Relaxed);
     pc.idle_pid.store(pid, Ordering::Relaxed);
     Ok(pid)
@@ -487,7 +547,7 @@ pub fn is_running() -> bool {
 fn insert_task(mut task: Task) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
-    if sched.tasks.len() >= MAX_TASKS {
+    if sched.tasks.len() - sched.idle_count >= MAX_NONIDLE_TASKS {
         return Err(EAGAIN);
     }
     let pid = sched.next_pid;
@@ -496,12 +556,18 @@ fn insert_task(mut task: Task) -> Result<Pid, i64> {
     task.state = TaskState::Ready;
     task.start_tick = crate::time::ticks();
     let home = task.home_cpu;
+    let affinity = task.affinity;
+    if home as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
     sched.tasks.insert(pid, Box::new(task));
     // WP1.1f-d: задача привязана к своему home_cpu; кладём в ЕГО runqueue.
-    RUNQUEUES[(home as usize).min(RUNQUEUE_CPUS - 1)].lock().push_back(pid);
+    ready::with_queue(home as usize, |q| q.push_back(pid));
     // WP1.1f-c: появилась готовая задача — пнуть прикладные CPU.
     // Обработчик не берёт замков, вызов под SCHED безопасен.
-    crate::smp::reschedule_others();
+    if slot_bit(home) == Some(affinity) {
+        crate::smp::reschedule_cpu(home);
+    } else {
+        crate::smp::reschedule_others();
+    }
     Ok(pid)
 }
 
@@ -511,8 +577,14 @@ pub fn spawn_kernel(name: &str, entry: extern "C" fn(u64), arg: u64) -> Result<P
     spawn_kernel_on(percpu::current().cpu_id, online_mask(), name, entry, arg)
 }
 
+/// Закрепляет поток до первой публикации в очереди (нет гонки spawn/set_affinity).
+pub fn spawn_kernel_pinned(slot: u32, name: &str, entry: extern "C" fn(u64), arg: u64) -> Result<Pid, i64> {
+    if slot != 0 && !crate::smp::is_ap_irq_ready(slot) { return Err(EINVAL); }
+    spawn_kernel_on(slot, slot_bit(slot).ok_or(EINVAL)?, name, entry, arg)
+}
+
 /// WP8.2: создаёт задачу ядра на `home_cpu` с заданной маской допустимых CPU.
-fn spawn_kernel_on(home_cpu: u32, affinity: u32, name: &str, entry: extern "C" fn(u64), arg: u64) -> Result<Pid, i64> {
+fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C" fn(u64), arg: u64) -> Result<Pid, i64> {
     let stack = KernelStack::new().ok_or(ENOMEM)?;
     let top = stack.top();
     let context = build_initial_context(top, kernel_task_entry as *const () as u64, entry as *const () as u64, arg);
@@ -604,20 +676,36 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
     })
 }
 
+/// Пустой AP не ждёт в общей очереди ради попытки забрать чужую задачу.
+/// Смена контекста, обработка выхода и локальная очередь требуют обычного
+/// захвата. При занятом SCHED запрос сохраняется до следующего тика или IPI.
+fn lock_for_schedule(cpu: usize, idle: bool) -> Option<SpinLockGuard<'static, Option<Scheduler>>> {
+    if cpu != 0 && idle && PENDING_EXIT[cpu].load(Ordering::Relaxed) == 0 && ready::len(cpu) == 0 {
+        SCHED.try_lock()
+    } else {
+        Some(SCHED.lock())
+    }
+}
+
 /// Выбирает следующую задачу и переключается на неё.
 pub fn schedule() {
     let irq = cpu::irq_save();
     crate::tlb::sync();
-    let cpu_id = percpu::current().cpu_id as usize;
+    let pc = percpu::current();
+    let cpu_id = pc.cpu_id as usize;
+    let idle = pc.current_pid.load(Ordering::Relaxed) == pc.idle_pid.load(Ordering::Relaxed);
     let mut wake_parent: Option<Pid> = None;
     let switch = {
-        let mut guard = SCHED.lock();
+        let Some(mut guard) = lock_for_schedule(cpu_id, idle) else {
+            cpu::irq_restore(irq);
+            return;
+        };
         match guard.as_mut() {
             None => None,
             Some(sched) => {
                 // WP8.2: зомби с прошлого переключения окончательно покинул
                 // свой стек — теперь `wait` может его забрать. Будим родителя.
-                let pending = PENDING_EXIT[cpu_id.min(RUNQUEUE_CPUS - 1)].swap(0, Ordering::Relaxed);
+                let pending = PENDING_EXIT[cpu_id].swap(0, Ordering::Relaxed);
                 if pending != 0 {
                     let pid = pending - 1;
                     if let Some(task) = sched.tasks.get_mut(&pid) {
@@ -635,7 +723,7 @@ pub fn schedule() {
                     && t.state == TaskState::Ready
                 {
                     t.state = TaskState::Running;
-                    RUNQUEUES[t.home_cpu as usize].lock().retain(|&p| p != prev_pid);
+                    ready::with_queue(t.home_cpu as usize, |q| q.retain(|&p| p != prev_pid));
                 }
                 let next_pid = sched.pick_next(cpu_id);
                 if next_pid == prev_pid {
@@ -654,15 +742,15 @@ pub fn schedule() {
                         // она потеряется (никто её больше не выберет). Idle в очередь
                         // класть нельзя — он всегда выбирается при пустой runqueue.
                         if !prev.is_idle {
-                            if prev.affinity & (1 << (prev.home_cpu & 31)) == 0 {
-                                prev.home_cpu = prev.affinity.trailing_zeros();
+                            if !prev.affinity.contains(prev.home_cpu) {
+                                prev.home_cpu = prev.affinity.iter().next().expect("пустая маска задачи");
                             }
-                            RUNQUEUES[(prev.home_cpu as usize).min(RUNQUEUE_CPUS - 1)].lock().push_back(prev_pid);
+                            ready::with_queue(prev.home_cpu as usize, |q| q.push_back(prev_pid));
                         }
                     } else if matches!(prev.state, TaskState::Zombie(_)) {
                         // WP8.2: стек зомби освободится только после switch;
                         // отметку обработает следующий schedule на этом CPU.
-                        PENDING_EXIT[cpu_id.min(RUNQUEUE_CPUS - 1)]
+                        PENDING_EXIT[cpu_id]
                             .store(prev_pid.wrapping_add(1), Ordering::Relaxed);
                     }
                     let save = prev.context.as_ptr();
@@ -756,9 +844,16 @@ pub fn on_tick(now: u64) {
 /// Только уменьшает квант текущей задачи этого процессора и (для статистики)
 /// инкрементирует её per-CPU cpu_ticks; при исчерпании кванта ставит need_resched.
 pub fn on_ap_tick() {
+    let pc = percpu::current();
+    let current = pc.current_pid.load(Ordering::Relaxed);
+    // В прерывании этого CPU смены задачи быть не может. У idle нет кванта,
+    // поэтому для статистики достаточно своего счётчика без общего замка.
+    if current == pc.idle_pid.load(Ordering::Relaxed) {
+        AP_IDLE_TICKS[pc.cpu_id as usize].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     let mut guard = SCHED.lock();
     let Some(sched) = guard.as_mut() else { return };
-    let current = percpu::current().current_pid.load(Ordering::Relaxed);
     let mut resched = false;
     if let Some(task) = sched.tasks.get_mut(&current) {
         task.cpu_ticks += 1;
@@ -775,10 +870,14 @@ pub fn on_ap_tick() {
 
 /// Хвост прерывания: отложенное переключение, доставка kill и сигналов.
 pub fn on_trap_exit(frame: &mut TrapFrame) {
+    let slot = percpu::current().cpu_id;
+    if slot != 0 && !crate::smp::is_ap_irq_ready(slot) { return; }
     // WP1.1f-d: guard `cpu_id == 0` снят — у каждого CPU свой idle и свой
     // pick; переключение вытесняет локальную задачу. Два CPU не пересекаются:
     // runqueue per-CPU, а SCHED-замок исключает одновременный доступ к задачам.
-    if percpu::current().need_resched.load(Ordering::Relaxed) && is_running() {
+    // schedule сам проверяет наличие SCHED. Предварительный is_running
+    // поставил бы даже пустые AP в общую очередь при широковещательном IPI.
+    if percpu::current().need_resched.load(Ordering::Relaxed) {
         schedule();
     }
     if frame.from_user() && current_killed() {
@@ -943,7 +1042,7 @@ pub fn wake_on(key: u64) {
 /// WP5.6: будит всех, кто ждёт в очереди `key`, и возвращает число разбуженных задач.
 pub fn wake_on_count(key: u64) -> usize {
     let mut woke = 0usize;
-    let mut remote = 0u32;
+    let mut remote = CpuSet::EMPTY;
     let mut local = false;
     {
         let mut guard = SCHED.lock();
@@ -960,7 +1059,7 @@ pub fn wake_on_count(key: u64) -> usize {
                         // ждёт, пока доработают кванты других задач (десятки мс).
                         local = true;
                     } else {
-                        remote |= 1 << (task.home_cpu & 31);
+                        remote = remote.union(slot_bit(task.home_cpu).expect("некорректный логический слот"));
                     }
                 }
             }
@@ -969,11 +1068,7 @@ pub fn wake_on_count(key: u64) -> usize {
     if local {
         percpu::current().need_resched.store(true, Ordering::Relaxed);
     }
-    for cpu in 0..32u32 {
-        if remote & (1 << cpu) != 0 {
-            crate::smp::reschedule_cpu(cpu);
-        }
-    }
+    for cpu in remote.iter() { crate::smp::reschedule_cpu(cpu); }
     woke
 }
 
@@ -1193,7 +1288,11 @@ pub fn snapshot() -> Vec<TaskInfo> {
             name: t.name.clone(),
             kind: t.kind,
             state: t.state,
-            cpu_ticks: t.cpu_ticks,
+            cpu_ticks: if t.is_idle && t.home_cpu != 0 {
+                AP_IDLE_TICKS[t.home_cpu as usize].load(Ordering::Relaxed)
+            } else {
+                t.cpu_ticks
+            },
             start_tick: t.start_tick,
             user_pages: rss,
             rss_peak: t.rss_peak,

@@ -11,6 +11,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Qualification only, normal builds retain 32-slot admission.
+wp86-scale = []
+
 [dependencies]
 abi = { path = "../abi" }
 fat = { path = "../fat" }

@@ -12,7 +12,6 @@ use crate::arch::port::Port;
 use crate::sync::Once;
 
 const SDT_HEADER_LEN: usize = 36;
-pub const MAX_CPUS: usize = 32;
 /// Лимит записей переопределения IRQ (ISO) из MADT.
 pub const MAX_IRQ_OVERRIDES: usize = 16;
 
@@ -33,8 +32,7 @@ pub struct AcpiInfo {
     pub oem: [u8; 6],
     pub table_count: usize,
     pub lapic_addr: u64,
-    pub cpu_count: u32,
-pub cpu_ids: [u32; MAX_CPUS],
+    pub cpus: abi::ap_admission::FirmwareCpus,
     pub ioapic_addr: u64,
     pub ioapic_gsi_base: u32,
     pub irq_overrides: u32,
@@ -115,6 +113,9 @@ pub fn init(rsdp: u64) -> Option<&'static AcpiInfo> {
 }
 
 fn parse_madt(table: u64, len: usize, info: &mut AcpiInfo) {
+    if len < 44 {
+        return;
+    }
     info.lapic_addr = u64::from(read::<u32>(table + 36));
     let mut offset = 44u64;
     while offset + 2 <= len as u64 {
@@ -125,31 +126,41 @@ fn parse_madt(table: u64, len: usize, info: &mut AcpiInfo) {
         }
         let e = table + offset;
         match ty {
-            0 => {
+            0 if entry_len >= 8 => {
+                let id = read::<u8>(e + 3);
                 let flags = read::<u32>(e + 4);
-                if flags & 0b11 != 0 {
-if (info.cpu_count as usize) < MAX_CPUS { info.cpu_ids[info.cpu_count as usize] = u32::from(read::<u8>(e + 3)); }
-                    info.cpu_count += 1;
+                // Online Capable (bit 1) не даёт разрешения для загрузочного INIT.
+                if flags & 1 != 0 && id != u8::MAX {
+                    info.cpus.record(u32::from(id));
                 }
             }
-            1 if info.ioapic_addr == 0 => {
+            9 if entry_len >= 16 => {
+                let id = read::<u32>(e + 4);
+                let flags = read::<u32>(e + 8);
+                if flags & 1 != 0 && id != u32::MAX {
+                    info.cpus.record(id);
+                }
+            }
+            1 if entry_len >= 12 && info.ioapic_addr == 0 => {
                 info.ioapic_addr = u64::from(read::<u32>(e + 4));
                 info.ioapic_gsi_base = read::<u32>(e + 8);
             }
-            2 => {
+            2 if entry_len >= 10 && read::<u8>(e + 2) == 0 => {
                 let idx = info.irq_overrides as usize;
-                if idx < MAX_IRQ_OVERRIDES && entry_len >= 10 && read::<u8>(e + 2) == 0 {
+                if idx < MAX_IRQ_OVERRIDES
+                    && let Ok(gsi) = u8::try_from(read::<u32>(e + 4))
+                {
                     let flags = read::<u16>(e + 8);
                     info.overrides[idx] = IrqOverride {
                         source: read::<u8>(e + 3),
-                        gsi: read::<u8>(e + 4),
+                        gsi,
                         active_low: flags & 0b10 != 0,
                         level: flags & 0b1000 != 0,
                     };
+                    info.irq_overrides += 1;
                 }
-                info.irq_overrides += 1;
             }
-            5 => info.lapic_addr = read::<u64>(e + 4),
+            5 if entry_len >= 12 => info.lapic_addr = read::<u64>(e + 4),
             _ => {}
         }
         offset += entry_len;
