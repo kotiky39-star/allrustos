@@ -62,6 +62,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("kill", "kill <pid...>: terminate processes"),
     ("run", "run <program> [args]: start an ELF program"),
     ("sleep", "sleep <ms>: pause the shell"),
+    #[cfg(feature="wp87-witness")]
+    ("pmsleepcheck", "pmsleepcheck <slot> <ticket>: measure SYS_SLEEP"),
+    #[cfg(feature="wp87-witness")]
+    ("idleirqcheck", "idleirqcheck <slot> <ticket>: inspect idle AP"),
     ("cpuinfo", "CPU, APIC, timer and interrupt counters"),
     ("colors", "ANSI color test"),
     ("wp86check", "verify a real pinned task on every online CPU"),
@@ -648,6 +652,17 @@ impl Shell {
                 Some(ms) => time::sleep_ms(ms),
                 None => errln!("usage: sleep <milliseconds>"),
             },
+            #[cfg(feature="wp87-witness")]
+            "pmsleepcheck"|"idleirqcheck" => {
+                let result = match args {
+                    [slot,ticket] => match (slot.parse::<u32>(),ticket.parse::<u32>()) {
+                        (Ok(s), Ok(t)) => crate::time::audit::run(s,t,cmd=="idleirqcheck"),
+                        _ => Err("invalid argument"),
+                    },
+                    _ => Err("expected slot and ticket"),
+                };
+                if let Err(why)=result {crate::serial_println!("wp87: UNOBSERVED {}",why);}
+            }
             "cpuinfo" => self.cmd_cpuinfo(),
             "colors" => self.cmd_colors(),
             "wp86check" => self.cmd_wp86check(args),
@@ -1208,15 +1223,20 @@ impl Shell {
             let ids: Vec<String> = a.cpus.as_slice().iter().map(|id| alloc::format!("{}", id)).collect();
             outln!(self, "MADT APIC IDs: {}{}", ids.join(", "), if a.cpus.truncated { " (truncated)" } else { "" });
         }
-        outln!(
-            self,
-            "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
-            interrupts::apic::id(),
-            cpus,
-            crate::smp::online_cpus(),
-            interrupts::timer_source(),
-            time::HZ
-        );
+        if time::tickless() {
+            outln!(self, "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: TSC-deadline, tickless",
+                    interrupts::apic::id(), cpus, crate::smp::online_cpus());
+        } else {
+            outln!(
+                self,
+                "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
+                interrupts::apic::id(),
+                cpus,
+                crate::smp::online_cpus(),
+                interrupts::timer_source(),
+                time::HZ
+            );
+        }
         let pc = percpu::current();
         outln!(
             self,

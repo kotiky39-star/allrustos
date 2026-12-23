@@ -15,6 +15,13 @@ bench = false
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
+# Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
+wp87-exact = []
+wp87-witness = ["wp87-exact"]
+wp87-rollback = ["wp87-witness"]
+# Отдельные образы отрицательного контроля; обычная матрица их не использует.
+wp87-edge-wide = ["wp87-witness"]
+wp87-edge-late = ["wp87-witness"]
 
 [dependencies]
 abi = { path = "../abi" }
