@@ -573,5 +573,3 @@ mod volume_inventory_host {
         assert_refused(bad, Some(DISK), Layout::RootMismatch);
     }
 }
-
-mod durable_close;

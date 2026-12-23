@@ -4,7 +4,7 @@
 //! заодно проверяет драйвер на реальной ФС, созданной `mkfs.fat`.
 //!
 //! Команды:
-//!   mkimage put  <image> <host_dir>   — скопировать дерево каталога в корень образа
+//!   mkimage put  <image> <host_dir> [--epoch <unix-seconds>] — скопировать дерево каталога в корень образа
 //!   mkimage ls   <image> [path]       — показать каталог
 //!   mkimage cat  <image> <path>       — вывести файл
 //!   mkimage info <image>              — сведения о томе
@@ -20,6 +20,7 @@ use fat::{BlockDevice, FatError, FatFs, FatTimestamp, FatType, SECTOR_SIZE};
 /// Образ диска как блочное устройство.
 struct ImageFile {
     file: File,
+    put_timestamp: Option<FatTimestamp>,
 }
 
 impl BlockDevice for ImageFile {
@@ -34,11 +35,30 @@ impl BlockDevice for ImageFile {
     }
 
     fn timestamp(&self) -> FatTimestamp {
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        let (y, m, d) = civil_from_days((secs / 86_400) as i64);
-        let rem = secs % 86_400;
-        FatTimestamp::new(y as u16, m as u8, d as u8, (rem / 3600) as u8, (rem % 3600 / 60) as u8, (rem % 60) as u8)
+        self.put_timestamp.unwrap_or_else(|| {
+            timestamp_at(SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0))
+        })
     }
+}
+
+fn timestamp_at(secs: u64) -> FatTimestamp {
+    let (y, m, d) = civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    FatTimestamp::new(y as u16, m as u8, d as u8, (rem / 3600) as u8, (rem % 3600 / 60) as u8, (rem % 60) as u8)
+}
+
+fn parse_put_epoch(raw: &str) -> Result<FatTimestamp, String> {
+    const FAT_MIN: u64 = 315_532_800; // 1980-01-01 00:00:00 UTC
+    const FAT_MAX: u64 = 4_354_819_199; // 2107-12-31 23:59:59 UTC
+    let invalid = || "put --epoch needs decimal Unix seconds in FAT range 1980–2107".to_string();
+    if raw.is_empty() || raw.len() > 10 || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let secs: u64 = raw.parse().map_err(|_| invalid())?;
+    if !(FAT_MIN..=FAT_MAX).contains(&secs) {
+        return Err(invalid());
+    }
+    Ok(timestamp_at(secs))
 }
 
 /// Дни с 1970-01-01 -> (год, месяц, день) по алгоритму Говарда Хиннанта.
@@ -55,9 +75,13 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-fn open_fs(image: &str) -> Result<FatFs<ImageFile>, String> {
+fn open_fs_with_clock(image: &str, put_timestamp: Option<FatTimestamp>) -> Result<FatFs<ImageFile>, String> {
     let file = OpenOptions::new().read(true).write(true).open(image).map_err(|e| format!("{image}: {e}"))?;
-    FatFs::mount(ImageFile { file }).map_err(|e| format!("{image}: {}", e.as_str()))
+    FatFs::mount(ImageFile { file, put_timestamp }).map_err(|e| format!("{image}: {}", e.as_str()))
+}
+
+fn open_fs(image: &str) -> Result<FatFs<ImageFile>, String> {
+    open_fs_with_clock(image, None)
 }
 
 /// Рекурсивно копирует `host` в `dest` внутри образа.
@@ -110,20 +134,26 @@ fn cmd_ls(fs: &mut FatFs<ImageFile>, path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_put(image: &str, dir: &str, timestamp: Option<FatTimestamp>) -> Result<(), String> {
+    let mut fs = open_fs_with_clock(image, timestamp)?;
+    put_tree(&mut fs, Path::new(dir), "/")?;
+    // WP6.1: данные пишутся через кэш с отложенной записью — сброс на диск.
+    fs.sync().map_err(|e| e.as_str().to_string())?;
+    let stats = fs.stats().map_err(|e| e.as_str().to_string())?;
+    println!(
+        "mkimage: done, {} of {} clusters free",
+        stats.free_clusters, stats.total_clusters
+    );
+    Ok(())
+}
+
 fn run(args: &[String]) -> Result<(), String> {
-    let usage = "usage: mkimage put <image> <dir> | ls <image> [path] | cat <image> <path> | info <image>";
+    let usage = "usage: mkimage put <image> <dir> [--epoch <unix-seconds>] | ls <image> [path] | cat <image> <path> | info <image>";
     match args {
-        [cmd, image, dir] if cmd == "put" => {
-            let mut fs = open_fs(image)?;
-            put_tree(&mut fs, Path::new(dir), "/")?;
-            // WP6.1: данные пишутся через кэш с отложенной записью — сброс на диск.
-            fs.sync().map_err(|e| e.as_str().to_string())?;
-            let stats = fs.stats().map_err(|e| e.as_str().to_string())?;
-            println!(
-                "mkimage: done, {} of {} clusters free",
-                stats.free_clusters, stats.total_clusters
-            );
-            Ok(())
+        [cmd, image, dir] if cmd == "put" => cmd_put(image, dir, None),
+        [cmd, image, dir, flag, value] if cmd == "put" && flag == "--epoch" => {
+            // Validate before opening the destination. The fixed clock is scoped to this put.
+            cmd_put(image, dir, Some(parse_put_epoch(value)?))
         }
         [cmd, image] if cmd == "ls" => cmd_ls(&mut open_fs(image)?, "/"),
         [cmd, image, path] if cmd == "ls" => cmd_ls(&mut open_fs(image)?, path),
@@ -154,6 +184,24 @@ fn main() -> ExitCode {
         Err(message) => {
             eprintln!("mkimage: {message}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn epoch_is_decimal_in_fat_range_and_rounds_down_odd_seconds() {
+        let start = parse_put_epoch("315532800").unwrap();
+        let same_tick = parse_put_epoch("315532801").unwrap();
+        let end = parse_put_epoch("4354819199").unwrap();
+        assert_eq!((start.year(), start.month(), start.day(), start.second()), (1980, 1, 1, 0));
+        assert_eq!((start.date, start.time), (same_tick.date, same_tick.time));
+        assert_eq!((end.year(), end.month(), end.day(), end.hour(), end.minute(), end.second()), (2107, 12, 31, 23, 59, 58));
+        for bad in ["", "+315532800", "315532799", "4354819200", "99999999999", "3155 32800"] {
+            assert!(parse_put_epoch(bad).is_err(), "{bad}");
         }
     }
 }
