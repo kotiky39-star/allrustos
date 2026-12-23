@@ -34,9 +34,40 @@ static PEND_NAME: SpinLock<Option<String>> = SpinLock::new("deskicons-pend", Non
 pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
 pub fn selected() -> usize { SEL.load(Ordering::Relaxed) }
 
-fn cols_for(w: usize) -> usize { (w.saturating_sub(ICON_X0) / CELL).max(1) }
-fn pos_of(i: usize, cols: usize) -> (usize, usize) {
-    (ICON_X0 + (i % cols) * CELL, ICON_Y0 + (i / cols) * ROW)
+/// The same viewport gates rendering and hit-testing. A clipped slot is
+/// not actionable (notably in the reserved island/taskbar strip).
+struct Grid {
+    cols: usize,
+    rows: usize,
+}
+
+impl Grid {
+    fn new(w: usize, h: usize) -> Self {
+        let cols = (w.saturating_sub(ICON_X0) / CELL).max(1);
+        let bottom = h.saturating_sub(crate::desktop::TASKBAR_HEIGHT);
+        let rows = if w < ICON_X0 + BOX_W || bottom < ICON_Y0 + BOX_H {
+            0
+        } else {
+            (bottom - ICON_Y0 - BOX_H) / ROW + 1
+        };
+        Self { cols, rows }
+    }
+
+    fn pos_of(&self, i: usize) -> Option<(usize, usize)> {
+        let row = i / self.cols;
+        if row >= self.rows { return None; }
+        Some((ICON_X0 + (i % self.cols) * CELL, ICON_Y0 + row * ROW))
+    }
+
+    fn index_at(&self, x: i32, y: i32) -> Option<usize> {
+        let dx = usize::try_from(x).ok()?.checked_sub(ICON_X0)?;
+        let dy = usize::try_from(y).ok()?.checked_sub(ICON_Y0)?;
+        let (col, row) = (dx / CELL, dy / ROW);
+        if col >= self.cols || row >= self.rows || dx % CELL >= BOX_W || dy % ROW >= BOX_H {
+            return None;
+        }
+        row.checked_mul(self.cols)?.checked_add(col)
+    }
 }
 
 /// Перечитать корень. Вызывают deskd и задачи файловых операций.
@@ -61,13 +92,11 @@ pub fn refresh() {
 
 /// Рисует иконки поверх обоев (компоновщик — при смене generation).
 pub fn draw(s: &mut Surface) {
-    let cols = cols_for(s.width());
-    let bottom = s.height().saturating_sub(crate::desktop::TASKBAR_HEIGHT);
+    let grid = Grid::new(s.width(), s.height());
     let list = LIST.lock();
     let sel = SEL.load(Ordering::Relaxed);
     for (i, e) in list.iter().enumerate() {
-        let (cx, cy) = pos_of(i, cols);
-        if cy + BOX_H > bottom { break; }
+        let Some((cx, cy)) = grid.pos_of(i) else { break };
         let ic = match e.kind { 1 => &icons::FOLDER, 3 => &icons::NOTE, _ => &icons::FILE };
         icons::draw(s, cx + (BOX_W - 16) / 2, cy + 4, ic, theme::text());
         for (j, b) in e.name.bytes().take(8).enumerate() {
@@ -78,16 +107,9 @@ pub fn draw(s: &mut Surface) {
 }
 
 /// Индекс иконки под курсором (экранные координаты).
-pub fn hit(mx: i32, my: i32, screen_w: usize) -> Option<usize> {
-    if mx < 0 || my < 0 { return None; }
-    let cols = cols_for(screen_w);
-    let list = LIST.lock();
-    for i in 0..list.len() {
-        let (cx, cy) = pos_of(i, cols);
-        let (mx, my) = (mx as usize, my as usize);
-        if mx >= cx && mx < cx + BOX_W && my >= cy && my < cy + BOX_H { return Some(i); }
-    }
-    None
+pub fn hit(mx: i32, my: i32, screen_w: usize, screen_h: usize) -> Option<usize> {
+    let i = Grid::new(screen_w, screen_h).index_at(mx, my)?;
+    (i < LIST.lock().len()).then_some(i)
 }
 
 pub fn select(i: Option<usize>) {

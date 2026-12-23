@@ -478,13 +478,6 @@ fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysR
     let mut out = vec![0u8; cap];
     let mut n = 0usize;
     for e in entries {
-        // READDIR uses a line protocol: names from damaged/external FAT media must
-        // never inject another record or a path separator into an app's view.
-        if e.name.is_empty() || e.name == "." || e.name == ".."
-            || e.name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\'))
-        {
-            continue;
-        }
         let line = format!("{}\t{}\t{}\n", if e.is_dir() { 'D' } else { 'F' }, e.size, e.name);
         let b = line.as_bytes();
         if n + b.len() > cap { break; }

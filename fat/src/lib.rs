@@ -1276,18 +1276,10 @@ impl<D: BlockDevice> FatFs<D> {
                 return Err(FatError::NotADirectory);
             }
             let entries = self.read_dir(&current)?;
-            // The name exposed by READDIR is authoritative: an earlier 8.3
-            // alias on external media must not shadow the visible full name.
-            let mut names = entries.iter().filter(|e| e.name.eq_ignore_ascii_case(comp));
-            let found = if let Some(first) = names.next() {
-                if names.next().is_some() { return Err(FatError::InvalidName); }
-                first.clone()
-            } else {
-                let mut aliases = entries.into_iter().filter(|e| e.short_name_string().eq_ignore_ascii_case(comp));
-                let first = aliases.next().ok_or(FatError::NotFound)?;
-                if aliases.next().is_some() { return Err(FatError::InvalidName); }
-                first
-            };
+            let found = entries
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(comp) || e.short_name_string().eq_ignore_ascii_case(comp))
+                .ok_or(FatError::NotFound)?;
             stack.push(found);
         }
         stack.pop().ok_or(FatError::InvalidPath)
