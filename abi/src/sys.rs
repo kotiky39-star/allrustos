@@ -58,8 +58,6 @@ pub const SYS_CLIPBOARD_SET: u64 = 24;
 pub const SYS_CLIPBOARD_GET: u64 = 25;
 pub const SYS_READDIR: u64 = 26;
 pub const SYS_SPAWN: u64 = 27;
-/// Старший бит args_len: строка целиком становится argv[1], включая пробелы.
-pub const SPAWN_ONE_ARG: u64 = 1 << 63;
 pub const SYS_SETTINGS_SET: u64 = 28;
 pub const SYS_SETTINGS_GET: u64 = 29;
 /// `socket(domain, type, proto) -> fd` (только AF_INET/SOCK_DGRAM).
@@ -125,15 +123,8 @@ pub const SYS_ACCEPT: u64 = 55;
 pub const SYS_SEND: u64 = 56;
 /// `recv(fd, ptr, len) -> байт` (0 — EOF) — WP7.1: принять данные из TCP-потока.
 pub const SYS_RECV: u64 = 57;
-/// alarm(seconds) -> оставшиеся секунды старого таймера (0 — отмена).
-pub const SYS_ALARM: u64 = 58;
-/// WP11.3: getenv(name_ptr, name_len, out_ptr, out_cap).
-/// Returns UTF-8 byte length (out_cap=0 queries length), -ENOENT if absent,
-/// or -ENOSPC without a partial write when the supplied buffer cannot fit it.
-// Номер 58 оставлен для SYS_ALARM (WP11.5).
-pub const SYS_GETENV: u64 = 59;
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 60;
+pub const SYSCALL_COUNT: u64 = 58;
 
 /// Флаги защиты для mmap/mprotect.
 pub mod mman {
@@ -158,8 +149,6 @@ pub mod mman {
 
 /// Номера сигналов (POSIX-подобные).
 pub mod signals {
-    pub const SA_RESTART: u64 = 0x1000_0000;
-    pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
     pub const SIGQUIT: u32 = 3;

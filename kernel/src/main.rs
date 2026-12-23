@@ -36,14 +36,10 @@ mod nvme;
 mod panic;
 mod pipe;
 mod process;
-mod environment;
 mod rtc;
 mod scheduler;
 mod serial;
 mod shell;
-mod shell_jobs;
-mod shell_syntax;
-mod alarm;
 mod signal;
 mod smp;
 mod sysinfo;
@@ -139,7 +135,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
 
     let graphics = fb_present && console::init();
 
-    println!("\x1b[1;36mQAH\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
+    println!("\x1b[1;36mCOS\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
     println!();
 
     if graphics {
@@ -241,7 +237,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             a.revision,
             core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
             a.table_count,
-            a.cpus.as_slice().len(),
+            a.cpu_count,
             if a.s5_found { "found" } else { "missing" }
         ),
         None => log_warn!("ACPI tables not found"),
@@ -337,7 +333,7 @@ match interrupts::self_test_ipi() {
 
     smp::init();
     // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
-    let mut apic_ids = [0u32; arch::percpu::CPU_SLOTS];
+    let mut apic_ids = [0u32; 32];
     let cpu_n = smp::apic_ids(&mut apic_ids);
     let moved = interrupts::apic::ioapic_distribute(&apic_ids[..cpu_n]);
     if moved > 0 {

@@ -10,11 +10,7 @@
 
 pub mod boot;
 pub mod elf;
+// Kernel-side WP9.4 bookkeeping contract; no public C ABI yet.
+pub mod module_heap;
 pub mod net;
 pub mod sys;
-
-pub mod cpuset;
-pub mod ordinary_stop;
-pub mod terminal_stop;
-pub mod stop_wait;
-pub mod ap_admission;
