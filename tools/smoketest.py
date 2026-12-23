@@ -176,6 +176,9 @@ class Machine:
         child = self.mon = None
         try:
             import wp94_peer_binding as peer
+            runtime = self._wp94_runtime
+            if runtime is not None and runtime.image is not None:
+                self.wp94_image_pre = runtime.image.before_spawn(self._wp94_phase)
             child = self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             birth = peer.record_child(child)
             self._connect_monitor(peer, birth)
@@ -836,6 +839,9 @@ def main():
     runtime_switch = os.environ.get("QAH_WP94_RUNTIME_AUDIT","")
     if runtime_switch not in ("","1"):
         sys.exit("BLOCKED: WP9.4 runtime observation switch is invalid")
+    image_switch = os.environ.get("QAH_WP94_IMAGE_BIND", "")
+    if image_switch not in ("", "1") or (image_switch == "1" and runtime_switch != "1"):
+        sys.exit("BLOCKED: WP9.4 FAT observation requires exact runtime audit")
     if runtime_switch == "1":
         from wp94_runtime_observation import Audit
         args._wp94_runtime = Audit(args)

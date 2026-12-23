@@ -151,6 +151,10 @@ class Audit:
         need(not any(os.path.lexists(p) for p in (Path(args.report),*[self.ap(n) for n in PHASES])),
              "refusing stale phase or report archive")
         self.dir.mkdir(mode=0o700,parents=False,exist_ok=False)
+        self.image = None
+        if os.environ.get("QAH_WP94_IMAGE_BIND")=="1":
+            from wp94_image_gate import ImageGate
+            self.image=ImageGate(args,self.mode,self.dir)
     def ap(self,phase):
         return self.archive if phase=="main" else self.archive.with_name(self.archive.stem+"-"+phase+".log")
     def begin(self,m,birth,phase):
@@ -161,6 +165,8 @@ class Audit:
         need(stable(os.stat(f"/proc/{proc.pid}/exe"))==self.id,"actual process is not the pinned QEMU")
         args_hash=check_argv(self.args,proc,m.log_path,m.sock_path)
         before=peer.check_connected_peer(m.mon,proc,birth)
+        if self.image is not None:
+            m.wp94_image_open=self.image.observed(proc,birth,phase,m.wp94_image_pre)
         raw=os.fdopen(os.open(m.log_path,os.O_RDONLY|os.O_NOFOLLOW),"rb")
         try:
             serial=os.fstat(raw.fileno()); one_reg(serial)
@@ -179,6 +185,8 @@ class Audit:
             for k in ("pid","start_ticks","peer_uid","peer_gid","socket_dev","socket_ino"):
                 need(before[k]==after[k],"monitor or child rebound during KVM proof")
             need(before["after_ns"]<=started<ended<=after["before_ns"],"HMP outside peer interval")
+            if self.image is not None:
+                self.image.confirm_open(proc,m.wp94_image_open,started)
             need(stable(os.stat(f"/proc/{proc.pid}/exe"))==self.id and serial_writer(proc,raw)==fd
                  and inode(os.lstat(m.log_path))==inode(serial),"QEMU executable or COM1 changed")
             row={"phase":phase,"mode":self.mode,"smp":self.args.smp,"pid":proc.pid,"start_ticks":birth.start_ticks,
@@ -203,6 +211,8 @@ class Audit:
             need(len(data)==st.st_size and stable(st)==stable(os.fstat(raw.fileno()))==stable(os.lstat(m.log_path)),
                  "unstable guest bytes while sealing")
         row.update(serial_bytes=len(data),serial_sha256=hx(data),sealed=True)
+        if self.image is not None:
+            self.image.after_exit(m.wp94_image_open)
         new_file(self.dir/(row["phase"]+".json"),json.dumps(row,sort_keys=True).encode()+b"\n")
     def review(self,summary):
         need(tuple(r["phase"] for r in self.rows)==PHASES and all(r["sealed"] for r in self.rows),"8 exact boot phases required")
@@ -224,6 +234,9 @@ class Audit:
                  "stock witness is not on the bound main child and raw COM1")
         else:
             need("wp94_module_heap" not in summary,"unexpected witness in ordinary lane")
-        return {"format":"wp94-stock-boot-observation-1","phase_count":8,"phase_records":self.rows,
-                "claim":"runtime associations only; guest results and image/lease admission checked separately"}
+        result={"format":"wp94-stock-boot-observation-1","phase_count":8,"phase_records":self.rows,
+                "claim":"runtime associations only; separately check complete guest results and outer source/lease"}
+        if self.image is not None:
+            result["image_open_binding"]=self.image.done()
+        return result
 
