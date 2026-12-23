@@ -16,13 +16,8 @@ impl Alarm {
         Some(old.map_or(0, |deadline| deadline.saturating_sub(now).div_ceil(hz)))
     }
 
-    /// Абсолютный срок в тиках. Планировщик читает состояние под SCHED.
-    pub(crate) fn deadline(&self) -> Option<u64> {
-        self.0
-    }
-
     pub fn take_expired(&mut self, now: u64) -> bool {
-        if self.deadline().is_some_and(|deadline| now >= deadline) {
+        if self.0.is_some_and(|deadline| now >= deadline) {
             self.0 = None;
             true
         } else {
@@ -35,23 +30,6 @@ impl Alarm {
 mod tests {
     use super::*;
     const HZ: u64 = 100;
-
-    #[test]
-    fn deadline_reflects_arm_cancel_and_expiration() {
-        let mut alarm = Alarm::DISARMED;
-        assert_eq!(alarm.deadline(), None);
-        assert_eq!(alarm.replace(7, HZ, 1), Some(0));
-        assert_eq!(alarm.deadline(), Some(107));
-        assert_eq!(alarm.replace(u64::MAX, HZ, 1), None);
-        assert_eq!(alarm.deadline(), Some(107));
-        assert_eq!(alarm.replace(8, HZ, 0), Some(1));
-        assert_eq!(alarm.deadline(), None);
-        assert_eq!(alarm.replace(10, HZ, 1), Some(0));
-        assert!(!alarm.take_expired(109));
-        assert_eq!(alarm.deadline(), Some(110));
-        assert!(alarm.take_expired(110));
-        assert_eq!(alarm.deadline(), None);
-    }
 
     #[test]
     fn one_shot_and_expiration_boundary() {

@@ -8,10 +8,6 @@
 use abi::boot::HHDM_BASE;
 
 use crate::arch::cpu;
-#[cfg(feature="wp87-exact")]
-pub(crate) mod wp87_pm_descriptor;
-#[cfg(feature="wp87-exact")]
-pub(crate) mod hpet;
 use crate::arch::port::Port;
 use crate::sync::Once;
 
@@ -49,10 +45,6 @@ pub struct AcpiInfo {
     pub reset_port: u16,
     pub reset_value: u8,
     pub century_reg: u8,
-    #[cfg(feature="wp87-exact")]
-    pub(crate) pm: wp87_pm_descriptor::Catalog,
-    #[cfg(feature="wp87-exact")]
-    pub(crate) hpet: Option<Result<hpet::Descriptor,hpet::Reject>>,
 }
 
 static ACPI: Once<AcpiInfo> = Once::new();
@@ -113,28 +105,7 @@ pub fn init(rsdp: u64) -> Option<&'static AcpiInfo> {
         info.table_count += 1;
         match &signature(table) {
             b"APIC" => parse_madt(table, len, &mut info),
-            b"FACP" => {
-                #[cfg(feature="wp87-exact")]
-                {
-                    let mut prefix = [0u8; wp87_pm_descriptor::PREFIX_LEN];
-                    let n = len.min(prefix.len());
-                    for (i, dst) in prefix[..n].iter_mut().enumerate() {
-                        *dst = read::<u8>(table + i as u64);
-                    }
-                    info.pm.observe(wp87_pm_descriptor::from_fadt(&prefix[..n]));
-                }
-                parse_fadt(table, len, &mut info);
-            }
-            #[cfg(feature="wp87-exact")]
-            b"HPET" => {
-                info.hpet = Some(if info.hpet.is_some() {
-                    Err(hpet::Reject::Duplicate)
-                } else if len != hpet::TABLE_LEN {
-                    Err(hpet::Reject::Length)
-                } else {
-                    hpet::descriptor(&read::<[u8; hpet::TABLE_LEN]>(table))
-                });
-            }
+            b"FACP" => parse_fadt(table, len, &mut info),
             _ => {}
         }
     }

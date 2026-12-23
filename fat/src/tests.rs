@@ -574,4 +574,4 @@ mod volume_inventory_host {
     }
 }
 
-mod create_only;
+mod durable_close;

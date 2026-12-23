@@ -570,16 +570,3 @@ pub fn interrupt_foreground() -> bool {
         false
     }
 }
-
-#[cfg(feature="wp87-witness")]
-pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
-    let path="/bin/pmsleep.elf";
-    let args=[String::from("pmsleep")];
-    let (space,frame)=prepare_image(path,&args)?;
-    scheduler::spawn_pinned_measurement(UserTaskSpec{
-        name:program_name(path),parent:scheduler::current_pid(),space,frame,
-        files:FileTable::new_std(),cwd:String::from("/"),
-        env: scheduler::with_current(|t| t.env.clone()), fs_base:0,
-        vmas:VmaList::new(),libs:Vec::new(),
-    },slot)
-}

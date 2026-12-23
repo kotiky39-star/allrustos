@@ -25,7 +25,7 @@ impl fmt::Display for Error {
     }
 }
 
-pub(crate) fn decode(raw: i64) -> Result<u64> {
+fn decode(raw: i64) -> Result<u64> {
     if raw < 0 {
         Err(Error::Os(raw.checked_neg().ok_or(Error::InvalidResult)?))
     } else {
@@ -33,7 +33,7 @@ pub(crate) fn decode(raw: i64) -> Result<u64> {
     }
 }
 
-pub(crate) fn count(raw: i64, capacity: usize) -> Result<usize> {
+fn count(raw: i64, capacity: usize) -> Result<usize> {
     let n = usize::try_from(decode(raw)?).map_err(|_| Error::InvalidResult)?;
     if n > capacity {
         return Err(Error::InvalidResult);
@@ -61,41 +61,6 @@ fn read_exact(mut bytes: &mut [u8], mut read: impl FnMut(&mut [u8]) -> i64) -> R
         bytes = &mut bytes[n..];
     }
     Ok(())
-}
-
-/// Читаем до EOF даже при коротких порциях. Отдельное чтение одного
-/// байта отличает файл ровно на границе буфера от усечённого.
-fn read_bounded(buf: &mut [u8], mut read: impl FnMut(&mut [u8]) -> i64) -> Result<usize> {
-    let mut used = 0;
-    while used < buf.len() {
-        let n = count(read(&mut buf[used..]), buf.len() - used)?;
-        if n == 0 {
-            return Ok(used);
-        }
-        used += n;
-    }
-    if count(read(&mut [0]), 1)? != 0 {
-        return Err(Error::Os(errno::EFBIG));
-    }
-    Ok(used)
-}
-
-/// Временный буфер заполняется по мере чтения. Его данные годны для
-/// замены документа только после успешного чтения и закрытия.
-pub fn read_file_into(path: &str, buf: &mut [u8]) -> Result<usize> {
-    let file = File::open(path, abi::sys::open_flags::O_RDONLY)?;
-    let used = read_bounded(buf, |chunk| crate::read(file.fd(), chunk))?;
-    file.close()?;
-    Ok(used)
-}
-
-/// Записывает все байты и проверяет закрытие. O_TRUNC не даёт атомарной
-/// замены: при ошибке на диске может остаться часть файла. Барьера здесь нет.
-pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
-    use abi::sys::open_flags::{O_WRONLY, O_CREAT, O_TRUNC};
-    let mut file = File::open(path, O_WRONLY | O_CREAT | O_TRUNC)?;
-    file.write_all(data)?;
-    file.close()
 }
 
 /// Одно чтение. Ноль — EOF для непустого буфера; EINTR остаётся ошибкой.
@@ -204,51 +169,6 @@ mod tests {
         assert_eq!(write_all(b"a", |_| 2), Err(Error::InvalidResult));
         assert_eq!(write_all(b"a", |_| i64::MIN), Err(Error::InvalidResult));
         assert_eq!(write_all(b"", |_| unreachable!()), Ok(()));
-    }
-
-    #[test]
-    fn bounded_read_needs_eof_even_at_exact_capacity() {
-        for size in [0, 1, 2047, 2048, 2049] {
-            let input: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
-            let mut used = 0;
-            let mut buf = [0; 2048];
-            let result = read_bounded(&mut buf, |dest| {
-                assert!(!dest.is_empty());
-                let n = 7.min(dest.len()).min(input.len() - used);
-                dest[..n].copy_from_slice(&input[used..used + n]);
-                used += n;
-                n as i64
-            });
-            assert_eq!(used, size);
-            if size > buf.len() {
-                assert_eq!(result, Err(Error::Os(errno::EFBIG)));
-            } else {
-                assert_eq!(result, Ok(size));
-                assert_eq!(&buf[..size], &input);
-            }
-        }
-        assert_eq!(read_bounded(&mut [], |_| 0), Ok(0));
-        assert_eq!(read_bounded(&mut [], |_| 1), Err(Error::Os(errno::EFBIG)));
-    }
-
-    #[test]
-    fn bounded_read_rejects_bad_counts_and_errors_even_on_the_eof_probe() {
-        for capacity in [1, 2] {
-            for (rc, error) in [
-                (-errno::EINTR, Error::Os(errno::EINTR)),
-                (-errno::EIO, Error::Os(errno::EIO)),
-                (i64::MIN, Error::InvalidResult),
-                (2, Error::InvalidResult),
-            ] {
-                let mut responses = [1, rc].into_iter();
-                let mut buf = [0; 2];
-                assert_eq!(
-                    read_bounded(&mut buf[..capacity], |_| responses.next().unwrap()),
-                    Err(error)
-                );
-                assert!(responses.next().is_none());
-            }
-        }
     }
 
     #[test]

@@ -123,9 +123,6 @@ class Machine:
         netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
         net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
                     if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
-        # Отдельной консоли WP8.7 не нужны виртуальная сеть и порты хоста.
-        if netdev is None:
-            net_args = ["-nic", "none"]
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
                "-cpu", "qemu64,+smep,+smap"] + shlex.split(args.firmware) + disk_args + net_args + [
             "-no-reboot", "-display", "none",
@@ -762,13 +759,6 @@ def main():
                                total=0, passed=0, failed=0, failures=0, skipped=0, steps=[]), report, indent=2)
             sys.exit(f"BLOCKED: {reason}")
 
-    # WP8.7 дополняет только запрошенную полную матрицу. Обычный прогон без
-    # переменной окружения сохраняет исходные фазы и исходные критерии.
-    wp87 = None
-    if config := os.getenv("QAH_WP87_MATRIX"):
-        from wp87_regression import before_smoke
-        wp87 = before_smoke(args, config)
-
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir)
     try:
@@ -1234,13 +1224,6 @@ def main():
         tcp_phase()
     if should_run("virtio-net"):
         virtio_net_phase()
-
-    if wp87 is not None:
-        from wp87_regression import after_smoke
-        try:
-            after_smoke(wp87, record)
-        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-            record("WP8.7 evidence incomplete", False, "smp", str(error))
 
     failures = sum(r["status"] == "FAIL" for r in results)
     print("RESULT:", "OK" if failures == 0 else f"{failures} failure(s)")

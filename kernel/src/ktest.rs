@@ -66,7 +66,6 @@ fn wrap_window() -> TestResult {
     crate::window::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
 fn wrap_input() -> TestResult {
-    crate::keyboard::self_test().map_err(|s| s.to_string())?;
     crate::input::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
 fn wrap_heap() -> TestResult {

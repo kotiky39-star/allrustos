@@ -53,8 +53,6 @@ mod syscall;
 mod time;
 mod tlb;
 mod tty;
-#[path = "console/utf8.rs"]
-mod utf8;
 mod vfs;
 mod vma;
 mod virtio;
