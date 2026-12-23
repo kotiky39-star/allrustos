@@ -288,9 +288,9 @@ mod console_batch;
 #[cfg(feature = "wp132-console-batch")]
 #[allow(dead_code, reason = "no native producer is admitted by this opt-in")]
 fn try_console_key_batch(
-    batch: console_batch::Prepared<'_>,
-) -> Result<usize, console_batch::Refusal> {
+    batch: console_batch::layout::BootInput<'_>,
+) -> Result<usize, console_batch::AdmissionError> {
     let mut keyboard = KEYBOARD.lock();
     let Queue { events, head, len, ingress } = &mut keyboard.queue;
-    ingress.accept(events, *head, len, batch)
+    ingress.accept_boot(events, *head, len, batch)
 }

@@ -9,6 +9,16 @@ use core::num::NonZeroU64;
 
 use super::decode::KeyEvent;
 
+#[path = "console_layout.rs"]
+pub(super) mod layout;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AdmissionError {
+    Normalization(layout::NormalizeError),
+    Full { available: usize },
+    SourceOrBatch(Refusal),
+}
+
 const MAX_ORDINARY: u32 = 6;
 const MODIFIER_FIRST: u8 = 0xe0;
 const MODIFIER_COUNT: u32 = 8;
@@ -84,6 +94,22 @@ impl Held {
         uncertain: false,
         usages: [0; 4],
     };
+
+    fn check_source(self, source: Source, kind: Kind) -> Result<(), Refusal> {
+        if let Some(last) = self.last {
+            if last.owner != source.owner {
+                return Err(Refusal::ForeignSource);
+            }
+            if (self.open && last != source) || (!self.open && source.generation <= last.generation)
+            {
+                return Err(Refusal::StaleGeneration);
+            }
+        }
+        if !self.open && kind == Kind::Disconnect {
+            return Err(Refusal::DisconnectWithoutSource);
+        }
+        Ok(())
+    }
 }
 
 /// Owned by the same KEYBOARD lock as legacy queue storage. The origin array
@@ -93,6 +119,7 @@ impl Held {
 pub(super) struct Ingress<const N: usize> {
     held: Held,
     origins: [Option<Origin>; N],
+    mapper: layout::Mapper,
 }
 
 impl<const N: usize> Ingress<N> {
@@ -100,11 +127,50 @@ impl<const N: usize> Ingress<N> {
         Self {
             held: Held::EMPTY,
             origins: [None; N],
+            mapper: layout::Mapper::new(),
         }
     }
 
     pub(super) fn clear_slot(&mut self, slot: usize) {
         self.origins[slot] = None;
+    }
+
+    /// Fixed console/TTY only. Do not retry a permanent refusal as queue
+    /// backpressure. Neither the original source receipt nor a pending
+    /// bridge enqueue is manufactured here; binding is the caller's duty.
+    pub(super) fn accept_boot(
+        &mut self,
+        events: &mut [KeyEvent; N],
+        head: usize,
+        len: &mut usize,
+        input: layout::BootInput<'_>,
+    ) -> Result<usize, AdmissionError> {
+        self.held
+            .check_source(input.source, input.kind)
+            .map_err(AdmissionError::SourceOrBatch)?;
+        let from = if self.held.open {
+            self.mapper
+        } else {
+            layout::Mapper::new()
+        };
+        let staged = from.stage(&input).map_err(AdmissionError::Normalization)?;
+        let accepted = self
+            .accept(
+                events,
+                head,
+                len,
+                Prepared {
+                    source: input.source,
+                    kind: input.kind,
+                    edges: staged.edges(),
+                },
+            )
+            .map_err(|why| match why {
+                Refusal::Full { available } => AdmissionError::Full { available },
+                other => AdmissionError::SourceOrBatch(other),
+            })?;
+        self.mapper = staged.mapper;
+        Ok(accepted)
     }
 
     /// The caller holds the one keyboard lock. Stage semantic transitions
@@ -129,26 +195,9 @@ impl<const N: usize> Ingress<N> {
         if count > limit {
             return Err(Refusal::TooManyEdges);
         }
-        let available = N - *len;
-        if count > available {
-            return Err(Refusal::Full { available });
-        }
-
         let mut next = self.held;
-        if let Some(last) = next.last {
-            if last.owner != batch.source.owner {
-                return Err(Refusal::ForeignSource);
-            }
-            if (next.open && last != batch.source)
-                || (!next.open && batch.source.generation <= last.generation)
-            {
-                return Err(Refusal::StaleGeneration);
-            }
-        }
+        next.check_source(batch.source, batch.kind)?;
         if !next.open {
-            if batch.kind == Kind::Disconnect {
-                return Err(Refusal::DisconnectWithoutSource);
-            }
             next.last = Some(batch.source);
             next.open = true;
         }
@@ -204,6 +253,10 @@ impl<const N: usize> Ingress<N> {
             next.open = false;
         }
 
+        let available = N - *len;
+        if count > available {
+            return Err(Refusal::Full { available });
+        }
         // All validation is finished. This tail calculation cannot overflow
         // or divide by zero after the ring and capacity checks above.
         let until_wrap = N - head;
@@ -832,6 +885,58 @@ mod tests {
         assert_eq!(events[1], edge(0xe1, false).event);
     }
 
+    fn raw(usage: u8, pressed: bool) -> layout::BootEdge {
+        layout::BootEdge { usage, pressed }
+    }
+
+    #[test]
+    fn permanent_normalization_is_distinct_from_full_and_cannot_commit_a_chord() {
+        let mut events = [LEGACY; N];
+        let mut state = Ingress::new();
+        let mut len = N;
+        let s = source(91, 1);
+        let retry = [raw(0xe1, true), raw(0xe6, true), raw(4, true)];
+        let unsupported = [
+            raw(0xe1, true),
+            raw(0xe6, true),
+            raw(4, true),
+            raw(0x66, true),
+        ];
+        let batch = |edges| layout::BootInput {
+            source: s,
+            kind: Kind::Snapshot,
+            edges,
+        };
+        let before = (state, events, len);
+        assert_eq!(
+            state.accept_boot(&mut events, 0, &mut len, batch(&unsupported)),
+            Err(AdmissionError::Normalization(
+                layout::NormalizeError::UnsupportedUsage(0x66)
+            ))
+        );
+        assert_eq!((state, events, len), before);
+        assert_eq!(
+            state.accept_boot(&mut events, 0, &mut len, batch(&retry)),
+            Err(AdmissionError::Full { available: 0 })
+        );
+        assert_eq!((state, events, len), before);
+
+        len = N - 3;
+        assert_eq!(
+            state.accept_boot(&mut events, 0, &mut len, batch(&retry)),
+            Ok(3)
+        );
+        assert_eq!(len, N);
+        assert_eq!(events[N - 1].key, Key::Char('Ф'));
+        assert_eq!(events[N - 1].scancode, 0);
+        assert_eq!(
+            state.origins[N - 1],
+            Some(Origin {
+                source: s,
+                usage: 4
+            })
+        );
+    }
     #[test]
     fn bad_capacity_and_invalid_ring_refuse_without_touching_storage() {
         let mut events = [LEGACY; N];
