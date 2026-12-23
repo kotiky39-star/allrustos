@@ -13,7 +13,7 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
+use fat::{BlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
 
 use crate::arch::pci;
 use crate::memory::{frame, paging};
@@ -415,10 +415,6 @@ pub fn flush() -> bool {
     io_cmd(st, OP_FLUSH, 0, &mut []).is_ok()
 }
 
-/// Cached namespace LBA count; no new admin or I/O request.
-#[cfg(feature = "volume-inventory")]
-pub fn reported_lbas() -> u64 { NVME.lock().as_ref().map_or(0, |st| st.capacity) }
-
 /// Дескриптор диска.
 pub fn disk() -> Option<NvmeDisk> {
     READY.load(Ordering::Relaxed).then_some(NvmeDisk)
@@ -427,17 +423,6 @@ pub fn disk() -> Option<NvmeDisk> {
 /// Диск NVMe — копируемый дескриптор (состояние контроллера глобальное).
 #[derive(Clone, Copy)]
 pub struct NvmeDisk;
-
-impl DurableBlockDevice for NvmeDisk {
-    fn flush_persistent(&mut self) -> Result<()> {
-        if !READY.load(Ordering::Acquire) {
-            return Err(FatError::Io);
-        }
-        let mut guard = NVME.lock();
-        let st = guard.as_mut().ok_or(FatError::Io)?;
-        io_cmd(st, OP_FLUSH, 0, &mut [])
-    }
-}
 
 impl BlockDevice for NvmeDisk {
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<()> {
