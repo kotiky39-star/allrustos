@@ -3,9 +3,9 @@
 #![no_main]
 use userland::{create_window, window_fill, window_text, window_resize, destroy_window,
     println, entry, Args, get_event, sleep_ms, error_text, clipboard_set, clipboard_get,
-    create_new_file, io, theme_color};
+    open, read, write, close, theme_color};
 use userland::text as utf8;
-use userland::open_flags::O_RDONLY;
+use userland::open_flags::{O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC};
 entry!(main);
 
 const REV: u32 = 0x8000_0000;
@@ -13,19 +13,8 @@ const CAP: usize = 2048;
 const TOP_Y: usize = 40; // Высота заголовка window::TITLE_H, он рисуется поверх клиентской области.
 const LINE_H: usize = 16;
 const PAD_X: usize = 8;
-// Create-only accepts a byte count and publishes no descriptor; it is not a barrier.
+// write + close confirm acceptance, not a successful device barrier.
 const WRITTEN_UNCONFIRMED: &[u8] = b"written; flush unconfirmed";
-const SAVE_EXISTS: &[u8] = b"name exists; pick new";
-const SAVE_FULL: &[u8] = b"disk full";
-const SAVE_FULL_PARTIAL: &[u8] = b"disk full; partial file";
-const SAVE_UNCERTAIN: &[u8] = b"check new file; may be incomplete";
-const SAVE_MISSING: &[u8] = b"safe save unavailable";
-const SAVE_FOLDER: &[u8] = b"folder not found";
-const SAVE_PATH: &[u8] = b"use a name or absolute path";
-const SAVE_BUSY: &[u8] = b"filesystem busy";
-const SAVE_NAME_LONG: &[u8] = b"name too long; not saved";
-const SAVE_NAME_EMPTY: &[u8] = b"enter a filename";
-const SAVE_FAILED: &[u8] = b"save failed";
 /// F2: гьютер с нумерацией строк; текст правее разделителя.
 const GUT_W: usize = 24;
 const TEXT_X: usize = 36;
@@ -184,14 +173,10 @@ fn name_str() -> &'static str {
     unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(NAME) as *const u8,
         *core::ptr::addr_of!(NAME_LEN))).unwrap_or("") }
 }
-fn name_push(b: u8) -> bool {
+fn name_push(b: u8) {
     // SAFETY: один поток; запись в NAME[n] выполняется только после проверки n < NAMEL.
     unsafe { let n = *core::ptr::addr_of!(NAME_LEN);
-        if n == NAMEL { return false; }
-        *(core::ptr::addr_of_mut!(NAME) as *mut u8).add(n) = b;
-        *core::ptr::addr_of_mut!(NAME_LEN) = n + 1;
-    }
-    true
+        if n < NAMEL { *(core::ptr::addr_of_mut!(NAME) as *mut u8).add(n) = b; *core::ptr::addr_of_mut!(NAME_LEN) = n + 1; } }
 }
 // SAFETY: один поток; NAME_LEN — Copy-статик, уменьшаем только при n > 0 (указатель не образуется).
 fn name_pop() { unsafe { let n = *core::ptr::addr_of!(NAME_LEN); if n > 0 { *core::ptr::addr_of_mut!(NAME_LEN) = n - 1; } } }
@@ -203,73 +188,36 @@ fn build_path(out: &mut [u8]) -> usize {
     for &b in nm { if n < out.len() { out[n] = b; n += 1; } }
     n
 }
-fn save_error(err: abi::sys::create_new_file::Error) -> &'static [u8] {
-    use userland::errno::*;
-    if err.new_name_may_exist {
-        return if err.cause == ENOSPC { SAVE_FULL_PARTIAL } else { SAVE_UNCERTAIN };
+fn do_save(smoke_save: bool) {
+    let mut path = [0u8; 200]; let pn = build_path(&mut path);
+    let p = core::str::from_utf8(&path[..pn]).unwrap_or("");
+    let fd = open(p, O_WRONLY | O_CREAT | O_TRUNC);
+    if fd < 0 {
+        set_msg(b"save failed");
+        if smoke_save { println!("notes: smoke save failed (open)"); }
+        return;
     }
-    match err.cause {
-        EEXIST => SAVE_EXISTS,
-        ENOSPC => SAVE_FULL,
-        ENOSYS => SAVE_MISSING,
-        ENOENT => SAVE_FOLDER,
-        ENOTDIR | EINVAL | EPERM => SAVE_PATH,
-        EBUSY => SAVE_BUSY,
-        ENAMETOOLONG => SAVE_NAME_LONG,
-        _ => SAVE_FAILED,
+    let n = len();
+    // SAFETY: bp() — начало статического BUF[CAP], n = len() и set_len никогда не пишет > CAP.
+    let slice = unsafe { core::slice::from_raw_parts(bp(), n) };
+    let written = write(fd as u64, slice);
+    let closed = close(fd as u64);
+    if written != n as i64 || closed != 0 {
+        set_msg(b"save failed");
+        if smoke_save { println!("notes: smoke save failed (write/close)"); }
+        return;
     }
-}
-
-fn do_save(smoke_save: bool, excess: usize) {
-    // Refuse the whole edit rather than creating a silently truncated name.
-    let outcome = if excess != 0 {
-        Err(SAVE_NAME_LONG)
-    } else if name_str().is_empty() {
-        Err(SAVE_NAME_EMPTY)
-    } else {
-        let mut path = [0u8; 200];
-        let pn = build_path(&mut path);
-        match core::str::from_utf8(&path[..pn]) {
-            Ok(p) => match create_new_file(p, bytes()) {
-                Ok(n) if n == len() => Ok(n),
-                Ok(_) => Err(SAVE_UNCERTAIN),
-                Err(err) => Err(save_error(err)),
-            },
-            Err(_) => Err(SAVE_PATH),
-        }
-    };
-    match outcome {
-        Ok(n) => {
-            set_msg(WRITTEN_UNCONFIRMED);
-            if smoke_save { println!("notes: smoke save complete ({} bytes)", n); }
-        }
-        Err(msg) => {
-            set_msg(msg);
-            if smoke_save {
-                println!("notes: smoke save failed ({})", core::str::from_utf8(msg).unwrap_or("save failed"));
-            }
-        }
-    }
+    set_msg(WRITTEN_UNCONFIRMED);
+    if smoke_save { println!("notes: smoke save complete ({} bytes)", n); }
 }
 fn load_file(p: &str) {
-    let mut file = match io::File::open(p, O_RDONLY) {
-        Ok(f) => f,
-        Err(_) => { set_msg(b"open failed"); return; }
-    };
-    let mut incoming = [0u8; CAP];
-    let loaded = file.read_bounded(&mut incoming);
-    let closed = file.close();
-    let n = match loaded {
-        Ok(n) => n,
-        Err(io::Error::Os(userland::errno::EFBIG)) => { set_msg(b"file too large"); return; }
-        Err(_) => { set_msg(b"read failed"); return; }
-    };
-    if closed.is_err() { set_msg(b"close failed"); return; }
-    // SAFETY: n <= CAP checked by read_bounded, `incoming` is separate stack
-    // memory, and the single Notes thread owns the document buffer.
-    unsafe { core::ptr::copy_nonoverlapping(incoming.as_ptr(), bp(), n); }
-    set_len(n);
-    set_pos(0); set_top(0); clear_sel(); set_drag(false); set_anchor(0);
+    let fd = open(p, O_RDONLY);
+    if fd < 0 { set_msg(b"open failed"); return; }
+    // SAFETY: bp() — начало статического BUF[CAP], CAP = 2048 — размер всего статического буфера.
+    let buf = unsafe { core::slice::from_raw_parts_mut(bp(), CAP) };
+    let n = read(fd as u64, buf); close(fd as u64);
+    if n < 0 { set_msg(b"read failed"); return; }
+    set_len(n as usize); set_pos(0); set_top(0); clear_sel();
     set_msg(b"opened");
 }
 fn do_open() {
@@ -389,17 +337,11 @@ fn draw_status_line(win: u64, w: usize, by: usize, cr: usize, caret_col: usize, 
     k += utoa(caret_col + 1, &mut lb[k..]);
     let lx = w.saturating_sub(k * 8 + 16);
     let status = msg_str().as_bytes();
-    let compact: Option<&[u8]> = if status == WRITTEN_UNCONFIRMED { Some(b"sync?") }
-        else if status == SAVE_UNCERTAIN || status == SAVE_FULL_PARTIAL { Some(b"check file") }
-        else if status == SAVE_EXISTS { Some(b"exists") }
-        else if status == SAVE_NAME_LONG || status == SAVE_NAME_EMPTY || status == SAVE_PATH { Some(b"name?") }
-        else if status == SAVE_MISSING || status == SAVE_FOLDER || status == SAVE_BUSY { Some(b"not saved") }
-        else { None };
-    if let Some(short) = compact {
+    if status == WRITTEN_UNCONFIRMED {
         let cols = lx.saturating_sub(PAD_X + 8) / 8;
         let label: &[u8] = if cols >= status.len() { status }
-            else if status == WRITTEN_UNCONFIRMED && cols >= b"sync unknown".len() { b"sync unknown" }
-            else if cols >= short.len() { short }
+            else if cols >= b"sync unknown".len() { b"sync unknown" }
+            else if cols >= b"sync?".len() { b"sync?" }
             else { b"" };
         if !label.is_empty() {
             window_text(win, PAD_X as u32, by as u32, label, dim);
@@ -419,7 +361,6 @@ fn main(args: Args) -> i32 {
     if let Some(p) = args.get(1).filter(|_| !smoke_save) { load_file(p); }
     redraw(win, true);
     println!("notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits");
-    let mut excess_save_name = 0usize;
     loop {
         let ev = get_event(win);
         if (ev as i64) < 0 { break; }
@@ -483,20 +424,13 @@ fn main(args: Args) -> i32 {
                 // SAFETY: один поток; MODE = 0 (обычный режим) — единственное значение besides 1/2.
                 if c == 27 { unsafe { *core::ptr::addr_of_mut!(MODE) = 0; } redraw(win, true); continue; }
                 if c == 13 {
-                    if mode == 1 { do_save(smoke_save, excess_save_name); } else { do_open(); }
+                    if mode == 1 { do_save(smoke_save); } else { do_open(); }
                     // SAFETY: один поток; выход из диалога — MODE = 0, других читателей нет.
                     unsafe { *core::ptr::addr_of_mut!(MODE) = 0; }
                     redraw(win, true); continue;
                 }
-                if c == 8 {
-                    if mode == 1 && excess_save_name != 0 { excess_save_name -= 1; }
-                    else { name_pop(); }
-                    redraw(win, true); continue;
-                }
-                if (0x20..0x7F).contains(&c) {
-                    if !name_push(c) && mode == 1 { excess_save_name = excess_save_name.saturating_add(1); }
-                    redraw(win, true); continue;
-                }
+                if c == 8 { name_pop(); redraw(win, true); continue; }
+                if (0x20..0x7F).contains(&c) { name_push(c); redraw(win, true); continue; }
                 continue;
             }
             if c == 27 { break; }
@@ -525,7 +459,6 @@ fn main(args: Args) -> i32 {
             if ctrl && c == 19 {
                 // SAFETY: один поток; MODE = 1 — переход в диалог «save as», конкурентов нет.
                 unsafe { *core::ptr::addr_of_mut!(MODE) = 1; }
-                excess_save_name = 0;
                 name_clear(); redraw(win, true);
                 if smoke_save { println!("notes: smoke save dialog ready"); }
                 continue;

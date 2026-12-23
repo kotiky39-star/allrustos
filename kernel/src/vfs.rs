@@ -8,7 +8,6 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
-pub(crate) mod create_new;
 mod root_volume;
 
 pub use root_volume::CloseError as ShutdownError;

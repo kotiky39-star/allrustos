@@ -96,6 +96,5 @@ fn distinct_merged_syscall_slots() {
     assert_eq!(abi::sys::SYS_RECV, 57);
     assert_eq!(abi::sys::SYS_ALARM, 58);
     assert_eq!(abi::sys::SYS_GETENV, 59);
-    assert_eq!(abi::sys::SYS_CREATE_NEW_FILE, 60);
-    assert_eq!(abi::sys::SYSCALL_COUNT, 61);
+    assert_eq!(abi::sys::SYSCALL_COUNT, 60);
 }
