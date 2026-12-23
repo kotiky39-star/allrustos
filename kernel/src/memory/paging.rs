@@ -693,3 +693,42 @@ impl Drop for AddressSpace {
         frame::free(self.pml4);
     }
 }
+
+/// Проверяет существующее загрузочное отображение UC для ядра, не переназначая страницы.
+#[cfg(feature="wp87-exact")]
+pub(crate) fn boot_uc_hhdm_window(phys: u64, len: u64) -> Option<u64> {
+    let last = phys.checked_add(len.checked_sub(1)?)?;
+    let pml4 = kernel_pml4();
+    if pml4 == 0 || cpu::read_cr3() & ADDR_MASK != pml4
+        || last >= crate::boot_info().hhdm_size || phys / SIZE_2M != last / SIZE_2M
+    {
+        return None;
+    }
+    let safe_type = super::memory_map(crate::boot_info()).all(|d| {
+        let Some(end) = d.number_of_pages.checked_mul(PAGE_SIZE)
+            .and_then(|size| d.physical_start.checked_add(size)) else { return false };
+        if d.physical_start > last || end <= phys { return true; }
+        // Перекрытия с описанными диапазонами допустимы только для явного MMIO,
+        // но не для RAM или неизвестного резерва. Для фиксированного блока ПК допустим пробел.
+        d.ty == efi_memory_type::MMIO
+    });
+    let virt = HHDM_BASE.checked_add(phys)?;
+    if !safe_type { return None; }
+    let pml4e = read_entry(pml4, (virt >> 39) & 0x1ff);
+    if pml4e & (PRESENT|WRITABLE) != PRESENT|WRITABLE { return None; }
+    let pdpte = read_entry(pml4e & ADDR_MASK, (virt >> 30) & 0x1ff);
+    if pdpte & (PRESENT|WRITABLE) != PRESENT|WRITABLE || pdpte & HUGE != 0 { return None; }
+    let leaf = read_entry(pdpte & ADDR_MASK, (virt >> 21) & 0x1ff);
+    let required = PRESENT | WRITABLE | HUGE | NO_CACHE | WRITE_THROUGH;
+    const HUGE_PAT: u64 = 1 << 12;
+    if leaf & (required | USER | HUGE_PAT) != required
+        || (leaf & ADDR_MASK & !(SIZE_2M - 1)) + (virt & (SIZE_2M - 1)) != phys
+        || cpu::cpuid(1, 0).edx & (1 << 16) == 0
+    {
+        return None;
+    }
+    // SAFETY: CPUID.1 EDX[16] подтвердил наличие IA32_PAT; MSR только читаем.
+    let pat = unsafe { cpu::rdmsr(0x277) };
+    // Стандартный селектор PAT 3 (PAT=0, PCD=PWT=1) должен задавать именно строгий UC.
+    ((pat >> 24) & 0xff == 0).then_some(virt)
+}

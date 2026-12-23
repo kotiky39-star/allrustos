@@ -36,7 +36,7 @@ fn main(args: Args) -> i32 {
         return 1;
     }
     if args.get(1) == Some("after-exec") {
-        if args.get(2).and_then(|s| s.parse::<i64>().ok()) != Some(userland::getpid())
+        if args.decimal_u64(2) != Ok(userland::getpid() as u64)
             || userland::notify("ABI: ALL OK") != 0
         {
             println!("ABI: FAIL (pid/notify)");
@@ -51,17 +51,22 @@ fn main(args: Args) -> i32 {
     print_args(args);
 
     // Файл с диска через open/read/close.
-    let fd = userland::open("/hello.txt", userland::open_flags::O_RDONLY);
-    if fd < 0 {
-        println!("  open(/hello.txt) failed: {}", userland::error_text(fd));
-    } else {
-        let mut buf = [0u8; 256];
-        let n = userland::read(fd as u64, &mut buf);
-        if n > 0 {
-            let text = core::str::from_utf8(&buf[..n as usize]).unwrap_or("<binary>");
-            println!("  /hello.txt ({} bytes): {}", n, text.trim_end());
+    match userland::io::File::open("/hello.txt", userland::open_flags::O_RDONLY) {
+        Ok(mut file) => {
+            let mut buf = [0; 256];
+            match file.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    let text = core::str::from_utf8(&buf[..n]).unwrap_or("<binary>");
+                    println!("  /hello.txt ({} bytes): {}", n, text.trim_end());
+                }
+                Err(error) => println!("  read(/hello.txt) failed: {}", error),
+            }
+            if let Err(error) = file.close() {
+                println!("  close(/hello.txt) failed: {}", error);
+            }
         }
-        userland::close(fd as u64);
+        Err(error) => println!("  open(/hello.txt) failed: {}", error),
     }
 
     // TLS: база FS указывает на собственный блок процесса.

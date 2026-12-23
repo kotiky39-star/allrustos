@@ -9,46 +9,60 @@ use crate::arch::{ap_trampoline as tr, cpu, percpu};
 use crate::interrupts::{apic, pit};
 use crate::memory::paging;
 use crate::memory::kstack::KernelStack;
-static ONLINE: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
+const CPU_SLOTS: usize = percpu::CPU_SLOTS;
+use abi::ap_admission::{self, ADMITTED, ARMED, EMPTY, EXPIRED, FAILED, STARTING};
+static BOOT_STATE: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(EMPTY) }; CPU_SLOTS];
 static AP_COUNT: AtomicU32 = AtomicU32::new(0);
-/// Самопроверка per-CPU таблиц AP: TR и limit IDT, прочитанные на AP.
-static AP_TR: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-static AP_IDTLIM: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-/// WP1.1f-a: AP подтверждает, что percpu::current() указывает на его слот.
-static AP_GS: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-/// WP1.1f-b: AP поднял LAPIC и готов принимать IPI (shootdown).
-static AP_IRQ: [AtomicU32; 32] = [const { AtomicU32::new(0) }; 32];
-pub fn online_cpus() -> u32 { 1 + AP_COUNT.load(Ordering::Relaxed) }
+/// Self-test state and scheduler eligibility are indexed by logical slot.
+static AP_TR: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(0) }; CPU_SLOTS];
+static AP_IDTLIM: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(0) }; CPU_SLOTS];
 
-/// WP8.4: APIC ID процессоров с готовым LAPIC (BSP первым).
-/// AP, не дошедшие до включения прерываний, не получают внешние IRQ.
-pub fn apic_ids(out: &mut [u32; 32]) -> usize {
-    let bsp = BSP_ID.load(Ordering::Relaxed);
-    out[0] = bsp;
+pub fn online_cpus() -> u32 { 1 + AP_COUNT.load(Ordering::Acquire) }
+
+/// Hardware destinations for IOAPIC/MSI; BSP first. Never return slot as ID.
+pub fn apic_ids(out: &mut [u32; CPU_SLOTS]) -> usize {
+    out[0] = BSP_ID.load(Ordering::Relaxed);
     let mut n = 1;
-    for (id, on) in ONLINE.iter().enumerate() {
-        if on.load(Ordering::Acquire) == 1 && id as u32 != bsp
-            && is_ap_irq_ready(id as u32) && n < out.len()
-        {
-            out[n] = id as u32;
+    for slot in 1..CPU_SLOTS as u32 {
+        if is_ap_irq_ready(slot) && let Some(id) = percpu::apic_for_slot(slot) {
+            out[n] = id;
             n += 1;
         }
     }
     n
 }
 
-/// WP1.1f-b: AP включил LAPIC — IPI до него доходит.
-pub fn is_ap_irq_ready(id: u32) -> bool {
-    AP_IRQ[(id as usize) & 31].load(Ordering::Acquire) == 1
+/// Only APs which completed all bootstrap gates can accept ordinary IPIs.
+pub fn is_ap_irq_ready(slot: u32) -> bool {
+    slot != 0 && BOOT_STATE.get(slot as usize)
+        .is_some_and(|state| state.load(Ordering::Acquire) == ADMITTED)
+}
+
+const BOOT_DEADLINE_TICKS: u64 = 50;
+const BOOT_SPINS: u64 = 50_000_000;
+fn wait_boot(mut ready: impl FnMut() -> bool) -> bool {
+    let before = crate::time::ticks();
+    for _ in 0..BOOT_SPINS {
+        if ready() { return true; }
+        if crate::time::ticks().wrapping_sub(before) >= BOOT_DEADLINE_TICKS { return false; }
+        core::hint::spin_loop();
+    }
+    false
 }
 // SAFETY: `phys` — адрес страницы трамплина из BootInfo (EfiLoaderData),
 // вся физическая память отображена в HHDM; запись 8-байтная, выровненная.
 fn w64(phys: u64, v: u64) { unsafe { core::ptr::write_volatile((HHDM_BASE + phys) as *mut u64, v) }; }
 /// Точка входа AP в long mode (rdi=per-CPU, rsi=флаг online). Не возвращается.
 extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) -> ! {
+    let slot = pc.cpu_id as usize;
+    if slot == 0 || slot >= CPU_SLOTS || online.load(Ordering::Acquire) != STARTING {
+        cpu::halt_forever();
+    }
     // Свои GDT/TSS/IST и IDT этого CPU (до привязки GS: load обнуляет gs).
-    crate::arch::gdt::init_ap(pc.cpu_id);
-    crate::arch::idt::init_ap(pc.cpu_id);
+    if !crate::arch::gdt::init_ap(pc.cpu_id) || !crate::arch::idt::init_ap(pc.cpu_id) {
+        let _ = ap_admission::advance(online, STARTING, FAILED);
+        cpu::halt_forever();
+    }
     // SAFETY: запись MSR_GS_BASE — единственный способ привязать GS к своему
     // per-CPU-блоку до того, как станут доступны помощники; `pc` живёт 'static,
     // прерывания на AP ещё не включены.
@@ -67,43 +81,102 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
     // в trap_dispatch — тогда остаёмся в cli;hlt и сообщаем BSP.
     let gs_ok = percpu::current() as *const percpu::PerCpu as u64
         == pc as *const percpu::PerCpu as u64;
-    AP_GS[(pc.cpu_id as usize) & 31].store(u32::from(gs_ok), Ordering::Relaxed);
     // LAPIC этого CPU; LINT0/LINT1 маскируются (ExtINT только на BSP).
-    let apic_ok = apic::enable_ap();
+    let apic_ok = gs_ok && apic::enable_ap(pc.cpu_id);
     let tr = crate::arch::gdt::current_tr();
     let lim = crate::arch::idt::current_idtr_limit();
-    AP_TR[(pc.cpu_id as usize) & 31].store(u32::from(tr), Ordering::Relaxed);
-    AP_IDTLIM[(pc.cpu_id as usize) & 31].store(u32::from(lim), Ordering::Relaxed);
-    online.store(1, Ordering::Release);
-    if apic_ok && gs_ok {
-        // WP1.1f-d: AP исполняет задачи. Регистрируем собственную idle-задачу
-        // (контекст = этот трамплинный стек; свой стек задачи не нужен — как у
-        // BSP idle). Свой периодический таймер вытесняет задачи AP, но НЕ трогает
-        // системный TICKS (источник uptime — BSP).
-        let _ = crate::scheduler::register_ap_idle(pc.cpu_id);
-        crate::interrupts::apic::start_timer_ap();
-        AP_IRQ[(pc.cpu_id as usize) & 31].store(1, Ordering::Release);
-        loop {
-            crate::scheduler::schedule();
-            cpu::enable_and_hlt();
+    AP_TR[slot].store(u32::from(tr), Ordering::Relaxed);
+    AP_IDTLIM[slot].store(u32::from(lim), Ordering::Relaxed);
+    let identity_ok = apic_ok && apic::id() == pc.apic_id();
+    if !gs_ok || !identity_ok || tr != crate::arch::gdt::TSS_SELECTOR || lim != 4095
+        || crate::scheduler::register_ap_idle(pc.cpu_id).is_err()
+    {
+        let _ = ap_admission::advance(online, STARTING, FAILED);
+        cpu::halt_forever();
+    }
+    if !apic::start_timer_ap() {
+        let _ = ap_admission::advance(online, STARTING, FAILED);
+        cpu::halt_forever();
+    }
+    // Safe ISR/pinned stack installed, but not a scheduling destination.
+    if !ap_admission::advance(online, STARTING, ARMED) { cpu::halt_forever(); }
+    loop {
+        match online.load(Ordering::Acquire) {
+            ADMITTED => break,
+            ARMED => cpu::enable_and_hlt(),
+            _ => cpu::halt_forever(),
         }
-    } else {
-        loop { cpu::disable_interrupts(); cpu::hlt(); }
+    }
+    #[cfg(feature="wp87-exact")]
+    crate::time::precise::ap_fence();
+    loop {
+        crate::scheduler::schedule();
+        cpu::enable_and_hlt();
     }
 }
 /// Готовит трамплин и временные таблицы, шлёт INIT-SIPI-SIPI, ждёт online.
 pub fn init() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::fenced() {
+        crate::time::precise::release();
+        return;
+    }
+    admit();
+}
+
+/// Транзакция могла допустить простаивающие CPU до создания служб.
+pub(crate) fn admit() {
     let Some(info) = crate::acpi::info() else { return };
-    let bsp = apic::id();
+    let Some(bsp) = apic::nmi_hardware_id() else {
+        crate::log_warn!("SMP: LAPIC identity unavailable");
+        crate::log_ok!("SMP: {} CPUs online", online_cpus());
+        return;
+    };
     BSP_ID.store(bsp, Ordering::Relaxed);
+    percpu::record_bsp_apic(bsp);
+    // ISA/MSI paths have no interrupt remapping yet. Do not start a system
+    // whose BSP cannot be addressed as the existing external IRQ owner.
+    if bsp >= 255 {
+        crate::log_warn!("SMP: BSP APIC {} cannot own unremapped external IRQs", bsp);
+        crate::log_ok!("SMP: {} CPUs online", online_cpus());
+        return;
+    }
+    let plan = info.cpus.plan(bsp, CPU_SLOTS, apic::accepts_destination);
+    let Some((&starting_bsp, apic_ids)) = plan.as_slice().split_first() else { return; };
+    debug_assert_eq!(starting_bsp, bsp);
+    if info.cpus.truncated || plan.truncated {
+        crate::log_warn!("SMP: MADT inventory or admission cap limits planned logical CPUs");
+    }
+    let planned = apic_ids.len();
+
+    // Map all AP stacks before sending any AP an INIT. No rollback of an
+    // in-use stack and no quadratic shootdown traffic from these mappings.
+    let mut stacks = Vec::new();
+    if stacks.try_reserve_exact(planned).is_err() {
+        crate::log_warn!("SMP: cannot reserve AP stack directory");
+        crate::log_ok!("SMP: {} CPUs online", online_cpus());
+        return;
+    }
+    for _ in 0..planned {
+        let Some(stack) = KernelStack::new() else {
+            crate::log_warn!("SMP: cannot allocate all guarded AP stacks");
+            crate::log_ok!("SMP: {} CPUs online", online_cpus());
+            return;
+        };
+        stacks.push(stack);
+    }
+    if let Err(reason) = crate::arch::ap_tables::prepare_ap_tables(planned) {
+        crate::log_warn!("SMP: private tables unavailable: {}", reason);
+        crate::log_ok!("SMP: {} CPUs online", online_cpus());
+        return;
+    }
     let mut launched = 0u32;
-    for i in 0..(info.cpu_count as usize).min(crate::acpi::MAX_CPUS) {
-        let id = info.cpu_ids[i];
-        if id == bsp { continue; }
-        let Some(pc) = percpu::alloc_ap(id) else { continue };
-        let Some(stack) = KernelStack::new() else { continue };
-        let online = &ONLINE[(id as usize) & 31];
-        online.store(0, Ordering::Relaxed);
+    for (i, (stack, &id)) in stacks.into_iter().zip(apic_ids).enumerate() {
+        let slot = (i + 1) as u32;
+        let Some(pc) = percpu::alloc_ap(slot, id) else { break; };
+        let online = &BOOT_STATE[slot as usize];
+        let before = (pc.ipi_received.load(Ordering::Acquire), pc.timer_ap_received.load(Ordering::Acquire));
+        online.store(STARTING, Ordering::Release);
         let kp = paging::kernel_pml4();
         // SAFETY: страницы трамплина выделены загрузчиком (tr::TEMP_*), по 4 КиБ
         // каждая, адрес смещён в HHDM; AP ещё не запущен — конкурентов нет.
@@ -138,54 +211,40 @@ pub fn init() {
         w64(tr::GDT_PHYS + 32, 0x00CF_9200_0000_FFFF);
         w64(tr::GDTR_PHYS, (tr::GDT_PHYS & 0xFFFF_FFFF) << 16 | 0x27);
         core::mem::forget(stack);
-        if !apic::send_init(id) { continue; }
-        pit::start_oneshot(10); let _ = pit::wait_oneshot();
-        let _ = apic::send_sipi(id, tr::BASE);
-        pit::start_oneshot_us(200); let _ = pit::wait_oneshot();
-        let _ = apic::send_sipi(id, tr::BASE);
-        let deadline = crate::time::ticks() + 50;
-        while crate::time::ticks() < deadline {
-            if online.load(Ordering::Acquire) == 1 { break; }
-            core::hint::spin_loop();
+        // Publish uncertainty before any AP may receive INIT/SIPI.
+        STOP_ROSTER.store(ROSTER_STARTING, Ordering::Release);
+        let launched_transport = if apic::send_init(id) {
+            pit::start_oneshot(10);
+            if pit::wait_oneshot() && apic::send_sipi(id, tr::BASE) {
+                pit::start_oneshot_us(200);
+                pit::wait_oneshot() && apic::send_sipi(id, tr::BASE)
+            } else { false }
+        } else { false };
+        let started = launched_transport && wait_boot(|| online.load(Ordering::Acquire) != STARTING)
+            && online.load(Ordering::Acquire) == ARMED;
+        let sent = started && apic::send_ipi(id, crate::interrupts::VECTOR_IPI);
+        let receipt = || (pc.ipi_received.load(Ordering::Acquire), pc.timer_ap_received.load(Ordering::Acquire));
+        let witnessed = sent && wait_boot(|| { let now=receipt(); now.0 != before.0 && now.1 != before.1 });
+        let after = receipt();
+        if !witnessed || !ap_admission::admit(online, sent, before, after) {
+            let _ = ap_admission::advance(online, STARTING, EXPIRED);
+            let _ = ap_admission::advance(online, ARMED, EXPIRED);
+            STOP_ROSTER.store(ROSTER_UNCERTAIN, Ordering::Release);
+            crate::log_warn!("AP {} failed startup proof slot={} phase={} sent={} timer={} ipi={}; not reusing trampoline",
+                id, slot, online.load(Ordering::Acquire), sent, after.1, after.0);
+            break;
         }
-        if online.load(Ordering::Acquire) == 1 {
-            launched += 1;
-            crate::log_ok!("AP {} online (parked)", id);
-            let gs = AP_GS[(id as usize) & 31].load(Ordering::Relaxed);
-            if gs == 1 {
-                crate::log_ok!("AP {} GS/self_ptr OK (per-CPU storage usable from IRQ)", id);
-            } else {
-                crate::log_warn!("AP {} GS/self_ptr BAD - interrupts stay disabled", id);
-            }
-            // WP1.1f-a: доказательство приёма IPI. Счётчик per-CPU, а не
-            // глобальный: глобальный растёт и от self-IPI BSP, поэтому
-            // ничего про AP не доказывает. Замок здесь НЕ удерживается —
-            // ожидание ack под спинлоком было бы deadlock.
-            let before = pc.ipi_received.load(Ordering::Relaxed);
-            if gs == 1 && apic::send_ipi(id, crate::interrupts::VECTOR_IPI) {
-                let deadline = crate::time::ticks() + 50;
-                while crate::time::ticks() < deadline {
-                    if pc.ipi_received.load(Ordering::Relaxed) > before { break; }
-                    core::hint::spin_loop();
-                }
-            }
-            if pc.ipi_received.load(Ordering::Relaxed) > before {
-                crate::log_ok!("AP {} IPI ack OK (LAPIC on, WP/SMEP/PGE set, sti;hlt)", id);
-            } else {
-                crate::log_warn!("AP {} did not ack IPI", id);
-            }
-            let tr = AP_TR[(id as usize) & 31].load(Ordering::Relaxed);
-            let lim = AP_IDTLIM[(id as usize) & 31].load(Ordering::Relaxed);
-            if tr == u32::from(crate::arch::gdt::TSS_SELECTOR) && lim == 4095 {
-                crate::log_ok!("AP {} per-CPU tables OK (TR={:#x}, IDT limit {})", id, tr, lim);
-            } else {
-                crate::log_warn!("AP {} tables mismatch TR={:#x} IDT limit {}", id, tr, lim);
-            }
-        } else {
-            crate::log_warn!("AP {} failed to start", id);
-        }
+        launched += 1;
+        AP_COUNT.store(launched, Ordering::Release);
+        crate::log_ok!("AP {} online (parked)", id);
+        crate::log_ok!("AP {} GS/self_ptr OK (per-CPU storage usable from IRQ)", id);
+        crate::log_ok!("AP {} IPI ack OK (LAPIC on, WP/SMEP/PGE set, sti;hlt)", id);
+        crate::log_ok!("AP {} per-CPU tables OK (TR={:#x}, IDT limit {})", id,
+            AP_TR[slot as usize].load(Ordering::Relaxed), AP_IDTLIM[slot as usize].load(Ordering::Relaxed));
+        crate::serial_println!("[WP86 ADMIT slot={} apic={} timer={} ipi={}]", slot, id,
+            after.1.wrapping_sub(before.1), after.0.wrapping_sub(before.0));
     }
-    AP_COUNT.store(launched, Ordering::Relaxed);
+    let _ = STOP_ROSTER.compare_exchange(ROSTER_STARTING, ROSTER_SEALED, Ordering::AcqRel, Ordering::Acquire);
     crate::log_ok!("SMP: {} CPUs online", online_cpus());
 }
 
@@ -193,8 +252,21 @@ pub fn init() {
 /// WP1.1f-d: пнуть ОДИН конкретный CPU (адресно) на перепланирование.
 /// В отличие от [`reschedule_others`] не зависит от контекста: шлётся тому,
 /// чья задача разбужена (см. `scheduler::wake_task`).
-pub fn reschedule_cpu(id: u32) {
-    if id != apic::id() && is_ap_irq_ready(id) {
+pub fn reschedule_cpu(slot: u32) {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() {
+        let pc = percpu::current();
+        if slot==pc.cpu_id {
+            pc.need_resched.store(true,Ordering::Relaxed);
+        } else if slot==0 || is_ap_irq_ready(slot) {
+            let Some(dest)=percpu::apic_for_slot(slot) else{panic!("missing timer owner")};
+            if !apic::send_ipi(dest,crate::interrupts::VECTOR_RESCHED){
+                panic!("lost tickless reschedule IPI");
+            }
+        }
+        return;
+    }
+    if is_ap_irq_ready(slot) && let Some(id) = percpu::apic_for_slot(slot) && id != apic::id() {
         let _ = apic::send_ipi(id, crate::interrupts::VECTOR_RESCHED);
     }
 }
@@ -207,25 +279,26 @@ pub fn reschedule_cpu(id: u32) {
 /// AP пока не исполняет задач (guard в scheduler::on_trap_exit) — это
 /// инфраструктура для 1.1f-d, а не работающий SMP-планировщик.
 pub fn reschedule_others() {
-    let bsp = apic::id();
-    for id in 0..32u32 {
-        if id != bsp && is_ap_irq_ready(id) {
-            let _ = apic::send_ipi(id, crate::interrupts::VECTOR_RESCHED);
-        }
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() && percpu::current().cpu_id!=0 {reschedule_cpu(0);}
+    for slot in 1..CPU_SLOTS as u32 {
+        #[cfg(feature="wp87-exact")]
+        if crate::time::precise::active() && slot==percpu::current().cpu_id {continue;}
+        reschedule_cpu(slot);
     }
 }
 
 /// WP1.1f-c: доказательство доставки reschedule-IPI на прикладной CPU.
 /// Ожидание идёт БЕЗ удержания замков (вызывается из main до старта задач).
 pub fn self_test_resched() -> bool {
-    let bsp = apic::id();
-    let Some(id) = (0..32u32).find(|&i| i != bsp && is_ap_irq_ready(i)) else { return false };
-    let before = crate::interrupts::resched_seen(id);
+    let Some(slot) = (1..CPU_SLOTS as u32).find(|&slot| is_ap_irq_ready(slot)) else { return false };
+    let Some(id) = percpu::apic_for_slot(slot) else { return false };
+    let before = crate::interrupts::resched_seen(slot);
     if !apic::send_ipi(id, crate::interrupts::VECTOR_RESCHED) {
         return false;
     }
     let mut spins = 0u64;
-    while crate::interrupts::resched_seen(id) == before {
+    while crate::interrupts::resched_seen(slot) == before {
         core::hint::spin_loop();
         spins += 1;
         if spins >= 50_000_000 {
@@ -245,17 +318,47 @@ pub fn self_test_resched() -> bool {
 // не держит замков, а CPU в критической секции SpinLock (IF=0) войдёт в
 // обработчик сразу после неё.
 
-/// APIC ID BSP (stop_machine с AP должен остановить и BSP).
+/// По построению CPU_MAP слот BSP равен нулю.
+const BSP_SLOT: u32 = 0;
+const ROSTER_BSP_ONLY: u32 = 0;
+const ROSTER_STARTING: u32 = 1;
+const ROSTER_SEALED: u32 = 2;
+const ROSTER_UNCERTAIN: u32 = 3;
+static STOP_ROSTER: AtomicU32 = AtomicU32::new(ROSTER_BSP_ONLY);
 static BSP_ID: AtomicU32 = AtomicU32::new(0);
+
+/// Acquire the published admission state before reading the destination.
+fn stop_destination(slot: u32) -> Option<u32> {
+    if slot as usize >= CPU_SLOTS || (slot != BSP_SLOT && !is_ap_irq_ready(slot)) { return None; }
+    percpu::apic_for_slot(slot)
+}
+
+/// NMI may interrupt swapgs or AP boot: never dereference GS in this path.
+fn slot_for_hw(id: u32) -> Option<u32> {
+    let mut result = None;
+    for slot in 0..CPU_SLOTS as u32 {
+        if stop_destination(slot) == Some(id) {
+            if result.is_some() { return None; } // never guess between owners
+            result = Some(slot);
+        }
+    }
+    result
+}
+
+fn online_slots() -> abi::cpuset::CpuSet {
+    let mut ready = abi::cpuset::CpuSet::BSP;
+    for s in 1..CPU_SLOTS as u32 {
+        if is_ap_irq_ready(s) { ready.insert(s).expect("configured logical slot"); }
+    }
+    ready
+}
+const _: () = assert!(CPU_SLOTS <= abi::cpuset::CAPACITY);
 static STOP_ACTIVE: AtomicBool = AtomicBool::new(false);
-static STOP_GEN: AtomicU64 = AtomicU64::new(0);
-static STOP_RELEASED: AtomicU64 = AtomicU64::new(0);
-static STOP_ARRIVED: AtomicU32 = AtomicU32::new(0);
-static STOP_DONE: AtomicU32 = AtomicU32::new(0);
+static STOP: abi::ordinary_stop::OrdinaryStop = abi::ordinary_stop::OrdinaryStop::new();
 /// Адрес `fn() -> u64`, которую каждый CPU выполняет после сериализации (0 — нет).
 static STOP_PROBE: AtomicU64 = AtomicU64::new(0);
-static STOP_RIP: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-static STOP_VAL: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static STOP_RIP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+static STOP_VAL: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
 /// Бюджет ожидания инициатора (не тики: IF=0).
 const STOP_SPINS: u64 = 200_000_000;
 
@@ -267,16 +370,10 @@ pub struct StoppedCpu {
     pub probe: u64,
 }
 
-/// Цели текущей остановки (битовая маска APIC ID).
-static STOP_TARGETS: AtomicU32 = AtomicU32::new(0);
-
-/// Внутри действия stop_machine: прерван ли какой-либо остановленный CPU на
-/// адресе из [start, end)? (Где CPU стоит — граница инструкции; проверка
-/// согласованности перед заменой кода.)
+/// Адреса только CPU, подтвердивших текущую остановку.
 pub fn stopped_inside(start: u64, end: u64) -> bool {
-    let targets = STOP_TARGETS.load(Ordering::Acquire);
-    (0..32usize).filter(|&id| targets & (1 << id) != 0).any(|id| {
-        let rip = STOP_RIP[id].load(Ordering::Acquire);
+    online_slots().iter().filter(|&id| STOP.parked(id)).any(|id| {
+        let rip = STOP_RIP[id as usize].load(Ordering::Acquire);
         rip >= start && rip < end
     })
 }
@@ -292,78 +389,64 @@ pub struct StopReport {
 /// Обработчик VECTOR_STOP: прибыть, ждать разрешения, сериализоваться,
 /// выполнить probe. Без замков и печати; IF=0 (interrupt gate).
 pub fn on_stop_ipi(frame: &TrapFrame) {
-    let me = (apic::id() as usize) & 31;
+    let me = percpu::current().cpu_id as usize;
     // Отдельный терминальный запрос не участвует в протоколе livepatch.
-    let bit = 1u32 << me;
-    if CRASH_TARGETS.load(Ordering::Acquire) & bit != 0 {
+    if CRASH.contains(me as u32) {
         apic::eoi();
-        if CRASH_SAMPLE.load(Ordering::Relaxed) == bit {
-            // Исключительно после начала паники; замков и незаконченного I/O здесь нет:
-            // обычный IPI был принят с IF=1. Дальше ждём NMI с IF=0.
-            CRASH_ENTERED.store(bit, Ordering::Release);
-            loop { core::hint::spin_loop(); }
+        match CRASH.cooperative(me as u32) {
+            abi::terminal_stop::Cooperative::ParkForSample => loop { core::hint::spin_loop(); },
+            abi::terminal_stop::Cooperative::Halt => cpu::halt_forever(),
+            abi::terminal_stop::Cooperative::Unrelated => return,
         }
-        CRASH_ACK.fetch_or(bit, Ordering::Release);
-        cpu::halt_forever();
     }
-    let generation = STOP_GEN.load(Ordering::Acquire);
+    let Some(ticket) = STOP.claim(me as u32) else {
+        apic::eoi();
+        return;
+    };
     STOP_RIP[me].store(frame.rip, Ordering::Relaxed);
-    STOP_ARRIVED.fetch_add(1, Ordering::AcqRel);
-    // Бюджет с запасом (x10): если инициатор погиб, CPU не зависнет навсегда.
-    let mut spins = 0u64;
-    while STOP_RELEASED.load(Ordering::Acquire) < generation && spins < STOP_SPINS * 10 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
+    assert!(STOP.park(me as u32, ticket));
+    // No local watchdog may release a parked peer while the action is live.
+    while !STOP.may_leave(ticket) { core::hint::spin_loop(); }
     cpu::serialize();
     let probe = STOP_PROBE.load(Ordering::Acquire);
-    if probe != 0 {
+    if STOP.committed(ticket) && probe != 0 {
         // SAFETY: адрес положен stop_machine из `fn() -> u64`.
         let f = unsafe { core::mem::transmute::<usize, fn() -> u64>(probe as usize) };
         STOP_VAL[me].store(f(), Ordering::Relaxed);
     }
-    STOP_DONE.fetch_add(1, Ordering::Release);
     apic::eoi();
+    assert!(STOP.departed(me as u32, ticket));
 }
 
 /// Останавливает все остальные CPU, выполняет `f`, отпускает их; затем каждый
 /// CPU (и инициатор) выполняет `probe` — доказательство, что все видят результат.
 pub fn stop_machine<R>(probe: Option<fn() -> u64>, f: impl FnOnce() -> R) -> Result<(R, StopReport), &'static str> {
+    if !matches!(STOP_ROSTER.load(Ordering::Acquire), ROSTER_BSP_ONLY | ROSTER_SEALED) {
+        return Err("stop_machine topology is not sealed");
+    }
     if STOP_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return Err("stop_machine is already in progress");
     }
     let irq = cpu::irq_save();
-    let me = apic::id();
-    let bsp = BSP_ID.load(Ordering::Relaxed);
-    // Битовая маска, не Vec: в окне с IF=0 не трогаем кучу.
-    let targets: u32 = (0..32u32)
-        .filter(|&id| id != me && (id == bsp || is_ap_irq_ready(id)))
-        .fold(0, |mask, id| mask | (1 << id));
-    let generation = STOP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    STOP_TARGETS.store(targets, Ordering::Release);
-    STOP_ARRIVED.store(0, Ordering::Release);
-    STOP_DONE.store(0, Ordering::Release);
-    STOP_PROBE.store(probe.map_or(0, |p| p as usize as u64), Ordering::Release);
-    let mut sent = 0u32;
-    for id in (0..32u32).filter(|id| targets & (1 << id) != 0) {
-        STOP_VAL[id as usize].store(0, Ordering::Relaxed);
-        if apic::send_ipi(id, crate::interrupts::VECTOR_STOP) {
-            sent += 1;
-        }
+    let me = percpu::current().cpu_id;
+    let initiator = apic::id();
+    let mut targets = abi::cpuset::CpuSet::EMPTY;
+    for id in online_slots().iter().filter(|&id| id != me) {
+        targets.insert(id).expect("online logical slot");
     }
-    let wait = |counter: &AtomicU32| {
-        let mut spins = 0u64;
-        while counter.load(Ordering::Acquire) < sent {
-            core::hint::spin_loop();
-            spins += 1;
-            if spins >= STOP_SPINS {
-                return false;
-            }
-        }
-        true
+    STOP_PROBE.store(probe.map_or(0, |p| p as usize as u64), Ordering::Release);
+    let Some(ticket) = STOP.begin(&targets) else {
+        STOP_PROBE.store(0, Ordering::Release);
+        cpu::irq_restore(irq);
+        STOP_ACTIVE.store(false, Ordering::Release);
+        return Err("stop_machine disabled after an unproven delivery or drain");
     };
-    if sent != targets.count_ones() || !wait(&STOP_ARRIVED) {
-        STOP_RELEASED.store(generation, Ordering::Release);
+    let sent_all = targets.iter().all(|id| {
+        STOP_VAL[id as usize].store(0, Ordering::Relaxed);
+        stop_destination(id).is_some_and(|dest| apic::send_ipi(dest, crate::interrupts::VECTOR_STOP))
+    });
+    if !sent_all || !STOP.wait_parked(ticket, &targets, STOP_SPINS) {
+        STOP.poison(ticket);
         STOP_PROBE.store(0, Ordering::Release);
         cpu::irq_restore(irq);
         STOP_ACTIVE.store(false, Ordering::Release);
@@ -371,20 +454,23 @@ pub fn stop_machine<R>(probe: Option<fn() -> u64>, f: impl FnOnce() -> R) -> Res
     }
     let result = f();
     cpu::serialize();
-    STOP_RELEASED.store(generation, Ordering::Release);
-    let all_done = wait(&STOP_DONE);
+    assert!(STOP.release(ticket, &targets));
+    let all_done = STOP.wait_departed_until(ticket, &targets, STOP_SPINS, || true);
+    if !all_done { STOP.poison(ticket); }
     let own_probe = probe.map(|p| p());
     STOP_PROBE.store(0, Ordering::Release);
     cpu::irq_restore(irq);
-    STOP_ACTIVE.store(false, Ordering::Release);
     if !all_done {
+        STOP_ACTIVE.store(false, Ordering::Release);
         return Err("a CPU did not leave the stop point");
     }
-    let stopped = (0..32u32)
-        .filter(|id| targets & (1 << id) != 0)
-        .map(|id| StoppedCpu { apic_id: id, probe: STOP_VAL[id as usize].load(Ordering::Relaxed) })
-        .collect();
-    Ok((result, StopReport { initiator: me, own_probe, stopped }))
+    let stopped = targets.iter().map(|id| StoppedCpu {
+        apic_id: stop_destination(id).expect("ready slot"),
+        probe: STOP_VAL[id as usize].load(Ordering::Relaxed),
+    }).collect();
+    assert!(STOP.finish(ticket, &targets));
+    STOP_ACTIVE.store(false, Ordering::Release);
+    Ok((result, StopReport { initiator, own_probe, stopped }))
 }
 
 // ─── WP3.3: остановка остальных CPU при панике ──────────────────────────────
@@ -392,38 +478,24 @@ pub fn stop_machine<R>(probe: Option<fn() -> u64>, f: impl FnOnce() -> R) -> Res
 // Один владелец, одна терминальная эпоха. Никаких указателей на функции, EOI в
 // NMI, записи кода или возобновления остановленных процессоров.
 static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
-static CRASH_TARGETS: AtomicU32 = AtomicU32::new(0);
-static CRASH_ACK: AtomicU32 = AtomicU32::new(0);
-static CRASH_UNSAFE_IO: AtomicBool = AtomicBool::new(false);
+static CRASH: abi::terminal_stop::TerminalStop = abi::terminal_stop::TerminalStop::new();
 static SAMPLE_ARMED: AtomicBool = AtomicBool::new(false);
-static CRASH_SAMPLE: AtomicU32 = AtomicU32::new(0);
-static CRASH_ENTERED: AtomicU32 = AtomicU32::new(0);
-static SAMPLE_CONFIRMED: AtomicBool = AtomicBool::new(false);
 pub(crate) static EXTERNAL_NMIS: AtomicU64 = AtomicU64::new(0);
 
 /// Команда только взводит пробу. Пока система не начала останавливаться,
 /// ни один CPU не зависает, прерывания не отключаются.
 pub(crate) fn arm_crash_sample() { SAMPLE_ARMED.store(true, Ordering::Release); }
 
-/// Вход NMI с IST: только MMIO LAPIC и атомики, без GS/замков/планировщика.
-/// У NMI нет метки отправителя: запрос определяется по терминальной маске целей.
+/// Вход NMI с IST: только локальный LAPIC и атомики, без GS/замков/планировщика.
+/// У NMI нет метки отправителя. Учитываем только опубликованный слот,
+/// для которого владелец уже начал однократный терминальный fallback.
 pub(crate) fn on_crash_nmi(frame: &TrapFrame) {
-    let targets = CRASH_TARGETS.load(Ordering::Acquire);
-    let bit = if targets == 0 { 0 } else { 1u32.checked_shl(apic::id()).unwrap_or(0) };
-    if targets & bit == 0 {
-        EXTERNAL_NMIS.fetch_add(1, Ordering::Relaxed);
-        return;
+    if CRASH.has_targets() && apic::nmi_hardware_id().and_then(slot_for_hw)
+        .is_some_and(|slot| CRASH.acknowledge_nmi(slot, frame.rflags & (1 << 9) == 0))
+    {
+        cpu::halt_forever();
     }
-    if CRASH_ACK.load(Ordering::Acquire) & bit != 0 { return; }
-    if CRASH_ENTERED.load(Ordering::Acquire) == bit && frame.rflags & (1 << 9) == 0 {
-        SAMPLE_CONFIRMED.store(true, Ordering::Relaxed);
-    } else {
-        // NMI мог прервать команду диска или владельца её очереди. Нельзя
-        // принудительно открыть замок и повторно использовать буферы DMA.
-        CRASH_UNSAFE_IO.store(true, Ordering::Relaxed);
-    }
-    CRASH_ACK.fetch_or(bit, Ordering::Release);
-    cpu::halt_forever();
+    EXTERNAL_NMIS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Доказательство полной остановки перед принудительным освобождением замков.
@@ -434,53 +506,80 @@ pub(crate) struct CrashStop {
     pub observed_masked_sample: bool,
 }
 
+/// No ordinary lock or allocator may be used here: the panic owner
+/// may have been interrupted while holding the serial spinlock.
+fn crash_sample_notice(slot: u32) {
+    let mut message = *b"[WP86 QUIESCE slot=000 if=0]";
+    let start = 19;
+    let mut at = start + 3;
+    let mut n = slot;
+    loop {
+        at -= 1;
+        message[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 { break; }
+    }
+    let count = start + 3 - at;
+    message.copy_within(at.., start);
+    crate::serial::crash_notice(&message[..message.len() - (3 - count)]);
+}
+
 /// Только паника/фатальное исключение, с IF=0. Цели считаются по готовым CPU,
 /// а не по удачным отправкам; при неполном подтверждении замки не вскрываются.
 pub(crate) fn halt_others() -> CrashStop {
     if CRASH_OWNER.swap(true, Ordering::AcqRel) { cpu::halt_forever(); }
-    let me = apic::id();
-    let bsp = BSP_ID.load(Ordering::Relaxed);
-    let targets = (0..32u32)
-        .filter(|&id| id != me && (id == bsp || is_ap_irq_ready(id)))
-        .fold(0u32, |mask, id| mask | (1 << id));
+    // Before the first startup transport no AP can have received SIPI.
+    // Once AP startup has begun, its settled topology is required for I/O
+    // proof. Still try to stop the known peers if the roster is uncertain.
+    let roster = STOP_ROSTER.load(Ordering::Acquire);
+    let early_bsp = roster == ROSTER_BSP_ONLY;
+    let sealed = early_bsp || roster == ROSTER_SEALED;
+    let me = if early_bsp { BSP_SLOT } else {
+        apic::nmi_hardware_id().and_then(slot_for_hw).unwrap_or_else(|| cpu::halt_forever())
+    };
+    let online = online_slots();
+    if !online.contains(me) { cpu::halt_forever(); }
+    let mut targets = abi::cpuset::CpuSet::EMPTY;
+    for id in online.iter().filter(|&id| id != me) {
+        if targets.insert(id).is_none() { cpu::halt_forever(); }
+    }
     let sample = if SAMPLE_ARMED.load(Ordering::Acquire) {
-        let aps = targets & !1u32.checked_shl(bsp).unwrap_or(0);
-        // Если shell мигрировал на единственный AP, доступна только пара с BSP.
-        let peers = if aps != 0 { aps } else { targets };
-        peers & peers.wrapping_neg()
-    } else { 0 };
-    CRASH_SAMPLE.store(sample, Ordering::Relaxed);
-    CRASH_TARGETS.store(targets, Ordering::Release);
-    for id in (0..32).filter(|id| targets & (1 << id) != 0) {
-        let _ = apic::send_ipi(id, crate::interrupts::VECTOR_STOP);
+        targets.iter().filter(|&slot| slot != BSP_SLOT).last().or_else(|| targets.iter().next())
+    } else { None };
+    if !CRASH.publish(&targets, sample) { cpu::halt_forever(); }
+    for id in targets.iter() {
+        let _ = stop_destination(id).is_some_and(|dest| apic::send_ipi(dest, crate::interrupts::VECTOR_STOP));
     }
-    // Для обычных CPU сохраняем кооперативную остановку вне IRQ-off секций.
-    for _ in 0..1_000_000 {
-        let arrived = CRASH_ACK.load(Ordering::Acquire) | CRASH_ENTERED.load(Ordering::Acquire);
-        if arrived == targets { break; }
-        core::hint::spin_loop();
+    let _ = CRASH.wait_reached(&targets, 1_000_000);
+    for id in targets.iter() {
+        if CRASH.arm_nmi(id) {
+            let _ = stop_destination(id).is_some_and(apic::send_crash_nmi);
+        }
     }
-    let pending = targets & !CRASH_ACK.load(Ordering::Acquire);
-    for id in (0..32).filter(|id| pending & (1 << id) != 0) {
-        let _ = apic::send_crash_nmi(id);
-    }
-    for _ in 0..STOP_SPINS {
-        let acknowledged = CRASH_ACK.load(Ordering::Acquire);
-        if acknowledged == targets {
-            if CRASH_UNSAFE_IO.load(Ordering::Relaxed) {
-                // На неизвестной инструкции могли остановиться владельцы не
-                // только диска, но и замков обычного диагностического вывода.
+    if CRASH.wait_terminal(&targets, STOP_SPINS) {
+        match CRASH.evidence(&targets) {
+            abi::terminal_stop::Evidence::Pending => {},
+            abi::terminal_stop::Evidence::Unsafe => {
                 crate::serial::crash_notice(b"crash: CPUs parked by NMI; disk state uncertain; dump not written");
                 cpu::halt_forever();
             }
-            return CrashStop {
-                crash_rtc: crate::rtc::crash_time(),
-                acknowledged: acknowledged.count_ones(),
-                targets: targets.count_ones(),
-                observed_masked_sample: SAMPLE_CONFIRMED.load(Ordering::Relaxed),
-            };
+            abi::terminal_stop::Evidence::Safe { acknowledged, sampled } => {
+                if !sealed {
+                    crate::serial::crash_notice(b"crash: CPU roster uncertain; dump not written");
+                    cpu::halt_forever();
+                }
+                let crash_rtc = crate::rtc::crash_time();
+                if let Some(slot) = sample.filter(|_| sampled) {
+                    crash_sample_notice(slot);
+                }
+                return CrashStop {
+                    crash_rtc,
+                    acknowledged,
+                    targets: targets.iter().count() as u32,
+                    observed_masked_sample: sampled,
+                };
+            }
         }
-        core::hint::spin_loop();
     }
     // Мы не можем доказать неподвижность всех владельцев замков. Останавливаем
     // инициатора без вывода через общие замки и без сырой записи на диск.

@@ -20,7 +20,7 @@
 //! * `ct`   — Command Table: CFIS в [0..20), PRDT с 0x80 (до 16 записей по 16 Б);
 //! * `fis`  — область приёма FIS (256 Б, нужна для FRE).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
 
@@ -86,7 +86,7 @@ static MSI_ON: AtomicBool = AtomicBool::new(false);
 static IRQ_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ABAR: AtomicU32 = AtomicU32::new(0);
 static PORT: AtomicU32 = AtomicU32::new(0);
-static SECTORS: AtomicU32 = AtomicU32::new(0);
+static SECTORS: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 
 /// DMA-кадры, размещаются лениво при первом использовании.
@@ -385,7 +385,7 @@ pub fn init() -> usize {
         return 0;
     }
     PORT.store(first, Ordering::Relaxed);
-    SECTORS.store(sectors as u32, Ordering::Relaxed);
+    SECTORS.store(sectors, Ordering::Relaxed);
     READY.store(true, Ordering::Relaxed);
     crate::log_ok!(
         "AHCI: ABAR {:#x}, port {} active, {} MiB",
@@ -464,6 +464,10 @@ pub fn irq_waits() -> u64 {
 pub fn irq_count() -> u64 {
     IRQS.load(Ordering::Relaxed)
 }
+
+/// Cached IDENTIFY count for the selected LBA view, not a second port probe.
+#[cfg(feature = "volume-inventory")]
+pub fn reported_lbas() -> u64 { SECTORS.load(Ordering::Relaxed) }
 
 /// Дескриптор диска (первый активный порт).
 pub fn disk() -> Option<AhciDisk> {

@@ -382,3 +382,196 @@ fn save_new_still_can_publish_metadata_before_durable_data() {
     fs.sync_durable().unwrap();
     assert_eq!(stable_bytes(&mut fs, p).unwrap(), expected);
 }
+
+mod volume_inventory_host {
+    use super::*;
+    use crate::volume_inventory::Layout;
+    use std::{cell::RefCell, rc::Rc, sync::OnceLock};
+
+    const ROOT_START: u64 = 2048;
+    const SECOND_START: u64 = 38_912;
+    const BLOCKS: u64 = 32_768;
+    const DISK: u64 = SECOND_START + BLOCKS + 128;
+    type Trace = Rc<RefCell<Vec<(bool, u64)>>>;
+
+    fn raw_fat(name: &str) -> Vec<u8> {
+        let path = std::env::temp_dir().join(std::format!("qah-inventory-{}-{}.img", std::process::id(), name));
+        let result = Command::new("mkfs.fat").args(["-F", "16", "-n", name, "-C"])
+            .arg(&path).arg("16384").output().expect("mkfs.fat (dosfstools required)");
+        assert!(result.status.success());
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(bytes.len() as u64, BLOCKS * SECTOR_SIZE as u64);
+        bytes
+    }
+
+    fn media() -> &'static (Vec<u8>, Vec<u8>) {
+        static MEDIA: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+        MEDIA.get_or_init(|| (raw_fat("INVROOT"), raw_fat("INVSECOND")))
+    }
+
+    #[derive(Clone)]
+    struct Observed {
+        first: Option<[u8; SECTOR_SIZE]>,
+        root: &'static [u8],
+        extra: Option<&'static [u8]>,
+        trace: Trace,
+    }
+
+    impl BlockDevice for Observed {
+        fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<()> {
+            self.trace.borrow_mut().push((false, lba));
+            let (src, offset) = if let Some(first) = self.first.as_ref() {
+                if lba == 0 {
+                    buf.copy_from_slice(first);
+                    return Ok(());
+                }
+                if lba >= SECOND_START && lba < SECOND_START + BLOCKS {
+                    // Available for direct independent checks, but no inventory
+                    // call may touch it while looking at the selected root.
+                    (self.extra.ok_or(FatError::Io)?, lba - SECOND_START)
+                } else {
+                    (self.root, lba.checked_sub(ROOT_START).ok_or(FatError::Io)?)
+                }
+            } else {
+                (self.root, lba)
+            };
+            let at = usize::try_from(offset * SECTOR_SIZE as u64).map_err(|_| FatError::Io)?;
+            buf.copy_from_slice(src.get(at..at + SECTOR_SIZE).ok_or(FatError::Io)?);
+            Ok(())
+        }
+
+        fn write_sector(&mut self, lba: u64, _buf: &[u8; SECTOR_SIZE]) -> Result<()> {
+            self.trace.borrow_mut().push((true, lba));
+            Err(FatError::Io)
+        }
+    }
+
+    fn entry(mbr: &mut [u8; SECTOR_SIZE], i: usize, code: u8, first: u32, length: u32) {
+        let at = 446 + i * 16;
+        mbr[at..at + 16].fill(0);
+        mbr[at + 4] = code;
+        put32(mbr, at + 8, first);
+        put32(mbr, at + 12, length);
+    }
+
+    fn mbr() -> [u8; SECTOR_SIZE] {
+        let mut mbr = [0; SECTOR_SIZE];
+        mbr[510..].copy_from_slice(&[0x55, 0xaa]);
+        entry(&mut mbr, 0, 0x0e, ROOT_START as u32, BLOCKS as u32);
+        entry(&mut mbr, 2, 0x0e, SECOND_START as u32, BLOCKS as u32);
+        mbr
+    }
+
+    fn mount_on(mbr: Option<[u8; SECTOR_SIZE]>) -> Observed {
+        let (root, extra) = media();
+        Observed { first: mbr, root, extra: Some(extra), trace: Rc::new(RefCell::new(Vec::new())) }
+    }
+
+    fn assert_refused(mbr: [u8; SECTOR_SIZE], physical: Option<u64>, reason: Layout) {
+        let source = mount_on(Some(mbr));
+        let trace = Rc::clone(&source.trace);
+        let (root, inv) = FatFs::mount_with_inventory(source, physical).unwrap();
+        assert_eq!(root.label(), "INVROOT", "stock mount policy deliberately unchanged");
+        assert_eq!(inv.layout, reason);
+        assert!(inv.entries().next().is_none());
+        assert!(!inv.report("test").contains("\nMBR"));
+        drop(root);
+        assert_eq!(trace.borrow().as_slice(), &[(false, 0), (false, ROOT_START)]);
+    }
+
+    #[test]
+    fn actual_two_fat_volumes_inventory_matches_old_mount_read_trace() {
+        let (root, second) = media();
+        let other = Observed { first: None, root: second, extra: None, trace: Rc::new(RefCell::new(Vec::new())) };
+        assert_eq!(FatFs::mount(other).unwrap().label(), "INVSECOND");
+
+        let old = mount_on(Some(mbr()));
+        let reads_before = Rc::clone(&old.trace);
+        let old = FatFs::mount(old).unwrap();
+        assert_eq!(old.label(), "INVROOT");
+        drop(old);
+
+        let new = mount_on(Some(mbr()));
+        let reads_after = Rc::clone(&new.trace);
+        let (fs, view) = FatFs::mount_with_inventory(new, Some(DISK)).unwrap();
+        assert_eq!(fs.label(), "INVROOT");
+        assert_eq!(view.layout, Layout::Mbr);
+        assert_eq!(view.root_start, ROOT_START);
+        assert_eq!(view.root_blocks, BLOCKS);
+        let entries: Vec<_> = view.entries().copied().collect();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].mounted_root);
+        assert_eq!(entries[0].slot, 1);
+        assert_eq!(entries[1].slot, 3);
+        assert_eq!(entries[1].first_lba, SECOND_START);
+        assert!(!entries[1].mounted_root);
+        for _ in 0..10 {
+            let text = view.report("test");
+            assert!(text.contains("MBR1 type=0e first-lba=2048 lbas=32768 mounted-root\n"));
+            assert!(text.contains("MBR3 type=0e first-lba=38912 lbas=32768 unmounted-unprobed\n"));
+            assert!(!text.contains("INVSECOND"));
+        }
+        drop(fs);
+        assert_eq!(reads_before.borrow().as_slice(), &[(false, 0), (false, ROOT_START)]);
+        assert_eq!(*reads_after.borrow(), *reads_before.borrow());
+        assert_eq!(root.len(), second.len());
+    }
+
+    #[test]
+    fn stock_superfloppy_lists_only_its_observed_root() {
+        let source = mount_on(None);
+        let trace = Rc::clone(&source.trace);
+        let (fs, view) = FatFs::mount_with_inventory(source, Some(BLOCKS)).unwrap();
+        assert_eq!(view.layout, Layout::WholeDisk);
+        assert_eq!(view.root_kind, FatType::Fat16);
+        assert!(view.entries().next().is_none());
+        assert!(view.report("test").contains("Root: mounted / FAT16 first-lba=0 bpb-sectors=32768\n"));
+        assert!(view.report("test").contains("Layout: whole-disk; secondary=none-in-root-view"));
+        drop(fs);
+        assert_eq!(trace.borrow().as_slice(), &[(false, 0)]);
+    }
+
+    #[test]
+    fn no_capacity_no_secondary_records() {
+        for capacity in [None, Some(0)] {
+            assert_refused(mbr(), capacity, Layout::UnverifiedCapacity);
+        }
+    }
+
+    #[test]
+    fn overlap_off_disk_and_zero_extent_do_not_expose_secondary() {
+        let mut bad = mbr();
+        entry(&mut bad, 2, 0x0e, (ROOT_START + BLOCKS - 1) as u32, 32);
+        assert_refused(bad, Some(DISK), Layout::Overlapping);
+        let mut bad = mbr();
+        entry(&mut bad, 2, 0x0e, (DISK - 1) as u32, 2);
+        assert_refused(bad, Some(DISK), Layout::InvalidEntry);
+        let mut bad = mbr();
+        entry(&mut bad, 2, 0x0e, SECOND_START as u32, 0);
+        assert_refused(bad, Some(DISK), Layout::InvalidEntry);
+        let mut bad = mbr();
+        entry(&mut bad, 2, 0x0e, u32::MAX - 2, 8);
+        assert_refused(bad, Some(1u64 << 38), Layout::InvalidEntry);
+    }
+
+    #[test]
+    fn protective_hybrid_or_extended_tables_are_not_scanned() {
+        let mut bad = mbr();
+        entry(&mut bad, 2, 0xee, SECOND_START as u32, BLOCKS as u32);
+        assert_refused(bad, Some(DISK), Layout::ProtectiveOrHybrid);
+        for code in [0x05, 0x0f, 0x85] {
+            entry(&mut bad, 2, code, SECOND_START as u32, BLOCKS as u32);
+            assert_refused(bad, Some(DISK), Layout::Extended);
+        }
+    }
+
+    #[test]
+    fn valid_root_bpb_outside_its_mbr_claim_is_explicitly_unverified() {
+        let mut bad = mbr();
+        entry(&mut bad, 0, 0x0e, ROOT_START as u32, (BLOCKS - 1) as u32);
+        assert_refused(bad, Some(DISK), Layout::RootMismatch);
+    }
+}
+
+mod create_only;

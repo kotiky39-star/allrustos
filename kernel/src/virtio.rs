@@ -78,6 +78,8 @@ struct Dma {
 static DMA: AtomicU64 = AtomicU64::new(0);
 static IO_BASE: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "volume-inventory")]
+static CAPACITY_512: AtomicU64 = AtomicU64::new(0);
 /// Согласована ли возможность FLUSH.
 static FLUSH: AtomicBool = AtomicBool::new(false);
 /// Сериализует запросы к очереди (спящий: под ним можно ждать).
@@ -311,6 +313,8 @@ pub fn init() -> usize {
     };
     out32(QUEUE_PFN, (d.queue_phys / PAGE) as u32);
     let capacity = u64::from(in32(CONFIG_CAPACITY)) | (u64::from(in32(CONFIG_CAPACITY + 4)) << 32);
+    #[cfg(feature = "volume-inventory")]
+    CAPACITY_512.store(capacity, Ordering::Relaxed);
     out8(STATUS, S_ACK | S_DRIVER | S_DRIVER_OK);
     READY.store(true, Ordering::Release);
     crate::log_ok!(
@@ -332,6 +336,10 @@ pub fn flush() -> bool {
     let _io = IO.lock();
     submit(T_FLUSH, 0, &mut []).is_ok()
 }
+
+/// Cached virtio-blk capacity in protocol-defined 512-byte units.
+#[cfg(feature = "volume-inventory")]
+pub fn reported_lbas() -> u64 { CAPACITY_512.load(Ordering::Relaxed) }
 
 /// Дескриптор диска.
 pub fn disk() -> Option<VirtioDisk> {
