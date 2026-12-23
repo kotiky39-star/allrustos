@@ -9,6 +9,7 @@ use super::{BoundEdge, Kind, Source};
 
 const MAX_EDGES: usize = 20;
 const MAX_ORDINARY: usize = 6;
+const MAX_RELEASES: usize = MAX_ORDINARY + 8;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in super::super) struct BootEdge {
@@ -77,6 +78,17 @@ impl Projection {
     }
 }
 
+pub(super) struct AcceptedReleases {
+    edges: [BootEdge; MAX_RELEASES],
+    count: usize,
+}
+
+impl AcceptedReleases {
+    pub(super) fn edges(&self) -> &[BootEdge] {
+        &self.edges[..self.count]
+    }
+}
+
 fn modifier(usage: u8) -> Option<(u8, Key)> {
     let key = match usage {
         0xe0 | 0xe4 => Key::Ctrl,
@@ -107,6 +119,28 @@ impl Mapper {
             num: true,
             keys: [None; MAX_ORDINARY],
         }
+    }
+
+    /// Generate a terminal batch from keys already committed after queue
+    /// acceptance, not from a possibly-ahead parser. The ordinary releases
+    /// precede modifier releases; stage() preserves each at-press identity.
+    pub(super) fn accepted_releases(self) -> AcceptedReleases {
+        let mut releases = AcceptedReleases {
+            edges: [BootEdge { usage: 0, pressed: false }; MAX_RELEASES],
+            count: 0,
+        };
+        for key in self.keys.into_iter().flatten() {
+            releases.edges[releases.count].usage = key.usage;
+            releases.count += 1;
+        }
+        releases.edges[..releases.count].sort_unstable_by_key(|edge| edge.usage);
+        for bit in 0..8 {
+            if self.modifiers & (1 << bit) != 0 {
+                releases.edges[releases.count].usage = 0xe0 + bit;
+                releases.count += 1;
+            }
+        }
+        releases
     }
 
     fn snapshot(self) -> Modifiers {

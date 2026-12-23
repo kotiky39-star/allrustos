@@ -294,3 +294,15 @@ fn try_console_key_batch(
     let Queue { events, head, len, ingress } = &mut keyboard.queue;
     ingress.accept_boot(events, *head, len, batch)
 }
+
+/// Fixed console/TTY terminal helper, for the same serialized owner as
+/// try_console_key_batch. No transport caller or wakeup is wired here.
+#[cfg(feature = "wp132-console-batch")]
+#[allow(dead_code, reason = "terminal owner is not yet attached to a native producer")]
+fn retire_console_boot_source(
+    source: console_batch::Source,
+) -> Result<usize, console_batch::AdmissionError> {
+    let mut keyboard = KEYBOARD.lock();
+    let Queue { events, head, len, ingress } = &mut keyboard.queue;
+    ingress.retire_accepted_boot(events, *head, len, source)
+}

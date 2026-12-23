@@ -173,6 +173,54 @@ impl<const N: usize> Ingress<N> {
         Ok(accepted)
     }
 
+    /// A serialized terminal owner invokes this only for its previously
+    /// bound source, after revoking its logical submissions. A Full result
+    /// leaves the complete release obligation untouched. No queue clearing,
+    /// guessed releases for a parser snapshot, or implicit retry/wake.
+    pub(super) fn retire_accepted_boot(
+        &mut self,
+        events: &mut [KeyEvent; N],
+        head: usize,
+        len: &mut usize,
+        source: Source,
+    ) -> Result<usize, AdmissionError> {
+        if head >= N || *len > N {
+            return Err(AdmissionError::SourceOrBatch(Refusal::InvalidRing));
+        }
+        if !self.held.open {
+            // The bad/empty first report might leave no admitted source.
+            // Still record this exact generation as closed, not as an open
+            // zero-edge report. A stale or foreign generation never gets
+            // an empty-success receipt that could release a different owner.
+            self.held
+                .check_source(source, Kind::Snapshot)
+                .map_err(AdmissionError::SourceOrBatch)?;
+            if self.held.usages != [0; 4] || self.held.uncertain {
+                return Err(AdmissionError::SourceOrBatch(Refusal::InvalidDisconnect));
+            }
+            self.held = Held { last: Some(source), ..Held::EMPTY };
+            self.mapper = layout::Mapper::new();
+            return Ok(0);
+        }
+
+        self.held
+            .check_source(source, Kind::Disconnect)
+            .map_err(AdmissionError::SourceOrBatch)?;
+        let releases = self.mapper.accepted_releases();
+        let delivered = self.accept_boot(
+            events,
+            head,
+            len,
+            layout::BootInput {
+                source,
+                kind: Kind::Disconnect,
+                edges: releases.edges(),
+            },
+        )?;
+        self.mapper = layout::Mapper::new();
+        Ok(delivered)
+    }
+
     /// The caller holds the one keyboard lock. Stage semantic transitions
     /// locally, then append all queue cells, provenance and state together.
     /// No rejected operation changes a cell, count, source, or held usage.
