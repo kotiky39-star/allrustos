@@ -17,6 +17,7 @@ pub const REGULATOR_SIZE: usize = 56;
 pub const REGULATOR_MARGIN: usize = 16;
 
 mod heliosphere;
+pub(crate) mod ink;
 
 fn render_wallpaper(surface: &mut Surface, light: bool, accent: u32) {
     let (w, h, format) = (surface.width(), surface.height(), surface.format());
@@ -167,9 +168,7 @@ pub fn update_clock(surface: &mut Surface, start_x: usize, start_y: usize) {
     buf[3] = b'0' + (now.minute / 10);
     buf[4] = b'0' + (now.minute % 10);
     
-    for (i, &ch) in buf.iter().enumerate() {
-        surface.draw_char(start_x + i * 8, start_y, ch, theme::text(), theme::elevated());
-    }
+    ink::draw(surface, start_x, start_y, buf.into_iter().map(char::from));
 }
 
 
