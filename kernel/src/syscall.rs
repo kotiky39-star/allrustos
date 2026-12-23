@@ -5,7 +5,6 @@
 //! страниц текущего процесса (диапазон, бит USER, для записи — WRITABLE)
 //! до обращения; ядро не доверяет ни одному адресу пользователя.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -25,10 +24,12 @@ use crate::vfs::{self, Handle};
 use crate::window;
 use crate::{time, tty};
 
+mod user_files;
+
 /// Порция копирования между ядром и пользователем.
 const CHUNK: usize = 4096;
 /// Предел длины пути.
-const MAX_PATH: usize = 1024;
+const MAX_PATH: usize = MAX_PATH_BYTES;
 
 type SysResult = Result<u64, i64>;
 
@@ -506,27 +507,21 @@ fn sys_clipboard_get(ptr: u64, len: u64) -> SysResult {
 fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
     let entries = vfs::list(&current_cwd(), &path)?;
-    let cap = (buf_len as usize).min(64 * 1024);
+    let cap = ((buf_len & !READDIR_COMPLETE) as usize).min(READDIR_MAX);
     check_user(buf_ptr, cap as u64, true)?;
     let mut out = vec![0u8; cap];
-    let mut n = 0usize;
-    for e in entries {
-        let line = format!("{}\t{}\t{}\n", if e.is_dir() { 'D' } else { 'F' }, e.size, e.name);
-        let b = line.as_bytes();
-        if n + b.len() > cap { break; }
-        out[n..n + b.len()].copy_from_slice(b);
-        n += b.len();
-    }
+    let entries = entries.iter().map(|e| (e.is_dir(), e.size, e.name.as_str()));
+    let n = user_files::listing(entries, &mut out, buf_len & READDIR_COMPLETE != 0)?;
     if n > 0 { copy_to_user(buf_ptr, &out[..n])?; }
     Ok(n as u64)
 }
 fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
-    let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
-    let abs = vfs::resolve(&current_cwd(), &path);
-    let mut argv = vec![process::program_name(&abs)];
-    argv.extend(args.split_whitespace().map(String::from));
+    let len = args_len & !SPAWN_ONE_ARG;
+    let args = if len > 0 { user_string(args_ptr, len)? } else { String::new() };
     let cwd = current_cwd();
+    let abs = vfs::resolve(&cwd, &path);
+    let argv = user_files::arguments(process::program_name(&abs), args, args_len & SPAWN_ONE_ARG != 0)?;
     process::spawn(&abs, &argv, &cwd).map(u64::from)
 }
 fn sys_settings_set(key: u64, value: u64) -> SysResult {

@@ -7,9 +7,9 @@
 //! битом; драйвер пишет «дверной звонок» (tail SQ / head CQ) в BAR0 и
 //! опрашивает завершения.
 //!
-//! Данные ходят через непрерывный DMA-буфер ([`DATA_FRAMES`] кадров).
-//! Запрос копирует сектора в буфер и обратно; диск реализует
-//! `fat::BlockDevice` (`vfs::Disk::Nvme`).
+//! Данные ходят через непрерывный DMA-буфер ([`DATA_FRAMES`] кадров) и
+//! страницу списка PRP: запрос копирует сектора в буфер и обратно, поэтому
+//! всё монтируется как обычное `fat::BlockDevice` (`vfs::Disk::Nvme`).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -47,12 +47,10 @@ const OP_READ: u8 = 0x02;
 
 /// Глубина очередей (команд).
 const QSIZE: u16 = 16;
-/// Размер страницы контроллера: CC.MPS=0.
-const NVME_PAGE_BYTES: usize = 4096;
 /// Кадров данных в одном запросе.
 const DATA_FRAMES: usize = 2;
 /// Секторов в одном запросе.
-const MAX_SECTORS: usize = DATA_FRAMES * NVME_PAGE_BYTES / SECTOR_SIZE;
+const MAX_SECTORS: usize = DATA_FRAMES * 4096 / SECTOR_SIZE;
 /// Предел опроса завершения команды.
 const WAIT_LIMIT: u32 = 10_000_000;
 /// Окно BAR0, отображаемое в HHDM (регистры и дверные звонки).
@@ -76,8 +74,10 @@ struct Nvme {
     io_head: u16,
     io_phase: bool,
     cid: u16,
-    /// Физический адрес двух непрерывных страниц DMA-буфера.
+    /// DMA-буфер данных (непрерывный) и страница списка PRP.
     data: u64,
+    #[cfg(not(feature = "wp116-boot-elf-pair"))]
+    prp: u64,
     /// Ёмкость пространства имён, секторов по 512 Б.
     capacity: u64,
 }
@@ -233,9 +233,10 @@ fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), hhdm(st.data) as *mut u8, buf.len());
         }
     }
-    // PRP1 выровнен на страницу. При пересечении одной границы PRP2
-    // указывает прямо на вторую страницу данных (не на список PRP).
-    let prp2 = if buf.len() > NVME_PAGE_BYTES { st.data + NVME_PAGE_BYTES as u64 } else { 0 };
+    #[cfg(not(feature = "wp116-boot-elf-pair"))]
+    let prp2 = if buf.len() > 4096 { st.prp } else { 0 };
+    #[cfg(feature = "wp116-boot-elf-pair")]
+    let prp2 = if buf.len() > 4096 { st.data + 4096 } else { 0 };
     st.cid = st.cid % 0xFFF + 1;
     let cid = st.cid;
     let mut dw = [0u32; 16];
@@ -262,9 +263,21 @@ fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Выделяет две физически непрерывные страницы DMA-буфера.
+/// Выделяет DMA-буферы: данные ([`DATA_FRAMES`] кадров), список PRP.
 fn alloc_dma(st: &mut Nvme) -> bool {
     let Some(data) = frame::alloc_contiguous(DATA_FRAMES) else { return false };
+    #[cfg(not(feature = "wp116-boot-elf-pair"))]
+    {
+        let Some(prp) = frame::alloc_zeroed() else { return false };
+        st.prp = prp;
+        // SAFETY: stock list page is allocated to this driver and bounded.
+        unsafe {
+            let p = hhdm(prp) as *mut u64;
+            for i in 1..DATA_FRAMES {
+                core::ptr::write_volatile(p.add(i - 1), data + i as u64 * 4096);
+            }
+        }
+    }
     st.data = data;
     true
 }
@@ -298,6 +311,8 @@ pub fn init() -> usize {
         io_phase: true,
         cid: 0,
         data: 0,
+        #[cfg(not(feature = "wp116-boot-elf-pair"))]
+        prp: 0,
         capacity: 0,
     };
     let cap = read64(&st, CAP);

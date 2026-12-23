@@ -32,9 +32,16 @@ pub(crate) fn start_gui_init() -> Result<Pid, i64> {
     // The dedicated-pair feature may use these exact bytes after init registration.
     ElfFile::parse(&WP116_BOOT_STATUSD_ELF).map_err(|_| errno::ENOEXEC)?;
 
+    let disk_init = crate::vfs::read_all("/", "/bin/init.elf")?;
+    if disk_init.as_slice() != WP116_BOOT_INIT_ELF.as_slice() {
+        return Err(errno::ENOEXEC);
+    }
     let args = [String::from("init"), String::from("--desktop-reaper")];
     let mut space = AddressSpace::new_user().map_err(map_err)?;
-    let entry = load_image(&WP116_BOOT_INIT_ELF, &mut space)?;
+    // No embedded substitute: load the exact bytes that the mounted FAT
+    // actually returned, after comparing them with the read-only pin.
+    let entry = load_image(&disk_init, &mut space)?;
+    crate::serial::write_str("\nwp116-init-source: mounted FAT /bin/init.elf matches boot pin\n");
     let (rsp, argc, argv) = setup_stack(&mut space, &args)?;
     scheduler::spawn_gui_init(UserTaskSpec {
         name: String::from("init"),

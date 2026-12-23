@@ -18,7 +18,6 @@ mod window;
 mod font;
 mod framebuffer;
 mod gfx;
-mod icons;
 mod deskicons;
 mod input;
 mod theme;
@@ -322,6 +321,7 @@ deskicons::start();
         log_ok!("netd started (pid {})", netd);
     }
 
+    #[cfg(feature = "wp116-boot-elf-pair")]
     match process::start_gui_init() {
         Ok(pid) => {
             log_ok!("WP11.6 GUI init registered pid {}", pid);

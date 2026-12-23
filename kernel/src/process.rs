@@ -182,9 +182,10 @@ pub fn spawn(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
     spawn_with_files(path, args, cwd, FileTable::new_std(), false)
 }
 
-fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Result<UserTaskSpec, i64> {
+/// Shell pipeline: installs the actual pipe descriptors before the task can run.
+pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
     let (space, frame) = prepare_image(path, args)?;
-    Ok(UserTaskSpec {
+    scheduler::spawn_user_with_foreground(UserTaskSpec {
         name: program_name(path),
         parent: scheduler::current_pid(),
         space,
@@ -195,53 +196,7 @@ fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Res
         fs_base: 0,
         vmas: VmaList::new(),
         libs: Vec::new(),
-    })
-}
-
-/// Shell pipeline: installs the actual pipe descriptors before the task can run.
-pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
-    scheduler::spawn_user_with_foreground(prepare_task(path, args, cwd, files)?, foreground)
-}
-
-/// Boot installs a real shell first, so even an init failure leaves a
-/// known adopter for the desktop tasks it already owns.
-#[cfg(not(feature = "wp116-boot-elf-pair"))]
-pub(crate) fn start_gui_init() -> Result<Pid, i64> {
-    let args = [String::from("init"), String::from("--desktop-reaper")];
-    let mut spec = prepare_task("/bin/init.elf", &args, "/", FileTable::new_std())?;
-    spec.parent = shell_pid();
-    scheduler::spawn_gui_init(spec)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum GuiSource {
-    Menu,
-    Icon,
-}
-
-/// The launcher must not fall back to inputd as parent. Even on a boot with
-/// missing init.elf the shell works, and every refused GUI launch is explicit.
-pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd: &str) {
-    match prepare_task(path, args, cwd, FileTable::new_std()).and_then(scheduler::spawn_desktop) {
-        Ok(pid) => {
-            let from = match source {
-                GuiSource::Menu => "menu",
-                GuiSource::Icon => "icon",
-            };
-            // One serial write so receipt fields cannot interleave with other tasks.
-            crate::serial::write_str(&alloc::format!(
-                "\nwp116-gui: launched source={} pid={} image={:?}\n", from, pid, path
-            ));
-        }
-        // inputd must not acquire the console lock. Refusals stay visible
-        // in the system serial log, without ever creating an unowned child.
-        Err(errno::ECHILD) => crate::serial::write_str(&alloc::format!(
-            "\n[WARN] desktop launch {:?} refused: GUI init unavailable\n", path
-        )),
-        Err(e) => crate::serial::write_str(&alloc::format!(
-            "\n[WARN] desktop launch {:?} failed: {}\n", path, errno::describe(e)
-        )),
-    }
+    }, foreground)
 }
 
 /// WP5.5: clone — создаёт задачу, разделяющую адресное пространство родителя
@@ -373,6 +328,8 @@ pub fn exit_current(code: i32) -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
+    // Отдельный WINDOWS lock: flush_on_exit уже отпустил SCHED.
+    crate::window::destroy_owned(pid);
     let (space, files, parent) = scheduler::with_current(|t| {
         let (space, files) = t.take_resources();
         (space, files, t.parent)
@@ -398,6 +355,8 @@ pub fn thread_exit() -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
+    // clone разделяет VM, но у каждой задачи собственный PID и владелец GUI.
+    crate::window::destroy_owned(pid);
     let space = scheduler::with_current(|t| t.space.take());
     if let Some(space) = space {
         if Arc::strong_count(&space) > 1 {
@@ -622,6 +581,31 @@ pub fn interrupt_foreground() -> bool {
     } else {
         false
     }
+}
+
+/// Native desktop launch, with stock launcher/child routing unchanged when off.
+#[cfg(not(feature = "wp116-boot-elf-pair"))]
+#[inline]
+pub(crate) fn spawn_gui(path: &str, args: &[String], cwd: &str, _route: &'static str) -> Result<Pid, i64> {
+    spawn(path,args,cwd)
+}
+
+#[cfg(feature = "wp116-boot-elf-pair")]
+pub(crate) fn spawn_gui(path: &str, args: &[String], cwd: &str, route: &'static str) -> Result<Pid, i64> {
+    let (space,frame)=prepare_image(path,args)?;
+    let result=scheduler::spawn_desktop(UserTaskSpec {
+        name: program_name(path), parent: scheduler::current_pid(), space, frame,
+        files: FileTable::new_std(), cwd: String::from(cwd),
+        env: scheduler::with_current(|t| t.env.clone()), fs_base:0,
+        vmas:VmaList::new(),libs:Vec::new(),
+    });
+    match result {
+        Ok(pid) => crate::serial::write_str(&alloc::format!(
+            "\nwp116-gui: launched source={} pid={} image={:?}\n", route,pid,path)),
+        Err(e) => crate::serial::write_str(&alloc::format!(
+            "\n[WARN] desktop launch {:?} refused: {}\n",path,errno::describe(e))),
+    }
+    result
 }
 
 #[cfg(feature = "wp116-boot-elf-pair")]

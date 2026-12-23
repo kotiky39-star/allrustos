@@ -32,7 +32,12 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
+USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
+WP116_COMMA := ,
+WP116_BOOT_MODE := $(filter wp116-boot-elf-pair wp116-statusd-restart,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES)))
+ifneq ($(WP116_BOOT_MODE),)
+USER_PROGRAMS += init
+endif
 USER_ELFS := $(addprefix $(USER_DIR)/,$(USER_PROGRAMS))
 MKIMAGE := target/$(HOST)/release/mkimage
 DISK_FILES := $(shell find disk -type f 2>/dev/null | sed 's/ /\\ /g')
@@ -120,8 +125,7 @@ kernel:
 	$(call check_soft_float,$(KERNEL_ELF))
 
 # Only this opt-in feature stages the byte-pinned payloads before kernel build.
-WP116_COMMA := ,
-ifneq ($(filter wp116-boot-elf-pair wp116-statusd-restart,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
+ifneq ($(WP116_BOOT_MODE),)
 kernel: wp116-boot-elf-inputs
 endif
 
@@ -169,7 +173,15 @@ build/.volume-inventory-mode: volume-inventory-mode-check
 		printf '%s\n' "$(if $(VOLUME_FEATURE),on,off)" > $@.tmp && mv -- $@.tmp $@; \
 	fi
 
-$(IMG): build/.volume-inventory-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
+# Also track a toggled WP11.6 mode when Cargo restores an older cached ELF.
+.PHONY: wp116-mode-check
+build/.wp116-mode: wp116-mode-check
+	@mkdir -p build
+	@if [[ "$$(cat $@ 2>/dev/null)" != "wp116:$(WP116_BOOT_MODE)" ]]; then \
+		printf '%s\n' "wp116:$(WP116_BOOT_MODE)" > $@.tmp && mv -- $@.tmp $@; \
+	fi
+
+$(IMG): build/.wp116-mode build/.volume-inventory-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
@@ -219,10 +231,6 @@ unit: $(SO_LIBS)
 	build/crashdump-test
 	rustc --edition=2024 --test -D warnings tools/scheduler_affinity_test.rs -o build/scheduler-affinity-test
 	build/scheduler-affinity-test
-	rustc --edition=2024 --test -D warnings tools/wp116_gui_reaper_test.rs -o build/wp116-gui-reaper-test
-	build/wp116-gui-reaper-test
-	python3 -B tools/test_wp116_gui_smoke.py
-	$(MAKE) --no-print-directory unit-wp116-status
 	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
 	build/wp86-lapic-test
 	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
@@ -237,6 +245,10 @@ unit: $(SO_LIBS)
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
 	build/wp166-preview-test
 	python3 -B tools/test_demo.py
+	python3 -B tools/test_native_gui_smoke.py
+	rustc --edition=2024 --test -D warnings tools/wp116_gui_reaper_test.rs -o build/wp116-gui-reaper-test
+	build/wp116-gui-reaper-test
+	$(MAKE) --no-print-directory unit-wp116-status
 
 .PHONY: unit-wp116-status
 unit-wp116-status:
