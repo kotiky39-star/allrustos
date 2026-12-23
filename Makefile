@@ -23,6 +23,7 @@ SMP ?= 2
 KVM ?= 0
 
 KERNEL_TARGET := kernel/x86_64-cos-kernel.json
+KERNEL_FEATURES ?=
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
@@ -110,7 +111,7 @@ cargo: kernel stub user tools
 
 kernel:
 	RUSTFLAGS="$(strip $(KERNEL_RUSTFLAGS) $(RUSTFLAGS))" \
-		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD)
+		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES)),--features $(KERNEL_FEATURES))
 	$(call check_soft_float,$(KERNEL_ELF))
 
 stub:

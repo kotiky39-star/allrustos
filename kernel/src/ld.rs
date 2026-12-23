@@ -465,6 +465,28 @@ pub fn find_symbol<T: LinkTarget + ?Sized>(space: &T, lib: &LoadedSo, name: &[u8
     None
 }
 
+/// Exact, unique declarations from the linked image's own dynamic symbol
+/// table. Import names are not declarations. Do not select one duplicate by
+/// hash-chain order for a versioned privileged callback.
+#[cfg(feature = "wp94-owner")]
+pub(crate) fn declared_symbols<T: LinkTarget, const N: usize>(
+    space: &T, lib: &LoadedSo, policy: [&[u8]; N],
+) -> Result<[Option<Elf64Sym>; N], i64> {
+    let mut matched = [None; N];
+    let mut buf = [0u8; 128];
+    for index in 1..lib.nchain {
+        let sym: Elf64Sym = read_pod(space, lib.symtab + u64::from(index) * SYM_SIZE)?;
+        if !sym.is_defined() || sym.st_name == 0 { continue; }
+        let Some(name) = read_name(space, lib, sym.st_name, &mut buf) else { continue; };
+        if let Some(i) = policy.iter().position(|&reserved| name == reserved)
+            && matched[i].replace(sym).is_some()
+        {
+            return Err(errno::ENOEXEC);
+        }
+    }
+    Ok(matched)
+}
+
 /// `dlsym`: адрес экспорта `name` в библиотеке с базой `handle` (0 — во всех по порядку загрузки).
 pub fn dlsym(libs: &[LoadedSo], space: &AddressSpace, handle: u64, name: &str) -> Option<u64> {
     libs.iter()

@@ -34,6 +34,11 @@ use crate::memory::{PAGE_SIZE, frame};
 use crate::sync::SpinLock;
 use crate::vfs;
 
+#[cfg(feature = "wp94-owner")]
+mod wp94_owner;
+#[cfg(feature = "wp94-owner")]
+use abi::module_heap::Owner;
+
 /// Начало области модулей (между кучей 0xFFFF_C000… и стеками 0xFFFF_E000…).
 pub const MODULE_REGION: u64 = 0xFFFF_D000_0000_0000;
 /// Слот модуля: 2 МиБ = одна таблица PT.
@@ -141,6 +146,8 @@ struct Module {
     /// Ядерных символов разрешено при компоновке.
     imports: u32,
     exit: Option<u64>,
+    #[cfg(feature = "wp94-owner")]
+    owned: Option<(Owner, u64)>,
     /// Активные вызовы из ядра (`modcall`): пока > 0, выгрузка запрещена.
     users: u32,
 }
@@ -148,7 +155,10 @@ struct Module {
 enum Slot {
     Free,
     /// Идёт загрузка или выгрузка (слот занят, модуль не виден).
+    #[cfg(not(feature = "wp94-owner"))]
     Busy,
+    #[cfg(feature = "wp94-owner")]
+    Busy(String),
     Live(Module),
 }
 
@@ -167,6 +177,22 @@ pub struct LkmError {
 impl From<i64> for LkmError {
     fn from(code: i64) -> Self {
         LkmError { code, detail: String::new() }
+    }
+}
+
+fn busy(name: &str) -> Slot {
+    #[cfg(not(feature = "wp94-owner"))]
+    { let _ = name; Slot::Busy }
+    #[cfg(feature = "wp94-owner")]
+    { Slot::Busy(String::from(name)) }
+}
+
+fn holds_name(slot: &Slot, name: &str) -> bool {
+    match slot {
+        Slot::Live(m) => m.name == name,
+        #[cfg(feature = "wp94-owner")]
+        Slot::Busy(claim) => claim == name,
+        _ => false,
     }
 }
 
@@ -255,16 +281,21 @@ pub fn load(cwd: &str, path: &str) -> Result<ModInfo, LkmError> {
     let abs = vfs::resolve(cwd, path);
     let name = module_name(&abs);
     let data = vfs::read_all("/", &abs)?;
+    let claim = busy(&name);
     let slot = {
         let mut slots = SLOTS.lock();
-        if slots.iter().any(|s| matches!(s, Slot::Live(m) if m.name == name)) {
+        if slots.iter().any(|s| holds_name(s, &name)) {
             return Err(LkmError { code: errno::EEXIST, detail: format!("module '{}' is already loaded", name) });
         }
         let i = slots.iter().position(|s| matches!(s, Slot::Free)).ok_or(errno::ENOMEM)?;
-        slots[i] = Slot::Busy;
+        slots[i] = claim;
         i
     };
     let result = link_and_init(&data, slot, name, &abs);
+    #[cfg(feature = "wp94-owner")]
+    let reusable = !wp94_owner::occupied(slot);
+    #[cfg(not(feature = "wp94-owner"))]
+    let reusable = true;
     let mut slots = SLOTS.lock();
     match result {
         Ok(module) => {
@@ -273,7 +304,7 @@ pub fn load(cwd: &str, path: &str) -> Result<ModInfo, LkmError> {
             Ok(info)
         }
         Err(e) => {
-            slots[slot] = Slot::Free;
+            if reusable { slots[slot] = Slot::Free; }
             Err(e)
         }
     }
@@ -325,6 +356,34 @@ fn link_and_init(data: &[u8], slot: usize, name: String, path: &str) -> Result<M
             return fail(code, detail);
         }
     };
+    #[cfg(feature = "wp94-owner")]
+    let selected = match wp94_owner::hooks(&so) {
+        Ok(v) => v,
+        Err(e) => return fail(e.code, e.detail),
+    };
+    #[cfg(feature = "wp94-owner")]
+    if let Some(h) = selected {
+        let owner = match wp94_owner::start(slot) {
+            Ok(owner) => owner,
+            Err(e) if wp94_owner::occupied(slot) => return Err(e),
+            Err(e) => return fail(e.code, e.detail),
+        };
+        // SAFETY: local trusted module explicitly declared owner-v1, with
+        // distinct global function hooks mapped supervisor RX by this loader.
+        let init = unsafe { core::mem::transmute::<usize, extern "C" fn(u64) -> i32>(h.init as usize) };
+        let rc = init(owner.word());
+        if rc != 0 {
+            // Like legacy init failure, no exit hook. If lifecycle is uncertain
+            // keep mappings and the reservation instead of reusing either.
+            wp94_owner::exit(owner)?;
+            wp94_owner::reclaim(slot, owner)?;
+            return fail(errno::EIO, format!("cos_module_init_owned_v1 returned {}", rc));
+        }
+        wp94_owner::live(owner)?;
+        let frames = so.pages + 1;
+        return Ok(Module { name, so, frames, imports: imports.get(), exit: Some(h.exit),
+                           users: 0, owned: Some((owner, h.call)) });
+    }
     let Some(init) = ld::find_symbol(&KernelSpace, &so, b"cos_module_init") else {
         return fail(errno::ENOEXEC, String::from("no cos_module_init export"));
     };
@@ -337,11 +396,13 @@ fn link_and_init(data: &[u8], slot: usize, name: String, path: &str) -> Result<M
         return fail(errno::EIO, format!("cos_module_init returned {}", rc));
     }
     let frames = so.pages + 1;
-    Ok(Module { name, so, frames, imports: imports.get(), exit, users: 0 })
+    Ok(Module { name, so, frames, imports: imports.get(), exit, users: 0,
+                #[cfg(feature = "wp94-owner")] owned: None, })
 }
 
 /// rmmod: вызывает `cos_module_exit` и освобождает страницы и PT слота.
 pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
+    let claim = busy(name);
     let (slot, module) = {
         let mut slots = SLOTS.lock();
         let i = slots
@@ -353,12 +414,28 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
         {
             return Err(LkmError { code: errno::EBUSY, detail: format!("{} user(s): active calls or live patches", m.users) });
         }
-        match core::mem::replace(&mut slots[i], Slot::Busy) {
+        match core::mem::replace(&mut slots[i], claim) {
             Slot::Live(m) => (i, m),
             _ => unreachable!("slot state checked under the lock"),
         }
     };
-    if let Some(exit) = module.exit {
+    #[cfg(feature = "wp94-owner")]
+    let owned_exit = module.owned.map(|(owner, _)| owner);
+    #[cfg(feature = "wp94-owner")]
+    if let Some(owner) = owned_exit {
+        wp94_owner::exit(owner)?;
+        let addr = module.exit.ok_or(LkmError { code: errno::ENOEXEC, detail: String::from("owner-v1 exit missing; slot retained") })?;
+        // SAFETY: the owner-v1 exit was validated before init; the module is
+        // no longer callable and the mapping is retained until reclaim completes.
+        let exit = unsafe { core::mem::transmute::<usize, extern "C" fn(u64)>(addr as usize) };
+        exit(owner.word());
+        wp94_owner::reclaim(slot, owner)?;
+    }
+    #[cfg(feature = "wp94-owner")]
+    let call_legacy_exit = owned_exit.is_none();
+    #[cfg(not(feature = "wp94-owner"))]
+    let call_legacy_exit = true;
+    if call_legacy_exit && let Some(exit) = module.exit {
         // SAFETY: экспорт модуля с ABI `extern "C" fn()`; модуль ещё отображён.
         let exit_fn = unsafe { core::mem::transmute::<usize, extern "C" fn()>(exit as usize) };
         exit_fn();
@@ -387,6 +464,10 @@ pub fn pin(name: &str, symbol: &str) -> Result<u64, LkmError> {
             _ => None,
         })
         .ok_or(LkmError { code: errno::ENOENT, detail: format!("module '{}' is not loaded", name) })?;
+    #[cfg(feature = "wp94-owner")]
+    if m.owned.is_some() {
+        return Err(LkmError { code: errno::EPERM, detail: String::from("owner-v1 exports require a sanctioned owner call") });
+    }
     let addr = ld::find_symbol(&KernelSpace, &m.so, symbol.as_bytes())
         .ok_or(LkmError { code: errno::ESRCH, detail: format!("no symbol '{}' in {}", symbol, name) })?;
     m.users += 1;
@@ -400,12 +481,50 @@ pub fn unpin(name: &str) {
         Slot::Live(m) if m.name == name => Some(m),
         _ => None,
     }) {
+        #[cfg(feature = "wp94-owner")]
+        if m.owned.is_some() { return; }
         m.users = m.users.saturating_sub(1);
     }
 }
 
+#[cfg(feature = "wp94-owner")]
+struct OwnedCall { slot: usize, owner: Owner, address: u64 }
+
+#[cfg(feature = "wp94-owner")]
+impl Drop for OwnedCall {
+    fn drop(&mut self) {
+        let mut slots = SLOTS.lock();
+        if let Slot::Live(module) = &mut slots[self.slot]
+            && module.owned.is_some_and(|(owner, _)| owner == self.owner)
+        {
+            module.users -= 1;
+        }
+    }
+}
+
+#[cfg(feature = "wp94-owner")]
+fn acquire_owned(name: &str) -> Result<OwnedCall, LkmError> {
+    let mut slots = SLOTS.lock();
+    let (slot, module) = slots.iter_mut().enumerate().find_map(|(slot, entry)| match entry {
+        Slot::Live(module) if module.name == name => Some((slot, module)),
+        _ => None,
+    }).ok_or(errno::ENOENT)?;
+    let (owner, address) = module.owned.ok_or(LkmError { code: errno::EPERM, detail: String::from("module did not opt in to owner-v1") })?;
+    module.users = module.users.checked_add(1).ok_or(errno::EAGAIN)?;
+    Ok(OwnedCall { slot, owner, address })
+}
+
 /// modcall: вызывает экспорт модуля `extern "C" fn() -> u64` (модуль закреплён на время вызова).
 pub fn call(name: &str, symbol: &str) -> Result<u64, LkmError> {
+    #[cfg(feature = "wp94-owner")]
+    if symbol == wp94_owner::CALL {
+        let lease = acquire_owned(name)?;
+        // SAFETY: exact sanctioned owner-v1 hook, validated at admission.
+        // The generation-bound RAII pin prevents unmapping across the callback.
+        let call = unsafe { core::mem::transmute::<usize, extern "C" fn(u64) -> u64>(lease.address as usize) };
+        return Ok(call(lease.owner.word()));
+    }
+
     let addr = pin(name, symbol)?;
     // SAFETY: экспорт модуля с контрактом `extern "C" fn() -> u64`; пока
     // модуль закреплён, он не выгружается.

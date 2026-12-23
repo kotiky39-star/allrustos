@@ -11,6 +11,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Local WP9.4 lease qualification; allocator exports are intentionally unavailable.
+wp94-owner = []
+
 [dependencies]
 abi = { path = "../abi" }
 fat = { path = "../fat" }
