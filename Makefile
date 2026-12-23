@@ -132,7 +132,11 @@ kernel:
 	$(call check_soft_float,$(KERNEL_ELF))
 
 stub:
+ifeq ($(QAH_WP94_BOOT_EFI_REPRO),1)
+	$(CARGO) rustc -p uefi-stub --release --target x86_64-unknown-uefi -- -C link-arg=/DEBUG:NONE
+else
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
+endif
 
 user:
 	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins

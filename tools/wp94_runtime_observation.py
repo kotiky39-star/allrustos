@@ -66,6 +66,49 @@ def read_prompt(sock,seconds=4):
         data.extend(part)
     return bytes(data)
 
+def image_ready_enabled(args):
+    """Proposed startup barrier for opt-in ordinary2 only; never launches QEMU."""
+    value=os.environ.get("QAH_WP94_IMAGE_READY_HMP","")
+    need(value in ("","1"),"invalid WP9.4 HMP ready switch")
+    if not value:
+        return False
+    need(args.smp==2 and not args.only and not args.volume_inventory and not args.kvm and
+         not args.wp94_module_heap and not args.wp94_heap_witness and
+         args.qemu==str(BIN) and args.image=="build/test.img" and
+         args.extra=="-enable-kvm -cpu host" and
+         os.environ.get("QAH_WP94_MONITOR_PEER","")=="" and
+         all(os.environ.get(k)==v for k,v in (
+             ("QAH_WP94_RUNTIME_AUDIT","1"), ("QAH_WP94_IMAGE_BIND","1"),
+             ("QAH_WP94_ORDINARY2_PIN_V3","1"), ("QAH_WP94_BOOT_EFI_REPRO","1"),
+             ("QAH_WP94_IMAGE_LANE","ordinary-off-smp2"))) and
+         not any(os.environ.get(k) for k in (
+             "QAH_WP86_WORK_SEED","QAH_WP86_OBSERVE_POWEROFF","QAH_WP87_MATRIX")),
+         "WP9.4 HMP ready requires the exact proposed V3 ordinary-off-smp2 image audit")
+    return True
+
+
+def same_peer(before,after):
+    for k in ("pid","start_ticks","peer_uid","peer_gid","socket_dev","socket_ino"):
+        need(before[k]==after[k],"monitor or child rebound during WP9.4 observation")
+
+
+def ready_prompt(sock,proc,birth,before,phase):
+    """A connected AF_UNIX socket alone does not mean QEMU has its final drive FD."""
+    timeout=sock.gettimeout()
+    try:
+        start=time.monotonic_ns()
+        greeting=read_prompt(sock)
+        parsed_banner(greeting)
+        received=time.monotonic_ns()
+    finally:
+        sock.settimeout(timeout)
+    ready=peer.check_connected_peer(sock,proc,birth)
+    same_peer(before,ready)
+    need(before["after_ns"]<=start<received<=ready["before_ns"],"ready prompt outside owned peer interval")
+    return greeting,{"format":"wp94-same-peer-hmp-ready-1","phase":phase,"read_started_ns":start,
+                     "read_completed_ns":received,"banner_sha256":hx(greeting),"peer":ready}
+
+
 def validate_selector(args,requested):
     need(args.smp in (2,4) and not args.only and not args.volume_inventory,"not the full SMP2/4 profile")
     need(requested in ("0","1"),"invalid independent witness switch")
@@ -142,6 +185,7 @@ class Audit:
         self.mode=validate_selector(args,"1" if os.environ.get("QAH_WP94_MONITOR_PEER")=="1" else "0")
         need(os.environ.get("QAH_WP94_MONITOR_PEER","") in ("","1"),"unrecognized peer switch")
         self.args=args
+        self.ready_from_hmp=image_ready_enabled(args)
         self.id=pin_binary()
         self.rows=[]
         self.dir=Path(args.report).parent/"wp94-runtime"
@@ -155,6 +199,9 @@ class Audit:
         if os.environ.get("QAH_WP94_IMAGE_BIND")=="1":
             from wp94_image_gate import ImageGate
             self.image=ImageGate(args,self.mode,self.dir)
+        if self.ready_from_hmp:
+            need(self.image is not None and self.image.data["payload_pin_policy"]=="proposed-v3-ordinary2",
+                 "ready policy did not bind the exact preflight")
     def ap(self,phase):
         return self.archive if phase=="main" else self.archive.with_name(self.archive.stem+"-"+phase+".log")
     def begin(self,m,birth,phase):
@@ -165,8 +212,17 @@ class Audit:
         need(stable(os.stat(f"/proc/{proc.pid}/exe"))==self.id,"actual process is not the pinned QEMU")
         args_hash=check_argv(self.args,proc,m.log_path,m.sock_path)
         before=peer.check_connected_peer(m.mon,proc,birth)
+        greeting=None
+        hmp_ready=None
+        if self.ready_from_hmp:
+            greeting,hmp_ready=ready_prompt(m.mon,proc,birth,before,phase)
+            # Retain exact timing/peer/banner digest, not a second raw HMP sink.
+            new_file(self.dir/(phase+".hmp-ready.json"),json.dumps(hmp_ready,sort_keys=True).encode()+b"\n")
         if self.image is not None:
-            m.wp94_image_open=self.image.observed(proc,birth,phase,m.wp94_image_pre)
+            m.wp94_image_open=self.image.observed(proc,birth,phase,m.wp94_image_pre,ready=hmp_ready)
+            if hmp_ready is not None:
+                need(hmp_ready["peer"]["after_ns"]<=m.wp94_image_open["observed_ns"],
+                     "strict disk observation did not follow the owned HMP prompt")
         raw=os.fdopen(os.open(m.log_path,os.O_RDONLY|os.O_NOFOLLOW),"rb")
         try:
             serial=os.fstat(raw.fileno()); one_reg(serial)
@@ -174,7 +230,8 @@ class Audit:
             fd=serial_writer(proc,raw)
             sock=m.mon; timeout=sock.gettimeout()
             try:
-                greeting=read_prompt(sock); parsed_banner(greeting)
+                if greeting is None:
+                    greeting=read_prompt(sock); parsed_banner(greeting)
                 started=time.monotonic_ns()
                 sock.settimeout(4); sock.sendall(QUERY+b"\n")
                 answer=read_prompt(sock); parsed_kvm(answer)
@@ -182,9 +239,12 @@ class Audit:
             finally:
                 sock.settimeout(timeout)
             after=peer.check_connected_peer(sock,proc,birth)
-            for k in ("pid","start_ticks","peer_uid","peer_gid","socket_dev","socket_ino"):
-                need(before[k]==after[k],"monitor or child rebound during KVM proof")
+            same_peer(before,after)
             need(before["after_ns"]<=started<ended<=after["before_ns"],"HMP outside peer interval")
+            if hmp_ready is not None:
+                same_peer(hmp_ready["peer"],after)
+                need(hmp_ready["peer"]["after_ns"]<=m.wp94_image_open["observed_ns"]<=started,
+                     "image-open/KVM request is outside the ready peer's interval")
             if self.image is not None:
                 self.image.confirm_open(proc,m.wp94_image_open,started)
             need(stable(os.stat(f"/proc/{proc.pid}/exe"))==self.id and serial_writer(proc,raw)==fd
@@ -194,6 +254,8 @@ class Audit:
                  "command":"info kvm","submit_ns":started,"reply_ns":ended,"com1_fd":fd,
                  "serial_dev":serial.st_dev,"serial_ino":serial.st_ino,"sealed":False,
                  "banner_sha256":hx(greeting),"hmp_sha256":hx(answer)}
+            if hmp_ready is not None:
+                row["hmp_ready"]=hmp_ready
             new_file(self.dir/(phase+".banner"),greeting); new_file(self.dir/(phase+".hmp"),answer)
             self.rows.append(row); m.wp94_raw_fd=raw
         except BaseException:
@@ -225,6 +287,19 @@ class Audit:
             greeting=(self.dir/(p+".banner")).read_bytes(); answer=(self.dir/(p+".hmp")).read_bytes()
             parsed_banner(greeting); parsed_kvm(answer)
             need(hx(greeting)==r["banner_sha256"] and hx(answer)==r["hmp_sha256"],"saved HMP evidence changed")
+            if self.ready_from_hmp:
+                h=r["hmp_ready"]
+                stored=json.dumps(h,sort_keys=True).encode()+b"\n"
+                need(len(stored)<=4096 and
+                     (self.dir/(p+".hmp-ready.json")).read_bytes()==stored and
+                     h["phase"]==p and h["banner_sha256"]==hx(greeting),
+                     "saved ready prompt proof changed")
+                same_peer(r["peer_before"],h["peer"]); same_peer(h["peer"],r["peer_after"])
+                opened=next(x for x in self.image.rows if x["phase"]==p)
+                need(opened["pre_ns"]<r["peer_before"]["before_ns"]<=r["peer_before"]["after_ns"]<=
+                     h["read_started_ns"]<h["read_completed_ns"]<=h["peer"]["before_ns"]<=h["peer"]["after_ns"]<=
+                     opened["observed_ns"]<=r["submit_ns"]<r["reply_ns"]<=r["peer_after"]["before_ns"],
+                     "retained ready prompt is not before exact disk/KVM admission")
         if self.mode=="witness":
             w=summary.get("wp94_module_heap") or {}
             identity=w.get("main_serial_identity")

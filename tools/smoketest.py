@@ -363,6 +363,13 @@ def main():
     args = ap.parse_args()
     if args.kvm and args.extra:
         ap.error("--kvm cannot be combined with external --extra")
+    ready_image = False
+    if os.environ.get("QAH_WP94_IMAGE_READY_HMP",""):
+        from wp94_runtime_observation import image_ready_enabled
+        try:
+            ready_image = image_ready_enabled(args)
+        except ValueError as error:
+            ap.error(str(error))
     wp94 = None
     wp94_evidence = None
     wp94_bind_peer = False
@@ -371,7 +378,10 @@ def main():
         try:
             opted_in = wp94_live_hook.mode(args)
             if args.wp94_host_plan:
-                print(json.dumps(wp94_live_hook.host_plan(opted_in, args.smp), ensure_ascii=False))
+                plan=wp94_live_hook.host_plan(opted_in,args.smp)
+                if ready_image:
+                    plan["image_open_order_proposal"]="same-peer exact HMP banner -> original same-inode RDWR -> single info kvm"
+                print(json.dumps(plan,ensure_ascii=False))
                 return
         except ValueError as error:
             ap.error(str(error))
@@ -842,6 +852,9 @@ def main():
     image_switch = os.environ.get("QAH_WP94_IMAGE_BIND", "")
     if image_switch not in ("", "1") or (image_switch == "1" and runtime_switch != "1"):
         sys.exit("BLOCKED: WP9.4 FAT observation requires exact runtime audit")
+    first_pin = os.environ.get("QAH_WP94_ORDINARY2_PIN_V3", "")
+    if first_pin not in ("", "1") or (first_pin == "1" and (image_switch != "1" or runtime_switch != "1")):
+        sys.exit("BLOCKED: proposed ordinary2 policy requires both observation gates")
     if runtime_switch == "1":
         from wp94_runtime_observation import Audit
         args._wp94_runtime = Audit(args)

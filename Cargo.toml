@@ -35,3 +35,14 @@ debug = "line-tables-only"
 
 [profile.release.package.userland]
 debug = false
+
+# Reproducible shipped boot EFI; deliberately do not create a PDB on this path.
+[profile.release.package.uefi-stub]
+debug = false
+
+# Explicit separate engineering build: cargo build -p uefi-stub --target x86_64-unknown-uefi --profile efi-debug
+[profile.efi-debug]
+inherits = "release"
+
+[profile.efi-debug.package.uefi-stub]
+debug = "line-tables-only"

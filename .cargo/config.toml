@@ -2,3 +2,7 @@
 # код по адресу 0x400000 (см. userland/user.ld), без отладочной информации.
 [target.x86_64-unknown-none]
 rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "strip=debuginfo"]
+
+# COFF release metadata must not depend on linker wall-clock time.
+[target.x86_64-unknown-uefi]
+rustflags = ["-C", "link-arg=/Brepro"]

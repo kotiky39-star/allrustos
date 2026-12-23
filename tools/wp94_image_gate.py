@@ -125,6 +125,42 @@ def profiles():
          "wrong reference contract")
     return doc["payloads"]
 
+V3_PROPOSED_ORDINARY2="3b8293d8ee24c7058ebb773fe4d9bd570d15bb31bddd00ade6bb958737dd6478"
+_V3_NEW_EFI="81a6445372f54bef276a66ccec412700ca8903db27fc5ac726209853a758abad"
+
+def proposed_ordinary2():
+    """Separate reviewed host evidence for exactly one proposed native lane."""
+    raw=bytes_file(Path(__file__).with_name("wp94_ordinary2_v3.proposal.json"),1024*1024)
+    need(hx(raw)==V3_PROPOSED_ORDINARY2,"foreign ordinary2 proposed payload seal")
+    p=strict_load(raw)
+    need(p["format"]=="WP94_PROPOSED_ORDINARY2_FAT_MEMBER_PIN_NOT_APPROVED" and
+         p["published"] is False and p["profile"]=="ordinary-off-smp2" and
+         p["reference_input_pin_sha256"]==PIN and p["witness_new_pin"] is None,
+         "proposal is not independently scoped ordinary-SMP2 host evidence")
+    key="efi/boot/bootx64.efi"
+    original=profiles()["ordinary-off"]
+    actual=p["exact_actual_members"]
+    need(len(actual)==len(original)==78 and actual.keys()==original.keys() and
+         {k for k in actual if actual[k]!=original[k]}=={key} and
+         p["changed_members"]==[key] and
+         original[key]["sha256"]==p["old_efi_sha256"] and
+         actual[key]=={"bytes":22528,"sha256":_V3_NEW_EFI} and p["new_efi_sha256"]==_V3_NEW_EFI,
+         "proposed gate altered payload other than exact verified EFI")
+    return actual
+
+def select_payload(mode,smp):
+    value=os.environ.get("QAH_WP94_ORDINARY2_PIN_V3","")
+    need(value in ("","1"),"unrecognized ordinary2 payload-policy switch")
+    if not value:
+        return profiles()[mode],PIN,"historical-v2"
+    need(mode=="ordinary-off" and type(smp) is int and smp==2 and
+         os.environ.get("QAH_WP94_IMAGE_LANE")=="ordinary-off-smp2" and
+         os.environ.get("QAH_WP94_BOOT_EFI_REPRO")=="1",
+         "V3 proposed pin is only for ordinary2 with the exact no-PDB release recipe")
+    return proposed_ordinary2(),V3_PROPOSED_ORDINARY2,"proposed-v3-ordinary2"
+
+
+
 def list_exact(fd):
     p=f"/proc/self/fd/{fd}"
     raw=tool(["/usr/lib/7zip/7z","l","-ba","-slt","-tFAT",p],fd)
@@ -173,6 +209,39 @@ def inspect_fd(fd,path,mode,expected):
     return {"pre":pre,"bpb_sha256":boot,"fsck_exit":0,"fsck_output_sha256":hx(fsck),
             "fat_members":expected,"fat_member_count":len(members)}
 
+def compiled_efi_bytes(root):
+    """Pinned Cargo's only legitimate linked target pair; no general alias waiver."""
+    p=root/"target/x86_64-unknown-uefi/release/uefi-stub.efi"
+    need(p.is_absolute() and p==p.resolve(),"noncanonical target EFI")
+    before=p.lstat()
+    need(stat.S_ISREG(before.st_mode) and before.st_nlink==2 and 1024<before.st_size<=1024*1024,
+         "unexpected Cargo EFI output type/link-count")
+    candidates=[]
+    base=p.parent/"build/uefi-stub"
+    need(base.is_dir() and base==base.resolve(),"Cargo EFI artifact directory is not canonical")
+    for d in base.iterdir():
+        need(d.is_dir() and not d.is_symlink() and re.fullmatch(r"[a-f0-9]{16}",d.name),
+             "unexpected Cargo EFI artifact group")
+        a=d/"out/uefi_stub.efi"
+        if not a.exists() and not a.is_symlink():continue
+        need(a==a.resolve() and stat.S_ISREG(a.lstat().st_mode),"linked or special Cargo EFI alias")
+        if inode(a.lstat())==inode(before):candidates.append(a)
+    need(len(candidates)==1,"missing/duplicate expected Cargo EFI alias")
+    alias=candidates[0]; a0=alias.lstat()
+    need(stable(a0)==stable(before),"Cargo EFI alias stat differs")
+    fd=os.open(p,os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+    try:
+        verify(fd,p,before)
+        got=body(fd,before.st_size,1024*1024)
+        verify(fd,p,before)
+        need(stable(alias.lstat())==stable(before),"Cargo EFI alias changed during read")
+        return got,{"dev":before.st_dev,"ino":before.st_ino,"links":before.st_nlink,
+                    "canonical_release":p.relative_to(root).as_posix(),"known_alias":alias.relative_to(root).as_posix(),
+                    "complete_sha256":hx(got)}
+    finally:os.close(fd)
+
+
+
 def current_staging(root,mode,expected):
     observed={}
     for sub in ("build/root","tools/fixtures"):
@@ -189,13 +258,15 @@ def current_staging(root,mode,expected):
     stamp=bytes_file(root/"build/.wp94-heap-mode",30)
     need(stamp==(b"witness\n" if mode=="witness" else b"off\n"),"wrong build feature stamp")
     need(bytes_file(root/"build/.volume-inventory-mode",30)==b"off\n","unrelated volume inventory mode")
-    gen={"kernel.elf":"build/kernel.elf","efi/boot/bootx64.efi":"target/x86_64-unknown-uefi/release/uefi-stub.efi"}
+    gen={"kernel.elf":"build/kernel.elf"}
     gen.update((k,"build/modules/"+k.split("/")[-1]) for k in expected if k.startswith("lib/modules/"))
     fresh={key:hash_file(root/file) for key,file in gen.items()}
-    need(all(fresh[k]==expected[k]["sha256"] for k in gen),"FAT EFI/kernel/module differs from build output")
+    efi,proof=compiled_efi_bytes(root)
+    fresh["efi/boot/bootx64.efi"]=proof["complete_sha256"]
+    need(all(fresh[k]==expected[k]["sha256"] for k in fresh),"FAT EFI/kernel/module differs from build output")
     return fresh
 
-def writable_fds(proc,held_inode):
+def writable_fds(proc,held_inode,*,samples=None):
     root=Path(f"/proc/{proc.pid}/fd"); out=[]
     for p in root.iterdir():
         if not p.name.isdigit():continue
@@ -204,6 +275,13 @@ def writable_fds(proc,held_inode):
         if inode(st)!=held_inode:continue
         fdinfo=(root.parent/"fdinfo"/p.name).read_text().splitlines()
         flags=[int(x.split(":",1)[1],8) for x in fdinfo if x.startswith("flags:")]
+        if samples is not None and len(samples)<16:
+            # Expose only matched inode numbers and kernel octal flag fields;
+            # never paths. This ordered prefix is sampled at the *unchanged*
+            # assertion below, not a complete FD inventory or an alternative.
+            samples.append({"fd":int(p.name),"dev":st.st_dev,"ino":st.st_ino,
+                            "regular":stat.S_ISREG(st.st_mode),"flags_octal":[oct(f) for f in flags[:4]],
+                            "flag_fields":len(flags)})
         need(len(flags)==1 and flags[0]&os.O_ACCMODE==os.O_RDWR and stat.S_ISREG(st.st_mode)
              and inode(p.stat())==held_inode,"selected QEMU image FD is foreign/read-only/rebound")
         out.append(int(p.name))
@@ -241,11 +319,12 @@ class ImageGate:
         d=os.environ.get("QAH_WP94_IMAGE_LEASE_FD","")
         need(re.fullmatch(r"[0-9]{1,2}",d),"no authorized inherited lease descriptor")
         self.lease=int(d); self.lock()
-        e=profiles()[mode]
+        e,payload_pin,payload_policy=select_payload(mode,args.smp)
         self.fd,_=open_file(self.path)
         try:
             self.data=inspect_fd(self.fd,self.path,mode,e)
-            self.data.update(mode=mode,smp=args.smp,reference_sha256=REFERENCE,payload_pin_sha256=PIN,
+            self.data.update(mode=mode,smp=args.smp,reference_sha256=REFERENCE,payload_pin_sha256=payload_pin,
+                 base_payload_pin_sha256=PIN,payload_pin_policy=payload_policy,
                  firmware_bios_sha256=hash_file(BIOS),staged_core_sha256=current_staging(self.root,mode,e))
             need(self.data["firmware_bios_sha256"]==BIOS_SHA,"wrong immutable BIOS firmware")
             self.lock(); same_pre_fd(self.fd,self.path,self.data["pre"])
@@ -262,13 +341,24 @@ class ImageGate:
         new_file(self.d/(phase+".image-pre.json"),json.dumps(start,sort_keys=True).encode()+b"\n")
         same_pre_fd(self.fd,self.path,before)
         return start
-    def observed(self,proc,birth,phase,start):
+    def observed(self,proc,birth,phase,start,*,ready=None):
         self.lock(); st=os.fstat(self.fd); one_reg(st)
         need(st.st_size==SIZE and stat.S_IMODE(st.st_mode)==0o600 and
              inode(st)==inode(self.path.lstat())==(start["pre"]["dev"],start["pre"]["ino"]),
              "guest open differs from held preboot image")
         c=qemu_image_argv(self.args,proc,phase)
-        fd=writable_fds(proc,inode(st))
+        samples=[] if ready is not None else None
+        try:
+            fd=writable_fds(proc,inode(st),samples=samples)
+        except (ValueError,OSError) as exc:
+            if samples is not None:
+                failure={"format":"wp94-strict-fd-rejection-1","phase":phase,"pid":birth.pid,
+                         "start_ticks":birth.start_ticks,"ready_banner_sha256":ready["banner_sha256"],
+                         "observation_failed_ns":time.monotonic_ns(),
+                         "sample_scope":"ordered same-inode prefix at the original assertion, not a full inventory",
+                         "failure_type":type(exc).__name__,"matching_fd_samples":samples}
+                new_file(self.d/(phase+".image-fd-rejected.json"),json.dumps(failure,sort_keys=True).encode()+b"\n")
+            raise
         need(proc.poll() is None and proc.pid==birth.pid,"wrong/dead QEMU for disk open")
         item={**start,"observed_ns":time.monotonic_ns(),"qemu_fd":fd,"drive":c,
               "pid":birth.pid,"start_ticks":birth.start_ticks}
