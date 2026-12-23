@@ -320,6 +320,8 @@ pub fn exit_current(code: i32) -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
+    // Отдельный WINDOWS lock: flush_on_exit уже отпустил SCHED.
+    crate::window::destroy_owned(pid);
     let (space, files, parent) = scheduler::with_current(|t| {
         let (space, files) = t.take_resources();
         (space, files, t.parent)
@@ -345,6 +347,8 @@ pub fn thread_exit() -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
+    // clone разделяет VM, но у каждой задачи собственный PID и владелец GUI.
+    crate::window::destroy_owned(pid);
     let space = scheduler::with_current(|t| t.space.take());
     if let Some(space) = space {
         if Arc::strong_count(&space) > 1 {
@@ -569,17 +573,4 @@ pub fn interrupt_foreground() -> bool {
     } else {
         false
     }
-}
-
-#[cfg(feature="wp87-witness")]
-pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
-    let path="/bin/pmsleep.elf";
-    let args=[String::from("pmsleep")];
-    let (space,frame)=prepare_image(path,&args)?;
-    scheduler::spawn_pinned_measurement(UserTaskSpec{
-        name:program_name(path),parent:scheduler::current_pid(),space,frame,
-        files:FileTable::new_std(),cwd:String::from("/"),
-        env: scheduler::with_current(|t| t.env.clone()), fs_base:0,
-        vmas:VmaList::new(),libs:Vec::new(),
-    },slot)
 }

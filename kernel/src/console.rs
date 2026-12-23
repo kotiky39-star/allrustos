@@ -20,11 +20,15 @@ use crate::window::{self, WindowId, TITLE_H};
 use crate::serial;
 use crate::sync::{SpinLock, StaticCell};
 
-use crate::utf8::{Decode, Decoder};
+#[path = "console/utf8.rs"]
+mod utf8;
+use utf8::{Decode, Decoder};
+
+#[path = "console/status_row.rs"]
+pub(crate) mod status_row;
 
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 128;
-const STATUS_ROWS: usize = 1;
 const TAB_WIDTH: usize = 8;
 
 /// Цвет текста по умолчанию.
@@ -32,8 +36,6 @@ pub const DEFAULT_FG: u32 = 0xD0D0D0;
 /// Цвет фона по умолчанию.
 pub const DEFAULT_BG: u32 = 0x0C0F16;
 const BOLD_DEFAULT_FG: u32 = 0xFFFFFF;
-const STATUS_FG: u32 = 0x0C0F16;
-const STATUS_BG: u32 = 0x4FA3D9;
 
 /// 16 базовых цветов ANSI (0-7 обычные, 8-15 яркие).
 const PALETTE: [u32; 16] = [
@@ -595,12 +597,6 @@ pub fn init() -> bool {
         }
     }
     console.clear_screen();
-    // Слой состояния: аллоцируем и заливаем фоном (текст придёт от statusd
-    // после старта композитора). При OOM слоя просто не будет — окно работает.
-    if let Some(mut sb) = Surface::new(fb.width(), GLYPH_HEIGHT * STATUS_ROWS, fmt) {
-        paint_status(&mut sb, "", "");
-        *STATUS_SURFACE.lock() = Some(sb);
-    }
     *CONSOLE.lock() = Some(console);
     true
 }
@@ -666,39 +662,18 @@ pub fn blink() {
     }
 }
 
-/// Обновляет строку состояния.
-/// Глобальный слой строки состояния (C1d-1): композитор blit-ит его поверх
-/// всех окон на (0,0), поэтому статус не ездит при перемещении окна консоли.
-/// До хэндовера (лог загрузки) слой невидим — это осознанная деградация:
-/// в B4 статус был виден в логе лишь побочно, рисуясь в то же окно, что текст.
-static STATUS_SURFACE: SpinLock<Option<Surface>> = SpinLock::new("status_bar", None);
+/// Для рабочего стола сохраняются только валидные часы из statusd.
+static STATUS_CLOCK: SpinLock<Option<status_row::Clock>> =
+    SpinLock::new("status_bar", None);
 
-/// Рисует строку состояния в поверхность (высота GLYPH_HEIGHT * STATUS_ROWS).
-fn paint_status(surface: &mut Surface, left: &str, right: &str) {
-    let width = surface.width();
-    surface.fill_rect(0, 0, width, GLYPH_HEIGHT * STATUS_ROWS, STATUS_BG);
-    let cols = width / GLYPH_WIDTH;
-    for (i, c) in left.chars().take(cols.saturating_sub(2)).enumerate() {
-        surface.draw_glyph((i + 1) * GLYPH_WIDTH, 0, font::glyph_char(c), STATUS_FG, STATUS_BG);
-    }
-    let start = cols.saturating_sub(right.chars().count() + 1);
-    for (i, c) in right.chars().take(cols).enumerate() {
-        if start + i < cols {
-            surface.draw_glyph((start + i) * GLYPH_WIDTH, 0, font::glyph_char(c), STATUS_FG, STATUS_BG);
-        }
-    }
+pub(crate) fn status_snapshot() -> Option<status_row::Clock> {
+    *STATUS_CLOCK.lock()
 }
 
-/// Доступ композитора к слою состояния (замок держится на время blit).
-pub fn with_status_surface<R>(f: impl FnOnce(&Surface) -> R) -> Option<R> {
-    STATUS_SURFACE.lock().as_ref().map(f)
-}
-
-/// Обновляет глобальную строку состояния (вызывает `statusd`).
-pub fn set_status(left: &str, right: &str) {
-    if let Some(s) = STATUS_SURFACE.lock().as_mut() {
-        paint_status(s, left, right);
-    }
+/// Прежний вход statusd. Его диагностические строки не являются слоем UI.
+pub fn set_status(_left: &str, right: &str) {
+    let next = status_row::Clock::from_status(right);
+    *STATUS_CLOCK.lock() = next;
 }
 
 /// B7: прокрутка scrollback колесом над консолью (delta > 0 = назад).

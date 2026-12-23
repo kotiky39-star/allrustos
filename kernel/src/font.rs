@@ -134,8 +134,6 @@ pub fn glyph_char(c: char) -> &'static [u8; 16] {
         v @ 0x0410..=0x044F => &RUSSIAN_8X16[(v - 0x0410) as usize],
         0x0401 => &RUSSIAN_8X16[64],
         0x0451 => &RUSSIAN_8X16[65],
-        // Знак номера на Shift+3 русской раскладки.
-        0x2116 => &[0, 0, 0, 0x90, 0x96, 0xDA, 0xDA, 0xB6, 0xB0, 0x96, 0x90, 0x90, 0x90, 0, 0, 0],
         _ => &UNKNOWN_GLYPH,
     }
 }

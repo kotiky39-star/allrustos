@@ -1,9 +1,11 @@
-//! Необязательный снимок DevicePath от того же EFI handle, на котором
+//! Снимки DevicePath/PartitionInfo того же EFI handle, на котором
 //! прочитан файл ядра. Это не защита от повреждённой/недоверенной прошивки.
 use core::ffi::c_void;
 use core::ptr::null_mut;
 
-use abi::boot_source::{ROUTE_MAX, RouteSample, UnknownSource};
+use abi::boot_source::{
+    KernelVolumeSample, PARTITION_INFO_PREFIX, PARTITION_INFO_REVISION, ROUTE_MAX, UnknownSource,
+};
 
 use crate::efi::{
     EFI_DEVICE_PATH_PROTOCOL_GUID, EFI_SUCCESS, EfiBootServices, EfiDevicePathProtocol, EfiGuid,
@@ -16,6 +18,14 @@ const DEVICE_PATH_UTILITIES_GUID: EfiGuid = EfiGuid::new(
     0xd706,
     0x437d,
     [0xb0, 0x37, 0xed, 0xb8, 0x2f, 0xb7, 0x72, 0xa4],
+);
+
+// UEFI 2.11 §13.18 Partition Information Protocol.
+const PARTITION_INFO_GUID: EfiGuid = EfiGuid::new(
+    0x8cf2_f62c,
+    0xbc9b,
+    0x4821,
+    [0x80, 0x8d, 0xec, 0x9e, 0xc4, 0x21, 0xa1, 0xa0],
 );
 
 type GetPathSize = unsafe extern "efiapi" fn(*const EfiDevicePathProtocol) -> usize;
@@ -56,6 +66,9 @@ unsafe fn resident_get_size(bs: *mut EfiBootServices) -> Result<GetPathSize, Unk
 /// полным читаемым объектом одного выделения, без переустановки, освобождения
 /// или мутации до завершения копии. EFI корректно определяет полный размер
 /// этого объекта; сам GET_PROTOCOL lifetime не закрепляет.
+/// PartitionInfo от этого же handle должен содержать как минимум Revision,
+/// а для поддержанной версии — весь доступный неизменный префикс через
+/// EndingLBA. Копируем его сразу, до других Boot Services вызовов.
 /// Заранее повреждённый ptr, ошибочная ёмкость/функция и недоверенная
 /// прошивка вне контракта. Лимит ниже ограничивает только Rust-копию и
 /// разбор, не то, сколько читает firmware GetDevicePathSize.
@@ -63,10 +76,31 @@ pub unsafe fn capture_trusted(
     bs: *mut EfiBootServices,
     image: EfiHandle,
     device: EfiHandle,
-) -> Result<RouteSample, UnknownSource> {
+) -> Result<KernelVolumeSample, UnknownSource> {
     if device.is_null() || bs.is_null() {
         return Err(UnknownSource::ProtocolUnavailable);
     }
+    let part = open_protocol::<u8>(
+        bs,
+        device,
+        image,
+        &PARTITION_INFO_GUID,
+        "OpenProtocol(KernelSourcePartitionInfo)",
+    )
+    .map_err(|_| UnknownSource::ProtocolUnavailable)?;
+    if part.is_null() {
+        return Err(UnknownSource::ProtocolUnavailable);
+    }
+    // SAFETY: заявленный UEFI PartitionInfo содержит читаемое LE поле Revision.
+    let revision = u32::from_le(unsafe { core::ptr::read_unaligned(part.cast::<u32>()) });
+    if revision != PARTITION_INFO_REVISION {
+        return Err(UnknownSource::PartitionInfoRejected);
+    }
+    let part_copy = {
+        // SAFETY: доверенный объект проверенной версии имеет читаемый
+        // 64-байтовый префикс. Не переносим указатель, имя или атрибуты.
+        unsafe { core::ptr::read_unaligned(part.cast::<[u8; PARTITION_INFO_PREFIX]>()) }
+    };
     // SAFETY: до получения DevicePath определяем резидентный callable;
     // время его жизни оговорено у capture_trusted.
     let get_size = unsafe { resident_get_size(bs) }?;
@@ -94,5 +128,5 @@ pub unsafe fn capture_trusted(
     // предпосылка доверенного захвата, не следствие одного числового cap.
     // Копируем сразу, не возвращая ни одного указателя прошивки.
     let bytes = unsafe { core::slice::from_raw_parts(path.cast::<u8>(), size) };
-    RouteSample::from_bytes(bytes)
+    KernelVolumeSample::from_reports(bytes, part_copy)
 }

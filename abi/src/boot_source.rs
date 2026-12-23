@@ -1,167 +1,250 @@
-//! Необязательное наблюдение источника чтения ядра. Не идентификатор
-//! диска, не подтверждение A/B/DATA и не разрешение записи.
+//! Opt-in observation of the GPT volume from which EFI read kernel.elf.
+//! No boot policy, physical disk identity, active-slot test, or write right.
 use crate::boot::{BOOT_INFO_MAGIC, BootInfo};
 
 pub const ROUTE_MAX: usize = 512;
+/// UEFI PartitionInfo revision 0x1000 through the GPT entry's EndingLBA.
+/// Neither Attributes nor PartitionName is transferred.
+pub const PARTITION_INFO_PREFIX: usize = 64;
+pub const PARTITION_INFO_REVISION: u32 = 0x1000;
 const HEADER: usize = 16;
-pub const WIRE_BYTES: usize = HEADER + ROUTE_MAX;
+const ROUTE: usize = HEADER + PARTITION_INFO_PREFIX;
+pub const WIRE_BYTES: usize = ROUTE + ROUTE_MAX;
 const SIGNATURE: [u8; 4] = *b"QBOR";
-const VERSION: u8 = 1;
-pub const BOOT_INFO_WITH_SOURCE_MAGIC: u64 = u64::from_le_bytes(*b"COSBOOT2");
+const VERSION: u8 = 2;
+pub const BOOT_INFO_WITH_SOURCE_MAGIC: u64 = u64::from_le_bytes(*b"COSBOOT3");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum UnknownSource {
-    ProtocolUnavailable,
-    PathRejected,
-    ChangedDuringRead,
+    ProtocolUnavailable = 1,
+    PathRejected = 2,
+    ChangedDuringRead = 3,
+    PartitionInfoRejected = 4,
+    PartitionMismatch = 5,
 }
 
-/// Собственная ограниченная копия одного наблюдения Device Path.
-/// Строки, адреса протоколов и синтетические идентификаторы не входят в контракт.
+/// The two EFI protocols' matching observation of a *partition*, not a disk GUID.
+/// No name, path string, pointer, or active-slot state is part of this fact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RouteSample {
+pub struct GptReadVolume {
+    pub partition_number: u32,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub partition_guid: [u8; 16],
+    pub partition_type: [u8; 16],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KernelVolumeSample {
     len: u16,
-    bytes: [u8; ROUTE_MAX],
+    path: [u8; ROUTE_MAX],
+    part_info: [u8; PARTITION_INFO_PREFIX],
+    identity: GptReadVolume,
 }
 
-impl RouteSample {
-    pub fn from_bytes(raw: &[u8]) -> Result<Self, UnknownSource> {
-        if raw.len() > ROUTE_MAX || !whole_route(raw) {
-            return Err(UnknownSource::PathRejected);
-        }
-        let mut bytes = [0; ROUTE_MAX];
-        bytes[..raw.len()].copy_from_slice(raw);
-        Ok(Self {
-            len: raw.len() as u16,
-            bytes,
-        })
-    }
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
-    }
+#[derive(Clone, Copy)]
+struct Hdp {
+    number: u32,
+    first: u64,
+    last: u64,
+    guid: [u8; 16],
 }
 
-/// Узкий профиль полного позиционного маршрута. Тело узлов остаётся
-/// непрозрачным: проверка формы не удостоверяет оборудование.
-fn whole_route(route: &[u8]) -> bool {
+/// A single complete device path with a hardware/ACPI prefix and a GPT HD
+/// node just before EndEntire. No fallback to a file path, raw disk or MBR.
+fn hd_from_path(path: &[u8]) -> Option<Hdp> {
+    if !(4..=ROUTE_MAX).contains(&path.len()) {
+        return None;
+    }
     let mut at = 0;
-    let mut has_bus_prefix = false;
-    let mut saw_partition = false;
-    while let Some(h) = route.get(at..at + 4) {
-        let n = usize::from(u16::from_le_bytes([h[2], h[3]]));
-        if n < 4 || n > route.len() - at {
-            return false;
+    let mut saw_bus = false;
+    let mut hdp = None;
+    while let Some(header) = path.get(at..at + 4) {
+        let n = usize::from(u16::from_le_bytes([header[2], header[3]]));
+        if n < 4 || n > path.len() - at {
+            return None;
         }
-        match (h[0], h[1]) {
-            (0x7f, 0xff) => return n == 4 && has_bus_prefix && at + n == route.len(),
-            (1 | 2, _) if !saw_partition && n > 4 => has_bus_prefix = true,
-            (3, _) if !saw_partition && n > 4 => {}
-            (4, 1) if has_bus_prefix && !saw_partition && n == 42 => {
-                let part = &route[at..at + n];
-                let number = u32::from_le_bytes(part[4..8].try_into().unwrap());
-                let start = u64::from_le_bytes(part[8..16].try_into().unwrap());
-                let blocks = u64::from_le_bytes(part[16..24].try_into().unwrap());
-                if number == 0
-                    || blocks == 0
-                    || start.checked_add(blocks).is_none()
-                    || !matches!((part[40], part[41]), (1, 1) | (2, 2))
-                {
-                    return false;
-                }
-                // Подпись раздела — часть фактически прочитанного маршрута,
-                // не самостоятельная физическая идентичность.
-                saw_partition = true;
+        match (header[0], header[1]) {
+            (0x7f, 0xff) => {
+                return if n == 4 && at + n == path.len() {
+                    hdp
+                } else {
+                    None
+                };
             }
-            _ => return false,
+            (1 | 2, _) if hdp.is_none() && n > 4 => saw_bus = true,
+            (3, _) if hdp.is_none() && n > 4 => {}
+            (4, 1) if hdp.is_none() && saw_bus && n == 42 => {
+                let part = &path[at..at + n];
+                let number = u32::from_le_bytes(part[4..8].try_into().unwrap());
+                let first = u64::from_le_bytes(part[8..16].try_into().unwrap());
+                let blocks = u64::from_le_bytes(part[16..24].try_into().unwrap());
+                let guid = part[24..40].try_into().unwrap();
+                if number == 0 || first == 0 || guid == [0; 16] || (part[40], part[41]) != (2, 2) {
+                    return None;
+                }
+                let last = first.checked_add(blocks.checked_sub(1)?)?;
+                hdp = Some(Hdp {
+                    number,
+                    first,
+                    last,
+                    guid,
+                });
+            }
+            _ => return None,
         }
         at += n;
     }
-    false
+    None
+}
+
+impl KernelVolumeSample {
+    pub fn from_reports(
+        path: &[u8],
+        part_info: [u8; PARTITION_INFO_PREFIX],
+    ) -> Result<Self, UnknownSource> {
+        let p = hd_from_path(path).ok_or(UnknownSource::PathRejected)?;
+        let b = &part_info;
+        let revision = u32::from_le_bytes(b[0..4].try_into().unwrap());
+        let typ = u32::from_le_bytes(b[4..8].try_into().unwrap());
+        let partition_type = b[16..32].try_into().unwrap();
+        let partition_guid = b[32..48].try_into().unwrap();
+        let first = u64::from_le_bytes(b[48..56].try_into().unwrap());
+        let last = u64::from_le_bytes(b[56..64].try_into().unwrap());
+        if revision != PARTITION_INFO_REVISION
+            || typ != 2
+            || b[8] > 1
+            || b[9..16].iter().any(|&v| v != 0)
+            || partition_type == [0; 16]
+            || partition_guid == [0; 16]
+            || first == 0
+            || last < first
+        {
+            return Err(UnknownSource::PartitionInfoRejected);
+        }
+        if (partition_guid, first, last) != (p.guid, p.first, p.last) {
+            return Err(UnknownSource::PartitionMismatch);
+        }
+        let mut bytes = [0; ROUTE_MAX];
+        bytes[..path.len()].copy_from_slice(path);
+        let identity = GptReadVolume {
+            partition_number: p.number,
+            first_lba: first,
+            last_lba: last,
+            partition_guid,
+            partition_type,
+        };
+        Ok(Self {
+            len: path.len() as u16,
+            path: bytes,
+            part_info,
+            identity,
+        })
+    }
+    pub fn device_path(&self) -> &[u8] {
+        &self.path[..usize::from(self.len)]
+    }
+    pub const fn identity(&self) -> GptReadVolume {
+        self.identity
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BootSourceObservation {
     Legacy,
     Unknown(UnknownSource),
-    FirmwarePath(RouteSample),
+    FirmwareGpt(KernelVolumeSample),
     Malformed,
 }
 
-/// Канонический байтовый формат, пригодный для копии из EfiLoaderData.
-/// Прочитанный путь — только свидетельство одного успешного чтения файла.
+/// Canonical copied bytes without native pointers. CRC is only a corruption
+/// check; two matching firmware protocols are not independently authenticated.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BootSourceWire([u8; WIRE_BYTES]);
 
+fn crc32(bytes: &[u8; WIRE_BYTES]) -> u32 {
+    let mut crc = !0u32;
+    for (i, &v) in bytes.iter().enumerate() {
+        crc ^= u32::from(if (8..12).contains(&i) { 0 } else { v });
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
 impl BootSourceWire {
-    /// Тот же реальный handle должен быть использован вокруг успешного чтения.
-    /// На хосте проверяется только кодировка и решение сравнения.
+    /// Both samples must be freshly copied around the *successful* read from
+    /// exactly the same EFI handle. They must match including their raw bytes.
     pub fn observed_read(
-        before: Result<RouteSample, UnknownSource>,
-        after: Result<RouteSample, UnknownSource>,
+        before: Result<KernelVolumeSample, UnknownSource>,
+        after: Result<KernelVolumeSample, UnknownSource>,
     ) -> Self {
         match (before, after) {
-            (Ok(first), Ok(second)) if first == second => Self::encode(Some(first), 0),
-            (Ok(_), Ok(_)) => Self::unknown(UnknownSource::ChangedDuringRead),
-            (Err(why), _) | (_, Err(why)) => Self::unknown(why),
+            (Ok(first), Ok(last)) if first == last => Self::encode(Some(first), 0),
+            (Ok(_), Ok(_)) => Self::encode(None, UnknownSource::ChangedDuringRead as u8),
+            (Err(why), _) | (_, Err(why)) => Self::encode(None, why as u8),
         }
     }
-
-    fn unknown(why: UnknownSource) -> Self {
-        Self::encode(
-            None,
-            match why {
-                UnknownSource::ProtocolUnavailable => 1,
-                UnknownSource::PathRejected => 2,
-                UnknownSource::ChangedDuringRead => 3,
-            },
-        )
-    }
-
-    fn encode(route: Option<RouteSample>, reason: u8) -> Self {
+    fn encode(sample: Option<KernelVolumeSample>, reason: u8) -> Self {
         let mut out = [0; WIRE_BYTES];
         out[..4].copy_from_slice(&SIGNATURE);
-        out[4] = VERSION;
-        out[5] = reason;
-        if let Some(route) = route {
-            out[6..8].copy_from_slice(&route.len.to_le_bytes());
-            out[HEADER..].copy_from_slice(&route.bytes);
+        (out[4], out[5]) = (VERSION, reason);
+        if let Some(s) = sample {
+            out[6..8].copy_from_slice(&s.len.to_le_bytes());
+            out[HEADER..ROUTE].copy_from_slice(&s.part_info);
+            out[ROUTE..].copy_from_slice(&s.path);
         }
+        let sum = crc32(&out);
+        out[8..12].copy_from_slice(&sum.to_le_bytes());
         Self(out)
     }
-
     pub const fn from_bytes(bytes: [u8; WIRE_BYTES]) -> Self {
         Self(bytes)
     }
-
     pub const fn bytes(&self) -> &[u8; WIRE_BYTES] {
         &self.0
     }
-
     fn decode(self) -> BootSourceObservation {
         let b = &self.0;
-        if b[..4] != SIGNATURE || b[4] != VERSION || b[8..HEADER].iter().any(|&v| v != 0) {
-            return BootSourceObservation::Malformed;
-        }
         let len = usize::from(u16::from_le_bytes([b[6], b[7]]));
-        if len > ROUTE_MAX || b[HEADER + len..].iter().any(|&v| v != 0) {
+        if b[..4] != SIGNATURE
+            || b[4] != VERSION
+            || b[12..HEADER].iter().any(|&v| v != 0)
+            || len > ROUTE_MAX
+            || b[ROUTE + len..].iter().any(|&v| v != 0)
+            || u32::from_le_bytes(b[8..12].try_into().unwrap()) != crc32(b)
+        {
             return BootSourceObservation::Malformed;
         }
-        match (b[5], len) {
-            (0, n) if n != 0 => RouteSample::from_bytes(&b[HEADER..HEADER + n]).map_or(
+        if b[5] == 0 && len != 0 {
+            return KernelVolumeSample::from_reports(
+                &b[ROUTE..ROUTE + len],
+                b[HEADER..ROUTE].try_into().unwrap(),
+            )
+            .map_or(
                 BootSourceObservation::Malformed,
-                BootSourceObservation::FirmwarePath,
-            ),
-            (1, 0) => BootSourceObservation::Unknown(UnknownSource::ProtocolUnavailable),
-            (2, 0) => BootSourceObservation::Unknown(UnknownSource::PathRejected),
-            (3, 0) => BootSourceObservation::Unknown(UnknownSource::ChangedDuringRead),
-            _ => BootSourceObservation::Malformed,
+                BootSourceObservation::FirmwareGpt,
+            );
         }
+        if len != 0 || b[HEADER..ROUTE].iter().any(|&v| v != 0) {
+            return BootSourceObservation::Malformed;
+        }
+        let reason = match b[5] {
+            1 => UnknownSource::ProtocolUnavailable,
+            2 => UnknownSource::PathRejected,
+            3 => UnknownSource::ChangedDuringRead,
+            4 => UnknownSource::PartitionInfoRejected,
+            5 => UnknownSource::PartitionMismatch,
+            _ => return BootSourceObservation::Malformed,
+        };
+        BootSourceObservation::Unknown(reason)
     }
 }
 
-/// В старом/выключенном BootInfo расширение вообще не читается.
+/// The old and unrecognized magic values cannot touch the optional tail.
 pub fn decode_handoff(
     magic: u64,
     read_tail: impl FnOnce() -> BootSourceWire,
@@ -184,11 +267,9 @@ impl BootInfoWithSource {
         Self { base, source }
     }
 }
-
 pub const BOOT_SOURCE_OFFSET: usize = core::mem::offset_of!(BootInfoWithSource, source);
 const _: () = {
     assert!(core::mem::size_of::<BootInfo>() == 136);
-    assert!(core::mem::offset_of!(BootInfoWithSource, base) == 0);
-    assert!(BOOT_SOURCE_OFFSET == core::mem::size_of::<BootInfo>());
-    assert!(core::mem::size_of::<BootInfoWithSource>() <= 4096);
+    assert!(BOOT_SOURCE_OFFSET == 136);
+    assert!(core::mem::size_of::<BootInfoWithSource>() == 728);
 };

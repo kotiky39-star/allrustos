@@ -18,7 +18,6 @@ mod window;
 mod font;
 mod framebuffer;
 mod gfx;
-mod icons;
 mod deskicons;
 mod input;
 mod theme;
@@ -53,8 +52,6 @@ mod syscall;
 mod time;
 mod tlb;
 mod tty;
-#[path = "console/utf8.rs"]
-mod utf8;
 mod vfs;
 mod vma;
 mod virtio;
@@ -130,17 +127,20 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             }
             abi::boot_source::decode_handoff(raw.magic, || {
                 let base = (HHDM_BASE + boot_info_phys) as *const u8;
-                // SAFETY: замыкание вызывается только для COSBOOT2 после
+                // SAFETY: замыкание вызывается только для COSBOOT3 после
                 // проверки выравнивания выделенной страницы. ABI гарантирует
                 // размещение байтового хвоста внутри этой страницы.
                 unsafe { core::ptr::read(base.add(BOOT_SOURCE_OFFSET).cast::<BootSourceWire>()) }
             })
         });
         match source {
-            BootSourceObservation::FirmwarePath(route) => serial_println!(
-                "[cos] boot-source: efi-path-observed bytes={} physical-device=unknown active-slot=unknown",
-                route.as_bytes().len(),
-            ),
+            BootSourceObservation::FirmwareGpt(volume) => {
+                let gpt = volume.identity();
+                serial_println!(
+                    "[cos] boot-source: efi-kernel-gpt-read partition={} lba={}..{} path-bytes={} physical-device=unknown active-slot=unknown",
+                    gpt.partition_number, gpt.first_lba, gpt.last_lba, volume.device_path().len(),
+                );
+            }
             BootSourceObservation::Legacy => serial_println!(
                 "[cos] boot-source: legacy-no-observation physical-device=unknown active-slot=unknown"
             ),

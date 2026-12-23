@@ -1,23 +1,44 @@
-//! Только локальные ABI-фикстуры. Это не вызов прошивки.
+//! Host-only bounded parser tests; no UEFI calls or partition writes.
 use abi::boot::{BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, MemoryMapInfo};
 use abi::boot_source::{
     BOOT_INFO_WITH_SOURCE_MAGIC, BOOT_SOURCE_OFFSET, BootInfoWithSource, BootSourceObservation,
-    BootSourceWire, ROUTE_MAX, RouteSample, UnknownSource, WIRE_BYTES, decode_handoff,
+    BootSourceWire, GptReadVolume, KernelVolumeSample, PARTITION_INFO_PREFIX,
+    PARTITION_INFO_REVISION, ROUTE_MAX, UnknownSource, WIRE_BYTES, decode_handoff,
 };
 use std::cell::Cell;
 
 const END: [u8; 4] = [0x7f, 0xff, 4, 0];
-const PCI_ROUTE: [u8; 10] = [1, 1, 6, 0, 0, 31, 0x7f, 0xff, 4, 0];
+const PREFIX: [u8; 6] = [1, 1, 6, 0, 0, 31];
+const GUID: [u8; 16] = [0xab; 16];
+const TYP: [u8; 16] = [0x9a; 16];
 
-fn same(route: &[u8]) -> BootSourceWire {
-    let v = RouteSample::from_bytes(route);
-    BootSourceWire::observed_read(v, v)
+fn path(first: u64, blocks: u64, num: u32, guid: [u8; 16]) -> Vec<u8> {
+    let mut node = [0; 42];
+    node[..4].copy_from_slice(&[4, 1, 42, 0]);
+    node[4..8].copy_from_slice(&num.to_le_bytes());
+    node[8..16].copy_from_slice(&first.to_le_bytes());
+    node[16..24].copy_from_slice(&blocks.to_le_bytes());
+    node[24..40].copy_from_slice(&guid);
+    node[40..42].copy_from_slice(&[2, 2]);
+    [PREFIX.as_slice(), &node, &END].concat()
 }
-
-fn decoded(wire: BootSourceWire) -> BootSourceObservation {
-    decode_handoff(BOOT_INFO_WITH_SOURCE_MAGIC, || wire)
+fn info(first: u64, last: u64, guid: [u8; 16], ty: [u8; 16]) -> [u8; PARTITION_INFO_PREFIX] {
+    let mut b = [0; PARTITION_INFO_PREFIX];
+    b[..4].copy_from_slice(&PARTITION_INFO_REVISION.to_le_bytes());
+    b[4] = 2;
+    b[16..32].copy_from_slice(&ty);
+    b[32..48].copy_from_slice(&guid);
+    b[48..56].copy_from_slice(&first.to_le_bytes());
+    b[56..64].copy_from_slice(&last.to_le_bytes());
+    b
 }
-
+fn good() -> KernelVolumeSample {
+    KernelVolumeSample::from_reports(&path(4096, 1024, 17, GUID), info(4096, 5119, GUID, TYP))
+        .unwrap()
+}
+fn decode(w: BootSourceWire) -> BootSourceObservation {
+    decode_handoff(BOOT_INFO_WITH_SOURCE_MAGIC, || w)
+}
 fn base() -> BootInfo {
     BootInfo {
         magic: BOOT_INFO_MAGIC,
@@ -47,174 +68,171 @@ fn base() -> BootInfo {
     }
 }
 
-fn child(lo: u64, blocks: u64, code: (u8, u8)) -> Vec<u8> {
-    let mut node = [0; 42];
-    node[..4].copy_from_slice(&[4, 1, 42, 0]);
-    node[4..8].copy_from_slice(&1u32.to_le_bytes());
-    node[8..16].copy_from_slice(&lo.to_le_bytes());
-    node[16..24].copy_from_slice(&blocks.to_le_bytes());
-    node[24..40].copy_from_slice(&[42; 16]);
-    (node[40], node[41]) = code;
-    [PCI_ROUTE[..6].to_vec(), node.to_vec(), END.to_vec()].concat()
-}
-
 #[test]
-fn legacy_and_unknown_bootinfo_magic_never_access_the_allocated_tail() {
+fn legacy_and_unsupported_magic_never_access_tail() {
     assert_eq!(
-        decode_handoff(BOOT_INFO_MAGIC, || panic!("legacy must not inspect tail")),
+        decode_handoff(BOOT_INFO_MAGIC, || panic!("legacy tail")),
         BootSourceObservation::Legacy
     );
-    assert_eq!(
-        decode_handoff(99, || panic!("unknown ABI must not inspect tail")),
-        BootSourceObservation::Malformed
-    );
-    assert_eq!(core::mem::size_of::<BootInfo>(), 136);
-}
-
-#[test]
-fn explicit_v2_layout_preserves_prefix_and_reads_exactly_once() {
-    let v1 = base();
-    let v2 = BootInfoWithSource::new(v1, same(&PCI_ROUTE));
-    assert_eq!(v1.magic, BOOT_INFO_MAGIC);
-    assert_eq!(v2.base.magic, BOOT_INFO_WITH_SOURCE_MAGIC);
-    assert_eq!(BOOT_SOURCE_OFFSET, core::mem::size_of::<BootInfo>());
-    assert_eq!(
-        core::mem::size_of::<BootInfoWithSource>(),
-        BOOT_SOURCE_OFFSET + WIRE_BYTES
-    );
-    let n = Cell::new(0);
-    let p = decode_handoff(v2.base.magic, || {
-        n.set(n.get() + 1);
-        v2.source
-    });
-    assert_eq!(n.get(), 1);
-    let BootSourceObservation::FirmwarePath(route) = p else {
-        panic!("missing diagnostic path");
-    };
-    assert_eq!(route.as_bytes(), &PCI_ROUTE);
-}
-
-#[test]
-fn absence_or_changed_route_never_mints_an_observation() {
-    let before = RouteSample::from_bytes(&PCI_ROUTE);
-    let mut another = PCI_ROUTE;
-    another[5] = 12;
-    let after = RouteSample::from_bytes(&another);
-    assert_eq!(
-        decoded(BootSourceWire::observed_read(before, after)),
-        BootSourceObservation::Unknown(UnknownSource::ChangedDuringRead)
-    );
-    for pair in [
-        (Err(UnknownSource::ProtocolUnavailable), before),
-        (before, Err(UnknownSource::ProtocolUnavailable)),
-    ] {
+    for tag in [0, u64::from_le_bytes(*b"COSBOOT2"), 99] {
         assert_eq!(
-            decoded(BootSourceWire::observed_read(pair.0, pair.1)),
-            BootSourceObservation::Unknown(UnknownSource::ProtocolUnavailable)
-        );
-    }
-    assert_eq!(
-        decoded(BootSourceWire::observed_read(
-            before,
-            Err(UnknownSource::PathRejected)
-        )),
-        BootSourceObservation::Unknown(UnknownSource::PathRejected)
-    );
-}
-
-#[test]
-fn abbreviated_multi_instance_truncated_and_unbounded_paths_are_rejected() {
-    let valid = child(40, 120, (2, 2));
-    assert_eq!(RouteSample::from_bytes(&valid).unwrap().as_bytes(), &valid);
-    let mut multi = PCI_ROUTE.to_vec();
-    multi[7] = 1;
-    multi.extend_from_slice(&PCI_ROUTE);
-    let mut oversized = vec![0; ROUTE_MAX + 1];
-    oversized[..6].copy_from_slice(&PCI_ROUTE[..6]);
-    for invalid in [
-        &[][..],
-        &END[..],
-        &PCI_ROUTE[..8],
-        &valid[6..],
-        &multi,
-        &oversized,
-    ] {
-        assert_eq!(
-            RouteSample::from_bytes(invalid),
-            Err(UnknownSource::PathRejected)
-        );
-    }
-}
-
-#[test]
-fn wrapped_or_zero_hd_geometry_and_unknown_forms_are_refused() {
-    for invalid in [
-        child(u64::MAX, 2, (2, 2)),
-        child(5, 0, (2, 2)),
-        child(5, 2, (2, 1)),
-        child(5, 2, (3, 3)),
-    ] {
-        assert_eq!(
-            RouteSample::from_bytes(&invalid),
-            Err(UnknownSource::PathRejected)
-        );
-    }
-}
-
-#[test]
-fn unknown_version_reserved_bytes_and_false_length_are_not_route_evidence() {
-    let clean = *same(&PCI_ROUTE).bytes();
-    for at in [0, 4, 5, 8, 15, 16 + PCI_ROUTE.len()] {
-        let mut b = clean;
-        b[at] ^= 0x40;
-        assert_eq!(
-            decoded(BootSourceWire::from_bytes(b)),
+            decode_handoff(tag, || panic!("unknown tail")),
             BootSourceObservation::Malformed
         );
     }
-    let mut b = clean;
-    b[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
-    assert_eq!(
-        decoded(BootSourceWire::from_bytes(b)),
-        BootSourceObservation::Malformed
-    );
-    b = clean;
-    b[6..8].copy_from_slice(&9u16.to_le_bytes());
-    assert_eq!(
-        decoded(BootSourceWire::from_bytes(b)),
-        BootSourceObservation::Malformed
-    );
+    assert_eq!(core::mem::size_of::<BootInfo>(), 136);
 }
-
 #[test]
-fn wire_owns_reported_bytes_without_synthetic_pointer_or_textual_id() {
-    let mut v = PCI_ROUTE;
-    let sample = RouteSample::from_bytes(&v).unwrap();
-    v.fill(0x33);
-    assert_eq!(sample.as_bytes(), &PCI_ROUTE);
-    let w = BootSourceWire::observed_read(Ok(sample), Ok(sample));
-    assert_eq!(&w.bytes()[16..16 + PCI_ROUTE.len()], &PCI_ROUTE);
-    assert!(w.bytes()[16 + PCI_ROUTE.len()..].iter().all(|&b| b == 0));
-}
-
-#[test]
-fn exactly_512_bytes_are_representable_without_lookahead() {
-    let mut bs = Vec::new();
-    for _ in 0..84 {
-        bs.extend_from_slice(&PCI_ROUTE[..6]);
-    }
-    // 84*6 + another 4-byte node is not in the strict profile; use a larger
-    // initial bus node while keeping one complete terminator: 508+4.
-    bs.splice(0..6, [1, 1, 10, 0, 0, 31, 0, 0, 0, 0]);
-    bs.extend_from_slice(&END);
-    assert_eq!(bs.len(), ROUTE_MAX);
-    let BootSourceObservation::FirmwarePath(observed) = decoded(same(&bs)) else {
-        panic!("exactly max-sized route dropped");
+fn v3_prefix_and_two_matching_gpt_reports_round_trip() {
+    let p = good();
+    let original = base();
+    let packet = BootInfoWithSource::new(original, BootSourceWire::observed_read(Ok(p), Ok(p)));
+    assert_eq!(original.magic, BOOT_INFO_MAGIC);
+    assert_eq!(packet.base.magic, BOOT_INFO_WITH_SOURCE_MAGIC);
+    assert_eq!(BOOT_SOURCE_OFFSET, 136);
+    assert_eq!(core::mem::size_of::<BootInfoWithSource>(), 728);
+    let access = Cell::new(0);
+    let BootSourceObservation::FirmwareGpt(v) = decode_handoff(packet.base.magic, || {
+        access.set(access.get() + 1);
+        packet.source
+    }) else {
+        panic!("missing observation")
     };
-    assert_eq!(observed.as_bytes(), &bs);
-    bs.push(0);
+    assert_eq!(access.get(), 1);
+    assert_eq!(v.device_path(), path(4096, 1024, 17, GUID));
     assert_eq!(
-        RouteSample::from_bytes(&bs),
-        Err(UnknownSource::PathRejected)
+        v.identity(),
+        GptReadVolume {
+            partition_number: 17,
+            first_lba: 4096,
+            last_lba: 5119,
+            partition_guid: GUID,
+            partition_type: TYP
+        }
     );
+}
+#[test]
+fn exact_512_byte_bound_and_complete_gpt_hd_required() {
+    let part = info(4096, 5119, GUID, TYP);
+    let good = path(4096, 1024, 17, GUID);
+    let mut bound = vec![0; ROUTE_MAX - 46];
+    bound[..4].copy_from_slice(&[1, 1, 0xd2, 1]);
+    bound.extend_from_slice(&good[6..]);
+    assert_eq!(bound.len(), ROUTE_MAX);
+    assert_eq!(
+        KernelVolumeSample::from_reports(&bound, part)
+            .unwrap()
+            .device_path(),
+        bound
+    );
+    let mut large = bound.clone();
+    large.push(0);
+    let mut multi = good.clone();
+    multi[49] = 1;
+    let mut mbr = good.clone();
+    mbr[46..48].copy_from_slice(&[1, 1]);
+    let mut no_hd = PREFIX.to_vec();
+    no_hd.extend(END);
+    let mut wrong_len = good.clone();
+    wrong_len[8] = 3;
+    let mut repeated = good[..48].to_vec();
+    repeated.extend_from_slice(&good[6..]);
+    for b in [
+        large,
+        multi,
+        mbr,
+        no_hd,
+        wrong_len,
+        repeated,
+        good[..51].to_vec(),
+        path(0, 1024, 17, GUID),
+        path(4096, 0, 17, GUID),
+        path(4096, 1024, 0, GUID),
+        path(4096, 1024, 17, [0; 16]),
+        path(u64::MAX, 2, 17, GUID),
+    ] {
+        assert_eq!(
+            KernelVolumeSample::from_reports(&b, part),
+            Err(UnknownSource::PathRejected)
+        );
+    }
+}
+#[test]
+fn partition_header_type_extent_and_signature_must_match() {
+    let p = path(4096, 1024, 17, GUID);
+    let valid = info(4096, 5119, GUID, TYP);
+    for (offset, value) in [(0, 1), (4, 1), (8, 2), (9, 1)] {
+        let mut b = valid;
+        b[offset] = value;
+        assert_eq!(
+            KernelVolumeSample::from_reports(&p, b),
+            Err(UnknownSource::PartitionInfoRejected)
+        );
+    }
+    for b in [
+        info(4096, 5119, [0; 16], TYP),
+        info(4096, 5119, GUID, [0; 16]),
+        info(4096, 4095, GUID, TYP),
+    ] {
+        assert_eq!(
+            KernelVolumeSample::from_reports(&p, b),
+            Err(UnknownSource::PartitionInfoRejected)
+        );
+    }
+    for b in [
+        info(4096, 5119, [5; 16], TYP),
+        info(4095, 5119, GUID, TYP),
+        info(4096, 5118, GUID, TYP),
+    ] {
+        assert_eq!(
+            KernelVolumeSample::from_reports(&p, b),
+            Err(UnknownSource::PartitionMismatch)
+        );
+    }
+}
+#[test]
+fn missing_or_changed_observation_never_mints_an_identity() {
+    let p = good();
+    let mut other_path = path(4096, 1024, 17, GUID);
+    other_path[5] = 12;
+    let q = KernelVolumeSample::from_reports(&other_path, info(4096, 5119, GUID, TYP)).unwrap();
+    let changed_info = KernelVolumeSample::from_reports(
+        &path(4096, 1024, 17, GUID),
+        info(4096, 5119, GUID, [7; 16]),
+    )
+    .unwrap();
+    for after in [q, changed_info] {
+        assert_eq!(
+            decode(BootSourceWire::observed_read(Ok(p), Ok(after))),
+            BootSourceObservation::Unknown(UnknownSource::ChangedDuringRead)
+        );
+    }
+    for why in [
+        UnknownSource::ProtocolUnavailable,
+        UnknownSource::PathRejected,
+        UnknownSource::PartitionInfoRejected,
+        UnknownSource::PartitionMismatch,
+    ] {
+        assert_eq!(
+            decode(BootSourceWire::observed_read(Ok(p), Err(why))),
+            BootSourceObservation::Unknown(why)
+        );
+        assert_eq!(
+            decode(BootSourceWire::observed_read(Err(why), Ok(p))),
+            BootSourceObservation::Unknown(why)
+        );
+    }
+}
+#[test]
+fn copied_wire_corruption_is_detected_and_reserved_bytes_canonical() {
+    let p = good();
+    let w = BootSourceWire::observed_read(Ok(p), Ok(p));
+    for i in [0, 4, 5, 6, 8, 12, 16, 30, 55, 80, 100, WIRE_BYTES - 1] {
+        let mut b = *w.bytes();
+        b[i] ^= 1;
+        assert_eq!(
+            decode(BootSourceWire::from_bytes(b)),
+            BootSourceObservation::Malformed
+        );
+    }
 }
