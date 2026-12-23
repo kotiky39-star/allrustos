@@ -57,7 +57,14 @@ pub const SYS_WINDOW_RESIZE: u64 = 23;
 pub const SYS_CLIPBOARD_SET: u64 = 24;
 pub const SYS_CLIPBOARD_GET: u64 = 25;
 pub const SYS_READDIR: u64 = 26;
+/// Старший бит buf_len: либо весь каталог, либо EFBIG без частичного ответа.
+pub const READDIR_COMPLETE: u64 = 1 << 63;
+pub const READDIR_MAX: usize = 64 * 1024;
 pub const SYS_SPAWN: u64 = 27;
+/// Старший бит args_len: строка целиком становится argv[1], включая пробелы.
+pub const SPAWN_ONE_ARG: u64 = 1 << 63;
+/// Максимальная длина строки системного вызова в байтах UTF-8.
+pub const MAX_PATH_BYTES: usize = 1024;
 pub const SYS_SETTINGS_SET: u64 = 28;
 pub const SYS_SETTINGS_GET: u64 = 29;
 /// `socket(domain, type, proto) -> fd` (только AF_INET/SOCK_DGRAM).
@@ -130,8 +137,46 @@ pub const SYS_ALARM: u64 = 58;
 /// or -ENOSPC without a partial write when the supplied buffer cannot fit it.
 // Номер 58 оставлен для SYS_ALARM (WP11.5).
 pub const SYS_GETENV: u64 = 59;
+/// WP16.1: create_new_file(path, path_len, data, data_len) -> byte count.
+/// Canonical absolute FAT path; fails if the name already exists. Both byte
+/// ranges are copied before VFS; requires exclusive caller VM. No descriptor,
+/// explicit close, flush, replacement, rollback, or power-loss guarantee.
+/// Read `create_new_file::decode` for the create-specific error encoding.
+pub const SYS_CREATE_NEW_FILE: u64 = 60;
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 60;
+pub const SYSCALL_COUNT: u64 = 61;
+
+pub mod create_new_file {
+    use super::errno;
+
+    pub const MAX_PATH_BYTES: usize = 1024;
+    pub const MAX_DATA_BYTES: usize = 2048;
+
+    /// A returned negative errno carries this modifier only if the submitted
+    /// new name may already be visible (possibly with incomplete contents).
+    /// It is not part of the ordinary errno space or an overwrite indication.
+    pub const MAY_EXIST_MASK: i64 = 0x1_0000;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Error {
+        pub cause: i64,
+        pub new_name_may_exist: bool,
+    }
+
+    pub fn decode(raw: i64) -> Result<usize, Error> {
+        if raw >= 0 && raw <= MAX_DATA_BYTES as i64 {
+            return Ok(raw as usize);
+        }
+        if let Some(encoded) = raw.checked_neg() {
+            let code = encoded & !MAY_EXIST_MASK;
+            if raw < 0 && (1..=4095).contains(&code) {
+                return Err(Error { cause: code, new_name_may_exist: encoded & MAY_EXIST_MASK != 0 });
+            }
+        }
+        // A malformed result does not authorize assuming nothing was created.
+        Err(Error { cause: errno::EIO, new_name_may_exist: true })
+    }
+}
 
 /// Флаги защиты для mmap/mprotect.
 pub mod mman {
