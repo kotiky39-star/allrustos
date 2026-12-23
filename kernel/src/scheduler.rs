@@ -22,7 +22,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::sys::errno::{EAGAIN, EBUSY, ECHILD, EINVAL, ENOMEM, ESRCH};
+use abi::sys::errno::{EAGAIN, EINVAL, ENOMEM, ESRCH};
 
 use crate::arch::idt::{self, TrapFrame};
 use crate::arch::{cpu, gdt, percpu};
@@ -161,16 +161,6 @@ pub struct Task {
 }
 
 mod sleep_wake;
-mod gui_reaper;
-#[cfg(feature = "wp116-statusd-live-pair")]
-mod live_status;
-#[cfg(feature = "wp116-statusd-live-pair")]
-mod status_role;
-#[cfg(feature = "wp116-statusd-revoke-observer")]
-mod status_observation;
-#[cfg(feature = "wp116-statusd-revoke-observer")]
-pub(crate) use status_observation::RetirementReceipt;
-use gui_reaper::{Birth, GuiReaper, Refusal};
 #[cfg(feature="wp87-exact")]
 mod deadline;
 #[cfg(feature="wp87-exact")]
@@ -204,9 +194,6 @@ struct Scheduler {
     idle_count: usize,
     next_pid: Pid,
     foreground: Pid,
-    gui_reaper: GuiReaper,
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    status_lane: status_role::Gate<live_status::Peers>,
 }
 
 impl Scheduler {
@@ -530,10 +517,7 @@ pub fn init() {
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
     *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1,
-        idle_count: 1, foreground: 0, gui_reaper: GuiReaper::default(),
-        #[cfg(feature = "wp116-statusd-live-pair")]
-        status_lane: status_role::Gate::new(),
-    });
+        idle_count: 1, foreground: 0 });
     percpu::current().current_pid.store(IDLE_PID, Ordering::Relaxed);
     percpu::current().idle_pid.store(IDLE_PID, Ordering::Relaxed);
     #[cfg(feature="wp87-exact")]
@@ -606,27 +590,9 @@ pub fn is_running() -> bool {
     SCHED.lock().is_some()
 }
 
-fn insert_task(task: Task, foreground: bool, measure: bool, birth: Birth) -> Result<Pid, i64> {
-    insert_task_inner(task, foreground, measure, birth,
-        #[cfg(feature = "wp116-statusd-live-pair")]
-        None)
-}
-
-fn insert_task_inner(mut task: Task, foreground: bool, _measure: bool, birth: Birth,
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    status: Option<live_status::Launch>,
-) -> Result<Pid, i64> {
+fn insert_task(mut task: Task, foreground: bool, _measure: bool) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
-    // Select a live parent with the same SCHED lock as publication and exit.
-    task.parent = sched.gui_reaper.resolve(birth, task.parent, |pid| {
-        let owner = sched.tasks.get(&pid)?;
-        (!owner.is_idle && !owner.killed && !matches!(owner.state, TaskState::Zombie(_)))
-            .then_some(owner.kind)
-    }).map_err(|why| match why {
-        Refusal::AlreadyRegistered => EBUSY,
-        Refusal::NoShellForInit | Refusal::NoInit => ECHILD,
-    })?;
     if sched.tasks.len() - sched.idle_count >= MAX_NONIDLE_TASKS {
         return Err(EAGAIN);
     }
@@ -640,25 +606,7 @@ fn insert_task_inner(mut task: Task, foreground: bool, _measure: bool, birth: Bi
     if home as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
     #[cfg(feature="wp87-witness")]
     if _measure && !crate::time::audit::bind(pid,home) {return Err(EINVAL);}
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    if let Some(launch) = status {
-        if birth != Birth::Inherit || task.parent != launch.ticket.owner.pid
-            || !live_status::owner_live(sched, task.parent)
-        {
-            drop(guard);
-            drop(launch);
-            return Err(ECHILD);
-        }
-        if let Err(peers) = sched.status_lane.publish(launch.ticket, pid, launch.peers) {
-            drop(guard);
-            drop(peers);
-            return Err(ECHILD);
-        }
-    }
     sched.tasks.insert(pid, Box::new(task));
-    sched.gui_reaper.publish(birth, pid);
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    if birth == Birth::Init { sched.status_lane.register(pid); }
     if foreground {
         sched.foreground = pid;
     }
@@ -733,7 +681,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         sleep_tsc: 0,
         #[cfg(feature="wp87-exact")]
         run: deadline::policy::Run::default(),
-    }, false, false, Birth::Inherit)
+    }, false, false)
 }
 
 /// Параметры нового пользовательского процесса.
@@ -759,38 +707,23 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
 /// When opening the terminal for a pipeline's first task, publish the
 /// foreground PID before the ready task can reach ring 3 on another CPU.
 pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Result<Pid, i64> {
-    spawn_user_inner(spec, foreground, None, Birth::Inherit)
-}
-
-/// Only the boot path may register an init, before the task is runnable.
-pub(crate) fn spawn_gui_init(spec: UserTaskSpec) -> Result<Pid, i64> {
-    spawn_user_inner(spec, false, None, Birth::Init)
-}
-
-/// Kernel GUI launch. Inherit files/environment as supplied but resolve its
-/// waiting parent at insertion time, not when reading the executable.
-pub(crate) fn spawn_desktop(spec: UserTaskSpec) -> Result<Pid, i64> {
-    spawn_user_inner(spec, false, None, Birth::Desktop)
+    spawn_user_inner(spec, foreground, None)
 }
 
 #[cfg(feature="wp87-witness")]
 pub(crate) fn spawn_pinned_measurement(spec: UserTaskSpec,slot:u32)->Result<Pid,i64>{
     if !online_mask().contains(slot){return Err(EINVAL);}
-    spawn_user_inner(spec, false, Some(slot), Birth::Inherit)
+    spawn_user_inner(spec, false, Some(slot))
 }
 
-fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, pin: Option<u32>, birth: Birth) -> Result<Pid, i64> {
-    insert_task(make_user_task(spec,pin)?, foreground, pin.is_some(), birth)
-}
-
-fn make_user_task(spec: UserTaskSpec, pin: Option<u32>) -> Result<Task, i64> {
+fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, pin: Option<u32>) -> Result<Pid, i64> {
     let stack = KernelStack::new().ok_or(ENOMEM)?;
     let top = stack.top();
     let frame_addr = top - size_of::<TrapFrame>() as u64;
     // SAFETY: кадр помещается в вершину только что выделенного стека; выравнивание 16.
     unsafe { core::ptr::write(frame_addr as *mut TrapFrame, spec.frame) };
     let context = build_initial_context(frame_addr, idt::trap_exit_address(), 0, 0);
-    Ok(Task {
+    insert_task(Task {
         pid: 0,
         parent: spec.parent,
         name: spec.name,
@@ -828,7 +761,7 @@ fn make_user_task(spec: UserTaskSpec, pin: Option<u32>) -> Result<Task, i64> {
         sleep_tsc: 0,
         #[cfg(feature="wp87-exact")]
         run: deadline::policy::Run::default(),
-    })
+    }, foreground, pin.is_some())
 }
 
 /// Пустой AP не ждёт в общей очереди ради попытки забрать чужую задачу.
@@ -1368,12 +1301,7 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
         let TaskState::Zombie(code) = task.state else { unreachable!() };
         return Reap::Done(pid, code, task);
     }
-    // A boot-registered GUI init may block in wait(-1) even before its
-    // first child. Arrival does not need to wake it: the child's exit and
-    // post-switch acknowledgement already wake the actual parent.
-    if !sched.tasks.values().any(|t| matches(t))
-        && !sched.gui_reaper.wait_when_empty(parent, filter, block)
-    {
+    if !sched.tasks.values().any(|t| matches(t)) {
         return Reap::NoChildren;
     }
     if block {
@@ -1389,20 +1317,15 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
 /// и будит родителя. После вызова задача больше не выбирается планировщиком.
 pub fn mark_current_zombie(code: i32, new_parent: Pid) {
     let mut to_wake = Vec::new();
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    let status_retired;
     {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else { return };
         let current = percpu::current().current_pid.load(Ordering::Relaxed);
-        #[cfg(feature = "wp116-statusd-live-pair")]
-        { status_retired = live_status::detach(sched, current); }
         let parent = {
             let task = sched.tasks.get_mut(&current).expect("current task vanished");
             task.state = TaskState::Zombie(code);
             task.parent
         };
-        let new_parent = sched.gui_reaper.retire(current, parent, new_parent);
         for task in sched.tasks.values_mut() {
             if task.parent == current && task.pid != current && !task.is_idle {
                 task.parent = new_parent;
@@ -1419,19 +1342,11 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
             sched.foreground = 0;
         }
     }
-    #[cfg(feature = "wp116-statusd-revoke-observer")]
-    let receipt = status_retired.receipt;
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    drop(status_retired);
     for p in to_wake {
         wake_task(p, TaskState::BlockedWait);
     }
     // Другой CPU примет reschedule-IPI; свой (текущий) переключим здесь.
     percpu::current().need_resched.store(true, Ordering::Relaxed);
-    #[cfg(feature = "wp116-statusd-revoke-observer")]
-    if let Some(receipt) = receipt {
-        status_observation::emit_retirement(receipt, status_observation::RetireCause::Exit);
-    }
 }
 
 /// WP11.5: замена таймера под тем же замком, что и обработка тика.
@@ -1610,37 +1525,3 @@ pub(crate) fn boot_idle_only()->bool{
     let g=SCHED.lock();
     g.as_ref().is_some_and(|s|s.tasks.len()==s.idle_count && s.tasks.values().all(|t|t.is_idle))
 }
-
-#[cfg(feature = "wp116-statusd-live-pair")]
-pub(crate) fn start_bound_statusd(
-    owner: Pid,
-    build: impl FnOnce(FileTable) -> Result<UserTaskSpec, i64>,
-) -> Result<Pid, i64> {
-    let (files, launch) = live_status::make_launch(owner)?;
-    let ticket = launch.ticket;
-    let result = build(files).and_then(|spec|
-        insert_task_inner(make_user_task(spec,None)?, false, false, Birth::Inherit, Some(launch)));
-    if result.is_err() { live_status::abort(ticket); }
-    result
-}
-
-#[cfg(feature = "wp116-statusd-live-pair")]
-pub(crate) fn statusd_restricted() -> bool { live_status::restricted() }
-
-#[cfg(all(feature = "wp116-statusd-live-pair", not(feature = "wp116-statusd-revoke-observer")))]
-pub(crate) fn statusd_revoke_exec() { live_status::revoke_exec(); }
-
-#[cfg(feature = "wp116-statusd-revoke-observer")]
-pub(crate) fn statusd_revoke_exec_observed() -> Option<RetirementReceipt> {
-    live_status::revoke_exec_observed()
-}
-
-#[cfg(feature = "wp116-statusd-revoke-observer")]
-pub(crate) fn statusd_exec_committed(receipt: Option<RetirementReceipt>) {
-    if let Some(receipt) = receipt {
-        status_observation::emit_retirement(receipt, status_observation::RetireCause::Exec);
-    }
-}
-
-#[cfg(feature = "wp116-statusd-live-pair")]
-pub(crate) fn statusd_mirror(packet: crate::status_service_wire::Packet) { live_status::mirror(packet); }

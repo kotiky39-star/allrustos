@@ -26,16 +26,9 @@ SECTIONS
         __text_end = .;
     } :text
 
-    /* Keep immutable payloads separate from .got/.data.rel.ro section flags. */
-    .rodata.wp116_boot_pair : ALIGN(4K)
-    {
-        KEEP(*(.rodata.wp116_boot_init_elf .rodata.wp116_boot_statusd_elf))
-        . = ALIGN(4K);
-    } :rodata
-
     .rodata : ALIGN(4K)
     {
-        __rodata_start = . - SIZEOF(.rodata.wp116_boot_pair);
+        __rodata_start = .;
         *(.rodata .rodata.*)
         *(.data.rel.ro .data.rel.ro.*)
         *(.got .got.*)

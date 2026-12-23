@@ -32,7 +32,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
+USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
 WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
 WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
 ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
@@ -124,22 +124,6 @@ kernel:
 		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE)),--features "$(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE))")
 	$(call check_soft_float,$(KERNEL_ELF))
 
-# Only this opt-in feature stages the byte-pinned payloads before kernel build.
-WP116_COMMA := ,
-ifneq ($(filter wp116-boot-elf-pair wp116-statusd-live-pair wp116-statusd-revoke-observer,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
-kernel: wp116-boot-elf-inputs
-endif
-
-.PHONY: wp116-boot-elf-inputs
-wp116-boot-elf-inputs:
-	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin init
-	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin statusd --features wp116-statusd-protocol
-	@mkdir -p build/wp116-boot-elf-pair
-	cp $(USER_DIR)/init build/wp116-boot-elf-pair/init.elf.tmp
-	cp $(USER_DIR)/statusd build/wp116-boot-elf-pair/statusd.elf.tmp
-	mv build/wp116-boot-elf-pair/init.elf.tmp build/wp116-boot-elf-pair/init.elf
-	mv build/wp116-boot-elf-pair/statusd.elf.tmp build/wp116-boot-elf-pair/statusd.elf
-
 stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
 
@@ -224,9 +208,6 @@ unit: $(SO_LIBS)
 	build/crashdump-test
 	rustc --edition=2024 --test -D warnings tools/scheduler_affinity_test.rs -o build/scheduler-affinity-test
 	build/scheduler-affinity-test
-	rustc --edition=2024 --test -D warnings tools/wp116_gui_reaper_test.rs -o build/wp116-gui-reaper-test
-	build/wp116-gui-reaper-test
-	python3 -B tools/test_wp116_gui_smoke.py
 	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
 	build/wp86-lapic-test
 	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test

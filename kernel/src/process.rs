@@ -182,9 +182,10 @@ pub fn spawn(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
     spawn_with_files(path, args, cwd, FileTable::new_std(), false)
 }
 
-fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Result<UserTaskSpec, i64> {
+/// Shell pipeline: installs the actual pipe descriptors before the task can run.
+pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
     let (space, frame) = prepare_image(path, args)?;
-    Ok(UserTaskSpec {
+    scheduler::spawn_user_with_foreground(UserTaskSpec {
         name: program_name(path),
         parent: scheduler::current_pid(),
         space,
@@ -195,60 +196,13 @@ fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Res
         fs_base: 0,
         vmas: VmaList::new(),
         libs: Vec::new(),
-    })
-}
-
-/// Shell pipeline: installs the actual pipe descriptors before the task can run.
-pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
-    scheduler::spawn_user_with_foreground(prepare_task(path, args, cwd, files)?, foreground)
-}
-#[cfg(not(feature = "wp116-boot-elf-pair"))]
-/// Boot installs a real shell first, so even an init failure leaves a
-/// known adopter for the desktop tasks it already owns.
-pub(crate) fn start_gui_init() -> Result<Pid, i64> {
-    let args = [String::from("init"), String::from("--desktop-reaper")];
-    let mut spec = prepare_task("/bin/init.elf", &args, "/", FileTable::new_std())?;
-    spec.parent = shell_pid();
-    scheduler::spawn_gui_init(spec)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum GuiSource {
-    Menu,
-    Icon,
-}
-
-/// The launcher must not fall back to inputd as parent. Even on a boot with
-/// missing init.elf the shell works, and every refused GUI launch is explicit.
-pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd: &str) {
-    match prepare_task(path, args, cwd, FileTable::new_std()).and_then(scheduler::spawn_desktop) {
-        Ok(pid) => {
-            let from = match source {
-                GuiSource::Menu => "menu",
-                GuiSource::Icon => "icon",
-            };
-            // One serial write so receipt fields cannot interleave with other tasks.
-            crate::serial::write_str(&alloc::format!(
-                "\nwp116-gui: launched source={} pid={} image={:?}\n", from, pid, path
-            ));
-        }
-        // inputd must not acquire the console lock. Refusals stay visible
-        // in the system serial log, without ever creating an unowned child.
-        Err(errno::ECHILD) => crate::serial::write_str(&alloc::format!(
-            "\n[WARN] desktop launch {:?} refused: GUI init unavailable\n", path
-        )),
-        Err(e) => crate::serial::write_str(&alloc::format!(
-            "\n[WARN] desktop launch {:?} failed: {}\n", path, errno::describe(e)
-        )),
-    }
+    }, foreground)
 }
 
 /// WP5.5: clone — создаёт задачу, разделяющую адресное пространство родителя
 /// (тот же `Arc<AddressSpace>`, общие таблицы страниц). Возвращает PID потомку,
 /// 0 — клону.
 pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (files, cwd, env, name, vmas, libs, space) = scheduler::with_current(|t| {
         (
             t.files.clone(),
@@ -281,8 +235,6 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
 
 /// fork: потомок получает полную копию памяти, дескрипторов и кадр с rax = 0.
 pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
-    #[cfg(feature = "wp116-statusd-live-pair")]
-    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (parent_space, files, cwd, env, name, vmas, libs) = scheduler::with_current(|t| {
         (
             t.space.as_ref().cloned(),
@@ -330,10 +282,6 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     let pages = scheduler::with_current(|t| t.vmas.file_pages(0, u64::MAX, false));
     crate::vfs::mapped::flush(&pages, false)?;
     drop(pages);
-    #[cfg(all(feature = "wp116-statusd-live-pair", not(feature = "wp116-statusd-revoke-observer")))]
-    scheduler::statusd_revoke_exec();
-    #[cfg(feature = "wp116-statusd-revoke-observer")]
-    let status_receipt = scheduler::statusd_revoke_exec_observed();
     let new_cr3 = space.pml4();
     let irq = cpu::irq_save();
     let (old, old_vmas, old_libs) = scheduler::with_current(|t| {
@@ -351,8 +299,6 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     drop(old);
     drop((old_vmas, old_libs));
     *frame = new_frame;
-    #[cfg(feature = "wp116-statusd-revoke-observer")]
-    scheduler::statusd_exec_committed(status_receipt);
     Ok(())
 }
 
@@ -637,8 +583,3 @@ pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
         vmas:VmaList::new(),libs:Vec::new(),
     },slot)
 }
-
-#[cfg(feature = "wp116-boot-elf-pair")]
-mod wp116_boot_pair;
-#[cfg(feature = "wp116-boot-elf-pair")]
-pub(crate) use wp116_boot_pair::start_gui_init;

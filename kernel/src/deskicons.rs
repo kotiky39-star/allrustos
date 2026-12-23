@@ -107,9 +107,9 @@ pub fn open(i: usize) {
     };
     let path = alloc::format!("/{}", name);
     match kind {
-        1 => { crate::process::launch_desktop(crate::process::GuiSource::Icon, "/bin/files.elf", &[String::from("files"), path], "/"); }
-        3 => { crate::process::launch_desktop(crate::process::GuiSource::Icon, "/bin/notes.elf", &[String::from("notes"), path], "/"); }
-        2 => { crate::process::launch_desktop(crate::process::GuiSource::Icon, &path, &[name], "/"); }
+        1 => { let _ = crate::process::spawn("/bin/files.elf", &[String::from("files"), path], "/"); }
+        3 => { let _ = crate::process::spawn("/bin/notes.elf", &[String::from("notes"), path], "/"); }
+        2 => { let _ = crate::process::spawn(&path, &[name], "/"); }
         _ => {}
     }
 }
