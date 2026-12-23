@@ -15,8 +15,6 @@
 mod con;
 mod efi;
 mod paging;
-#[cfg(feature = "wp163-boot-origin")]
-mod source_probe;
 
 use core::convert::Infallible;
 use core::ffi::c_void;
@@ -129,19 +127,7 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     );
 
     // Чтение и загрузка ядра.
-    #[cfg(feature = "wp163-boot-origin")]
-    // SAFETY: этот opt-in рассчитан только на квалифицированное доверенное EFI
-    // с резидентными протоколами/живым DevicePath (см. capture_trusted);
-    // фича выключена штатно и сама не удостоверяет предпосылки.
-    let source_before = unsafe { source_probe::capture_trusted(bs, image, device) };
     let (file_ptr, file_size) = read_file(bs, image, device, KERNEL_PATH)?;
-    #[cfg(feature = "wp163-boot-origin")]
-    let boot_source = {
-        // SAFETY: тот же доверенный Boot Services контекст, до выхода;
-        // заново получаем DevicePath, не сохраняем прежний protocol ptr.
-        let source_after = unsafe { source_probe::capture_trusted(bs, image, device) };
-        abi::boot_source::BootSourceWire::observed_read(source_before, source_after)
-    };
     // SAFETY: буфер выделен AllocatePool и заполнен ровно `file_size` байтами.
     let file = unsafe { core::slice::from_raw_parts(file_ptr, file_size) };
     let kernel = load_kernel(bs, file)?;
@@ -243,18 +229,10 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         efi_system_table: st as u64,
         loader_pml4: tables.pml4(),
     };
-    #[cfg(not(feature = "wp163-boot-origin"))]
-    // SAFETY: исходная страница BootInfo выделена выше, тождественно отображена
-    // и принадлежит нам (EfiLoaderData). Выключенный вариант сохраняет COSBOOT1.
+    // SAFETY: страница BootInfo выделена выше (4 КиБ >= size_of::<BootInfo>()),
+    // тождественно отображена и принадлежит нам (EfiLoaderData).
     unsafe {
         core::ptr::write(boot_info_phys as *mut BootInfo, boot_info);
-    }
-    #[cfg(feature = "wp163-boot-origin")]
-    // SAFETY: та же выделенная и тождественно отображённая страница вмещает
-    // BootInfoWithSource (проверено ABI); указателей UEFI в расширении нет.
-    unsafe {
-        let packet = abi::boot_source::BootInfoWithSource::new(boot_info, boot_source);
-        core::ptr::write(boot_info_phys as *mut abi::boot_source::BootInfoWithSource, packet);
     }
     // SAFETY: таблицы отображают текущий код (identity), ядро и HHDM; точка входа
     // проверена в `load_kernel`; BootInfo заполнена.

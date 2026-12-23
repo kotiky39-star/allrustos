@@ -3,7 +3,7 @@
 #![no_main]
 use userland::{create_window, window_fill, window_text, window_resize, destroy_window,
     println, entry, Args, get_event, sleep_ms, error_text, clipboard_set, clipboard_get,
-    open, read, write, close, theme_color};
+    open, write, close, io, theme_color};
 use userland::text as utf8;
 use userland::open_flags::{O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC};
 entry!(main);
@@ -211,13 +211,24 @@ fn do_save(smoke_save: bool) {
     if smoke_save { println!("notes: smoke save complete ({} bytes)", n); }
 }
 fn load_file(p: &str) {
-    let fd = open(p, O_RDONLY);
-    if fd < 0 { set_msg(b"open failed"); return; }
-    // SAFETY: bp() — начало статического BUF[CAP], CAP = 2048 — размер всего статического буфера.
-    let buf = unsafe { core::slice::from_raw_parts_mut(bp(), CAP) };
-    let n = read(fd as u64, buf); close(fd as u64);
-    if n < 0 { set_msg(b"read failed"); return; }
-    set_len(n as usize); set_pos(0); set_top(0); clear_sel();
+    let mut file = match io::File::open(p, O_RDONLY) {
+        Ok(f) => f,
+        Err(_) => { set_msg(b"open failed"); return; }
+    };
+    let mut incoming = [0u8; CAP];
+    let loaded = file.read_bounded(&mut incoming);
+    let closed = file.close();
+    let n = match loaded {
+        Ok(n) => n,
+        Err(io::Error::Os(userland::errno::EFBIG)) => { set_msg(b"file too large"); return; }
+        Err(_) => { set_msg(b"read failed"); return; }
+    };
+    if closed.is_err() { set_msg(b"close failed"); return; }
+    // SAFETY: n <= CAP checked by read_bounded, `incoming` is separate stack
+    // memory, and the single Notes thread owns the document buffer.
+    unsafe { core::ptr::copy_nonoverlapping(incoming.as_ptr(), bp(), n); }
+    set_len(n);
+    set_pos(0); set_top(0); clear_sel(); set_drag(false); set_anchor(0);
     set_msg(b"opened");
 }
 fn do_open() {

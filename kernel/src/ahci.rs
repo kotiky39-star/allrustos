@@ -476,6 +476,13 @@ pub fn disk() -> Option<AhciDisk> {
         .then_some(AhciDisk { port: PORT.load(Ordering::Relaxed) as u8 })
 }
 
+#[cfg(feature = "wp163-root-observation")]
+impl AhciDisk {
+    pub(crate) fn selected_endpoint(self) -> (u32, u8) {
+        (ABAR.load(Ordering::Relaxed), self.port)
+    }
+}
+
 impl DurableBlockDevice for AhciDisk {
     fn flush_persistent(&mut self) -> Result<()> {
         if !READY.load(Ordering::Acquire) {

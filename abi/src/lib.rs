@@ -9,7 +9,6 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod boot;
-pub mod boot_source;
 pub mod elf;
 pub mod net;
 pub mod sys;

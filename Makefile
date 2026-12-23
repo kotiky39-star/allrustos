@@ -217,6 +217,7 @@ unit: $(SO_LIBS)
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
 	build/wp166-preview-test
 	python3 -B tools/test_demo.py
+	python3 -B tools/test_native_gui_smoke.py
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:

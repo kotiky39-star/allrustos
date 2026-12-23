@@ -8,6 +8,8 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
+#[cfg(feature = "wp163-root-observation")]
+mod root_observation;
 
 use alloc::format;
 use alloc::string::String;
@@ -89,6 +91,25 @@ impl Disk {
             Disk::Nvme(_) => nvme::reported_lbas(),
         };
         (n != 0).then_some(n)
+    }
+}
+
+#[cfg(feature = "wp163-root-observation")]
+impl Disk {
+    fn root_endpoint(self) -> root_observation::Endpoint {
+        use root_observation::Endpoint;
+        match self {
+            Disk::Ata(d) => Endpoint::Ata(d.legacy_target()),
+            Disk::Ahci(d) => {
+                let (abar, port) = d.selected_endpoint();
+                Endpoint::Ahci(abar, port)
+            }
+            Disk::Virtio(d) => Endpoint::Virtio(d.selected_io_base()),
+            Disk::Nvme(d) => {
+                let (bar, nsid) = d.selected_endpoint();
+                Endpoint::Nvme(bar, nsid)
+            }
+        }
     }
 }
 
@@ -180,8 +201,17 @@ pub fn init() -> Result<(String, String), &'static str> {
         u64::from(stats.total_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
     );
     *VOLUME.lock() = Some(fs);
+    #[cfg(feature = "wp163-root-observation")]
+    let root_endpoint = disk.root_endpoint();
     #[cfg(feature = "volume-inventory")]
-    VOLUMES_TEXT.call_once(|| inventory.report(&label));
+    VOLUMES_TEXT.call_once(|| {
+        let text = inventory.report(&label);
+        // Same copied Disk that mounted the VOLUME, not the pre-mount
+        // RAW_DISK witness. No other disk/partition is opened or read.
+        #[cfg(feature = "wp163-root-observation")]
+        let text = root_observation::append(text, root_endpoint, &inventory);
+        text
+    });
     Ok((label, text))
 }
 

@@ -12,11 +12,11 @@ test = false
 bench = false
 
 [features]
-# Диагностическое наблюдение, не разрешение записи.
-wp163-boot-origin = []
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
+# Diagnostic only: a same-boot observation at the existing VFS publication point.
+wp163-root-observation = ["volume-inventory"]
 
 [dependencies]
 abi = { path = "../abi" }

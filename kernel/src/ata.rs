@@ -272,6 +272,9 @@ pub struct AtaDisk {
 }
 
 impl AtaDisk {
+    #[cfg(feature = "wp163-root-observation")]
+    pub(crate) const fn legacy_target(self) -> u8 { self.index }
+
     #[cfg(feature = "volume-inventory")]
     pub fn reported_lbas(self) -> u64 { sectors(usize::from(self.index)) }
 

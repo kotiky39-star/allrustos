@@ -44,6 +44,7 @@ const OP_IDENTIFY: u8 = 0x06;
 const OP_FLUSH: u8 = 0x00;
 const OP_WRITE: u8 = 0x01;
 const OP_READ: u8 = 0x02;
+const IO_NAMESPACE: u32 = 1;
 
 /// Глубина очередей (команд).
 const QSIZE: u16 = 16;
@@ -237,7 +238,7 @@ fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
     let cid = st.cid;
     let mut dw = [0u32; 16];
     dw[0] = u32::from(opcode) | (u32::from(cid) << 16);
-    dw[1] = 1; // NSID
+    dw[1] = IO_NAMESPACE;
     dw[6] = st.data as u32;
     dw[7] = (st.data >> 32) as u32;
     dw[8] = prp2 as u32;
@@ -352,7 +353,7 @@ pub fn init() -> usize {
         return 0;
     }
     // IDENTIFY namespace 1 (CNS=0): ёмкость и размер сектора.
-    if admin_cmd(&mut st, OP_IDENTIFY, 1, 0, 0, data).is_err() {
+    if admin_cmd(&mut st, OP_IDENTIFY, IO_NAMESPACE, 0, 0, data).is_err() {
         crate::log_warn!("nvme: IDENTIFY namespace failed");
         return 0;
     }
@@ -427,6 +428,13 @@ pub fn disk() -> Option<NvmeDisk> {
 /// Диск NVMe — копируемый дескриптор (состояние контроллера глобальное).
 #[derive(Clone, Copy)]
 pub struct NvmeDisk;
+
+#[cfg(feature = "wp163-root-observation")]
+impl NvmeDisk {
+    pub(crate) fn selected_endpoint(self) -> (u64, u32) {
+        (NVME.lock().as_ref().map_or(0, |st| st.bar), IO_NAMESPACE)
+    }
+}
 
 impl DurableBlockDevice for NvmeDisk {
     fn flush_persistent(&mut self) -> Result<()> {
