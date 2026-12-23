@@ -17,3 +17,6 @@ fat = { path = "../fat" }
 
 [lints]
 workspace = true
+
+[features]
+vfs-ordered-new-pilot = []

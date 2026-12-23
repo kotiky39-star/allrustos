@@ -64,6 +64,12 @@ pub(super) fn busy(entry: &DirEntry) -> bool {
         .any(|(_, p)| p.strong_count() != 0)
 }
 
+/// Test under the volume mutex, the same lock used to create file mappings.
+#[cfg(feature = "vfs-ordered-new-pilot")]
+pub(super) fn any_live_pages() -> bool {
+    PAGES.lock().values().any(|page| page.strong_count() != 0)
+}
+
 pub fn acquire(entry: &DirEntry, offset: u64, len: u64) -> Result<Vec<Arc<FilePage>>, i64> {
     let pos = entry.pos.ok_or(errno::EINVAL)?;
     with_volume(|fs| {

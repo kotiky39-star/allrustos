@@ -329,3 +329,14 @@ fn existing_directory_is_never_extended_during_publication() {
                OrderedCreateError::Preflight(FatError::DirectoryFull));
     assert_eq!(model.attempts, 0);
 }
+
+#[test]
+fn live_view_handoff_refuses_pending_fsinfo_instead_of_discarding_it() {
+    let base = base_image(32, "dirty-fsinfo-handoff", true);
+    let device = Model::new(&base.0);
+    let mut fs = FatFs::mount(device).unwrap();
+    fs.fsinfo_dirty = true;
+    assert_eq!(fs.quiesce_for_ordered_handoff(), Err(FatError::Io));
+    assert_eq!(fs.device().attempts, 0);
+    assert!(fs.fsinfo_dirty);
+}

@@ -17,6 +17,18 @@ use crate::{
 };
 
 pub const MAX_ORDERED_BYTES: usize = 4096;
+
+impl<D: DurableBlockDevice> FatFs<D> {
+    /// Drains the current mounted view before an exclusive raw-device
+    /// handoff. Its owner must block all peer access and replace this view
+    /// after writing the raw device. Do not silently drop pending FSInfo.
+    pub fn quiesce_for_ordered_handoff(&mut self) -> Result<()> {
+        if self.fsinfo_dirty {
+            return Err(FatError::Io);
+        }
+        self.sync_durable()
+    }
+}
 const MAX_STAGED_SECTORS: usize = 64;
 
 /// Distinguishes "not submitted" from a potentially persistent publication.
