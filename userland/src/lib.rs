@@ -9,14 +9,15 @@
 // глобальный аллокатор ниже ([`heap`]).
 extern crate alloc;
 
+pub mod directory;
+pub mod io;
+pub mod text;
+
 use core::arch::asm;
 use core::fmt::{self, Write};
 
 pub use abi::sys::{errno, open_flags, seek};
 use abi::sys::*;
-
-/// UTF-8 cell layout for native fixed-grid editors.
-pub mod text;
 
 /// Системный вызов без аргументов.
 #[inline(always)]
@@ -242,15 +243,7 @@ pub struct Stdout;
 
 impl Write for Stdout {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut data = s.as_bytes();
-        while !data.is_empty() {
-            let n = write(STDOUT, data);
-            if n <= 0 {
-                return Err(fmt::Error);
-            }
-            data = &data[n as usize..];
-        }
-        Ok(())
+        io::write_all_fd(STDOUT, s.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 
@@ -259,8 +252,7 @@ pub struct Stderr;
 
 impl Write for Stderr {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write(STDERR, s.as_bytes());
-        Ok(())
+        io::write_all_fd(STDERR, s.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 
@@ -290,6 +282,12 @@ macro_rules! eprintln {
     ($($arg:tt)*) => { $crate::_eprint(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperandError {
+    TooMany,
+    InvalidUtf8,
+}
+
 /// Аргументы командной строки (argv[0] — имя программы).
 #[derive(Clone, Copy)]
 pub struct Args {
@@ -309,6 +307,25 @@ impl Args {
     /// Количество аргументов.
     pub fn count(&self) -> usize {
         self.argc
+    }
+
+    /// Ноль или один аргумент после имени программы. Пустая строка
+    /// остаётся аргументом. Повреждённая строка не включает путь по умолчанию.
+    pub fn operand(&self) -> Result<Option<&'static str>, OperandError> {
+        match self.argc {
+            0 | 1 => Ok(None),
+            2 => self.get(1).map(Some).ok_or(OperandError::InvalidUtf8),
+            _ => Err(OperandError::TooMany),
+        }
+    }
+
+    /// Десятичный аргумент без знака, не подменяет ошибку значением.
+    pub fn decimal_u64(&self, index: usize) -> Result<u64, text::DecimalError> {
+        let arg = self.get(index);
+        if arg.is_none() && index < self.argc {
+            return Err(text::DecimalError::InvalidUtf8);
+        }
+        text::parse_optional_decimal_u64(arg)
     }
 
     /// Аргумент по индексу.
@@ -364,13 +381,6 @@ pub fn get_event(id: u64) -> u64 {
     syscall1(abi::sys::SYS_GET_EVENT, id) as u64
 }
 
-/// Opt in to optional Unicode on EV_KEY; old kernels still return legacy ASCII.
-pub fn get_text_event(id: u32) -> u64 {
-    get_event(abi::sys::key_event::request(id))
-}
-
-pub use abi::sys::key_event::scalar as key_text;
-
 
 /// E3: рисует текст в окне (шрифт 8x16). fg=0 -> цвет темы по умолчанию.
 /// Draw a UTF-8 line, advancing one 8×16 cell per scalar; complete visible cells only.
@@ -403,6 +413,23 @@ pub fn clipboard_get(buf: &mut [u8]) -> i64 {
 /// A5: список каталога текстом "D/F\tsize\tname\n"; число байт или -errno.
 pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
     syscall4(SYS_READDIR, path.as_ptr() as u64, path.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+/// Чтение полного каталога. Ядро не отдаёт пользователю усечённый список.
+fn readdir_complete(path: &str, buf: &mut [u8]) -> i64 {
+    syscall4(SYS_READDIR, path.as_ptr() as u64, path.len() as u64,
+        buf.as_mut_ptr() as u64, READDIR_COMPLETE | buf.len() as u64)
+}
+
+/// Одна строка аргумента, без разбора пробелов и без интерпретации оболочкой.
+pub fn spawn_arg(path: &str, arg: &str) -> io::Result<u64> {
+    io::decode(syscall4(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64,
+        arg.as_ptr() as u64, SPAWN_ONE_ARG | arg.len() as u64))
+}
+
+/// Read an inherited shell variable as UTF-8 bytes (not NUL terminated).
+/// An empty slice queries its length; negative results are syscall errors.
+pub fn getenv(name: &str, out: &mut [u8]) -> i64 {
+    syscall4(SYS_GETENV, name.as_ptr() as u64, name.len() as u64, out.as_mut_ptr() as u64, out.len() as u64)
 }
 /// A5: запустить ELF (args — строка, делится по пробелам). Возвращает pid или -errno.
 pub fn spawn(path: &str, args: &str) -> i64 {
@@ -487,6 +514,11 @@ pub fn recv(fd: u64, buf: &mut [u8]) -> i64 {
 /// Устанавливает обработчик сигнала. `handler` — адрес функции или SIG_DFL/SIG_IGN.
 pub fn sigaction(sig: u32, handler: u64, mask: u64, flags: u64) -> i64 {
     syscall4(SYS_SIGACTION, u64::from(sig), handler, mask, flags)
+}
+
+/// Одноразовый SIGALRM через seconds; ноль отменяет таймер.
+pub fn alarm(seconds: u64) -> i64 {
+    syscall1(SYS_ALARM, seconds)
 }
 
 /// Меняет маску блокировки: how=0 block, 1 unblock, 2 set.

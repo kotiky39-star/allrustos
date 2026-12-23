@@ -179,28 +179,35 @@ fn prepare_image(path: &str, args: &[String]) -> Result<(Arc<AddressSpace>, Trap
 /// Загружает ELF `path` (абсолютный путь) и создаёт процесс в ring 3.
 /// `args[0]` — имя программы.
 pub fn spawn(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
+    spawn_with_files(path, args, cwd, FileTable::new_std(), false)
+}
+
+/// Shell pipeline: installs the actual pipe descriptors before the task can run.
+pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
     let (space, frame) = prepare_image(path, args)?;
-    scheduler::spawn_user(UserTaskSpec {
+    scheduler::spawn_user_with_foreground(UserTaskSpec {
         name: program_name(path),
         parent: scheduler::current_pid(),
         space,
         frame,
-        files: FileTable::new_std(),
+        files,
         cwd: String::from(cwd),
+        env: scheduler::with_current(|t| t.env.clone()),
         fs_base: 0,
         vmas: VmaList::new(),
         libs: Vec::new(),
-    })
+    }, foreground)
 }
 
 /// WP5.5: clone — создаёт задачу, разделяющую адресное пространство родителя
 /// (тот же `Arc<AddressSpace>`, общие таблицы страниц). Возвращает PID потомку,
 /// 0 — клону.
 pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
-    let (files, cwd, name, vmas, libs, space) = scheduler::with_current(|t| {
+    let (files, cwd, env, name, vmas, libs, space) = scheduler::with_current(|t| {
         (
             t.files.clone(),
             t.cwd.clone(),
+            t.env.clone(),
             t.name.clone(),
             t.vmas.clone(),
             t.libs.clone(),
@@ -217,6 +224,7 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
         frame: child_frame,
         files,
         cwd,
+        env,
         fs_base: cpu::read_fs_base(),
         vmas,
         libs,
@@ -227,11 +235,12 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
 
 /// fork: потомок получает полную копию памяти, дескрипторов и кадр с rax = 0.
 pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
-    let (parent_space, files, cwd, name, vmas, libs) = scheduler::with_current(|t| {
+    let (parent_space, files, cwd, env, name, vmas, libs) = scheduler::with_current(|t| {
         (
             t.space.as_ref().cloned(),
             t.files.clone(),
             t.cwd.clone(),
+            t.env.clone(),
             t.name.clone(),
             // WP2.3: память копируется целиком, значит mmap-области и .so
             // в потомке лежат по тем же адресам — наследуем их описания.
@@ -257,6 +266,7 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
         frame: child_frame,
         files,
         cwd,
+        env,
         fs_base: cpu::read_fs_base(),
         vmas,
         libs,
@@ -310,6 +320,8 @@ pub fn exit_current(code: i32) -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
+    // Отдельный WINDOWS lock: flush_on_exit уже отпустил SCHED.
+    crate::window::destroy_owned(pid);
     let (space, files, parent) = scheduler::with_current(|t| {
         let (space, files) = t.take_resources();
         (space, files, t.parent)
@@ -335,6 +347,8 @@ pub fn thread_exit() -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
+    // clone разделяет VM, но у каждой задачи собственный PID и владелец GUI.
+    crate::window::destroy_owned(pid);
     let space = scheduler::with_current(|t| t.space.take());
     if let Some(space) = space {
         if Arc::strong_count(&space) > 1 {

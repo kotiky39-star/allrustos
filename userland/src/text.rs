@@ -40,6 +40,33 @@ pub fn cells(src: &[u8]) -> usize {
     if src.is_ascii() { src.len() } else { scalars(src).count() }
 }
 
+/// Byte ranges of successive visual rows in the native Notes grid. LF is
+/// a row delimiter, not a cell. A full-width last row is followed by an
+/// empty caret row even when LF or EOF immediately follows. No index
+/// allocation and no rescanning the prefix when advancing to the next row.
+pub fn visual_rows(src: &[u8], columns: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let width = columns.max(1);
+    let mut at = 0;
+    let mut finished = false;
+    core::iter::from_fn(move || {
+        if finished { return None; }
+        let start = at;
+        for _ in 0..width {
+            match src.get(at).copied() {
+                None => { finished = true; break; }
+                Some(b'\n') => {
+                    let end = at;
+                    at += 1;
+                    return Some((start, end));
+                }
+                Some(b) if b < 0x80 => at += 1,
+                Some(_) => at += first(&src[at..]).unwrap().0,
+            }
+        }
+        Some((start, at))
+    })
+}
+
 /// Snap after an edit, since adjoining formerly malformed bytes may have
 /// formed a valid scalar. Check at most three preceding bytes.
 pub fn floor(src: &[u8], pos: usize) -> usize {
@@ -84,4 +111,60 @@ pub fn runs(
         at += bytes.len();
     }
     if count != 0 { draw(&src[from..at], count, selected); }
+}
+
+// WP11.4: strict decimal arguments, independent of UTF-8 geometry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DecimalError {
+    Missing,
+    Empty,
+    InvalidDigit,
+    InvalidUtf8,
+    Overflow,
+}
+
+/// Не допускает знак, пробелы или подстановку при переполнении.
+pub fn parse_decimal_u64(text: &str) -> Result<u64, DecimalError> {
+    if text.is_empty() {
+        return Err(DecimalError::Empty);
+    }
+    let mut value = 0u64;
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() {
+            return Err(DecimalError::InvalidDigit);
+        }
+        value = value
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u64::from(byte - b'0')))
+            .ok_or(DecimalError::Overflow)?;
+    }
+    Ok(value)
+}
+
+/// Отличает отсутствующий аргумент от пустого или недопустимого.
+pub fn parse_optional_decimal_u64(arg: Option<&str>) -> Result<u64, DecimalError> {
+    parse_decimal_u64(arg.ok_or(DecimalError::Missing)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decimal_boundaries_and_bad_input() {
+        assert_eq!(parse_optional_decimal_u64(None), Err(DecimalError::Missing));
+        assert_eq!(
+            parse_optional_decimal_u64(Some("")),
+            Err(DecimalError::Empty)
+        );
+        assert_eq!(parse_decimal_u64("000"), Ok(0));
+        assert_eq!(parse_decimal_u64("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(
+            parse_decimal_u64("18446744073709551616"),
+            Err(DecimalError::Overflow)
+        );
+        assert_eq!(parse_decimal_u64(""), Err(DecimalError::Empty));
+        for bad in ["12x", "-1", "+1", " 1", "1\n", "١"] {
+            assert_eq!(parse_decimal_u64(bad), Err(DecimalError::InvalidDigit));
+        }
+    }
 }

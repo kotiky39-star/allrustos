@@ -78,7 +78,7 @@ pub enum WindowEvent {
     Resized { w: usize, h: usize },
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum WindowState {
     Normal,
     Minimized,
@@ -126,10 +126,43 @@ pub struct Window {
     pub owner_pid: u32,
     /// E2a: очередь упакованных событий userland-владельца.
     pub event_queue: Vec<u64>,
+    minimized_from: WindowState,
+    imprint: Option<WindowImprint>,
+    tab_band: u8,
+    tab_z: u32,
 }
+
+/// Неповторимый ключ конкретного сворачивания, не просто ID окна.
+/// Поля приватны: обработчик ввода берёт целиком ключ нарисованной карточки.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ImprintKey {
+    window_id: WindowId,
+    epoch: u64,
+}
+
+struct WindowImprint {
+    key: ImprintKey,
+    surface: Surface,
+}
+
+#[derive(Clone, Copy)]
+pub struct ImprintView<'a> {
+    pub key: ImprintKey,
+    pub window_id: WindowId,
+    pub title: &'a str,
+    pub surface: &'a Surface,
+}
+
+pub const MAX_IMPRINTS: usize = 8;
+pub const IMPRINT_MAX_W: usize = 128;
+pub const IMPRINT_MAX_H: usize = 80;
+static NEXT_IMPRINT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 static WINDOWS: SpinLock<Vec<Window>> = SpinLock::new("windows", Vec::new());
+// Ключ последнего фокуса клавиатурного цикла. Доступ только под WINDOWS;
+// отдельный замок не нужен, 0 означает начало нового цикла.
+static LAST_TAB_FOCUS: AtomicU32 = AtomicU32::new(0);
 /// Счётчик изменений реестра и поверхностей окон.
 static GEN: AtomicU64 = AtomicU64::new(0);
 
@@ -145,9 +178,7 @@ pub fn create_for_pid(
     fmt: PixelFormat,
     owner: u32,
 ) -> Option<WindowId> {
-    let id = create(title, x, y, w, h, fmt)?;
-    let _ = with_window_mut(id, |win| win.owner_pid = owner);
-    Some(id)
+    create_owned(title, x, y, w, h, fmt, owner)
 }
 
 /// Доступ к поверхности окна для рисования (userland fill).
@@ -160,18 +191,15 @@ where
 
 /// Уничтожает окно, если вызывающий — владелец (или kernel с owner=0).
 pub fn destroy_if_owner(id: WindowId, caller_pid: u32) -> bool {
-    let owner = with_window(id, |w| w.owner_pid);
-    match owner {
-        Some(0) => {
-            destroy(id);
-            true
-        }
-        Some(o) if o == caller_pid => {
-            destroy(id);
-            true
-        }
-        _ => false,
-    }
+    let mut ws = WINDOWS.lock();
+    let Some(index) = ws.iter().position(|w| {
+        w.id == id && (w.owner_pid == 0 || w.owner_pid == caller_pid)
+    }) else {
+        return false;
+    };
+    ws.remove(index);
+    bump();
+    true
 }
 pub fn bump() {
     GEN.fetch_add(1, Ordering::Relaxed);
@@ -248,16 +276,31 @@ pub fn create(
     h: usize,
     fmt: PixelFormat,
 ) -> Option<WindowId> {
+    create_owned(title, x, y, w, h, fmt, 0)
+}
+
+fn create_owned(
+    title: &str,
+    x: i32,
+    y: i32,
+    w: usize,
+    h: usize,
+    fmt: PixelFormat,
+    owner_pid: u32,
+) -> Option<WindowId> {
     let w = w.max(MIN_W);
     let h = h.max(MIN_H);
     let surface = Surface::new(w, h, fmt)?;
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let z = max_z() + 1;
+    // Не переиспользуем ID после исчерпания диапазона и никогда не выдаём 0.
+    let id = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+    let title = String::from(title);
+    let mut ws = WINDOWS.lock();
+    let z = next_z(&ws);
     let win = Window {
         on_event: None,
         event_queue: Vec::new(),
         id,
-        title: String::from(title),
+        title,
         x,
         y,
         w,
@@ -267,39 +310,66 @@ pub fn create(
         state: WindowState::Normal,
         focused: false,
         restore: (x, y, w, h),
-        owner_pid: 0,
+        owner_pid,
+        minimized_from: WindowState::Normal,
+        imprint: None,
+        tab_band: 1,
+        tab_z: z,
     };
-    WINDOWS.lock().push(win);
+    ws.push(win);
     bump();
     Some(id)
 }
 
-/// Удаляет окно.
+/// Удаляет окно и принадлежащий ему статический снимок одним действием.
 pub fn destroy(id: WindowId) {
-    let before = WINDOWS.lock().len();
-    WINDOWS.lock().retain(|w| w.id != id);
-    if WINDOWS.lock().len() != before {
+    let mut ws = WINDOWS.lock();
+    if let Some(index) = ws.iter().position(|w| w.id == id) {
+        ws.remove(index);
         bump();
     }
 }
 
-fn max_z() -> u32 {
-    WINDOWS.lock().iter().map(|w| w.z).max().unwrap_or(0)
+/// Владелец GUI совпадает с текущим task PID; потоки с общей VM различаются.
+/// Не трогаем ядро (owner 0) или окна иных задач. Вызывать вне SCHED.
+pub(crate) fn destroy_owned(owner_pid: u32) -> usize {
+    if owner_pid == 0 {
+        return 0;
+    }
+    let mut ws = WINDOWS.lock();
+    let before = ws.len();
+    ws.retain(|w| w.owner_pid != owner_pid);
+    let removed = before - ws.len();
+    if removed != 0 {
+        bump();
+    }
+    removed
 }
 
-/// Поднимает окно наверх (над всеми) и делает фокусным.
+fn next_z(ws: &[Window]) -> u32 {
+    ws.iter().map(|w| w.z).max().unwrap_or(0).saturating_add(1)
+}
+
+/// Поднимает окно наверх; панель задач использует тот же самостоятельный путь.
 pub fn raise_and_focus(id: WindowId) {
-    let top = max_z();
+    let mut ws = WINDOWS.lock();
+    if let Some(index) = ws.iter().position(|w| w.id == id) {
+        LAST_TAB_FOCUS.store(0, Ordering::Relaxed);
+        focus_locked(&mut ws, index);
+    }
+}
+
+fn focus_locked(ws: &mut [Window], index: usize) {
+    let top = next_z(ws);
     let mut changed = false;
-    for w in WINDOWS.lock().iter_mut() {
-        if w.id == id {
-            if w.z != top + 1 || !w.focused || w.state == WindowState::Minimized {
-                changed = true;
-            }
-            w.z = top + 1;
+    for (i, w) in ws.iter_mut().enumerate() {
+        if i == index {
+            changed = w.z != top || !w.focused || w.state == WindowState::Minimized || changed;
+            w.z = top;
             w.focused = true;
             if w.state == WindowState::Minimized {
-                w.state = WindowState::Normal;
+                w.state = w.minimized_from;
+                w.imprint = None;
             }
         } else if w.focused {
             w.focused = false;
@@ -309,6 +379,142 @@ pub fn raise_and_focus(id: WindowId) {
     if changed {
         bump();
     }
+}
+
+/// Видимый -> свёрнутый. Дубликат события ничего не меняет; отказ в
+/// памяти под миниатюру не ломает переключение состояния и панель задач.
+pub fn minimize(id: WindowId) -> bool {
+    let mut ws = WINDOWS.lock();
+    let Some(index) = ws.iter().position(|w| w.id == id) else {
+        return false;
+    };
+    let before = ws[index].state;
+    if before == WindowState::Minimized {
+        return false;
+    }
+    ws[index].state = WindowState::Minimized;
+    record_imprint(&mut ws, index, before);
+    bump();
+    true
+}
+
+fn record_imprint(ws: &mut [Window], index: usize, before: WindowState) {
+    let candidate = {
+        let w = &mut ws[index];
+        w.minimized_from = before;
+        w.focused = false;
+        // Не возвращаем устаревшие пиксели даже при отказе новой аллокации.
+        w.imprint = None;
+        capture_imprint(&w.surface).and_then(|surface| {
+            let epoch = NEXT_IMPRINT_EPOCH
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .ok()?;
+            Some(WindowImprint { key: ImprintKey { window_id: w.id, epoch }, surface })
+        })
+    };
+    if let Some(imprint) = candidate {
+        let mut count = 0;
+        let mut oldest: Option<(usize, u64)> = None;
+        for (i, w) in ws.iter().enumerate() {
+            if let Some(card) = &w.imprint {
+                count += 1;
+                if oldest.is_none_or(|(_, epoch)| card.key.epoch < epoch) {
+                    oldest = Some((i, card.key.epoch));
+                }
+            }
+        }
+        if count >= MAX_IMPRINTS && let Some((old, _)) = oldest {
+            // Вытеснение миниатюры не закрывает окно: оно ещё есть в taskbar.
+            ws[old].imprint = None;
+        }
+        ws[index].imprint = Some(imprint);
+    }
+}
+
+/// Обходит не более восьми статичных снимков, начиная с последнего.
+/// Замок WINDOWS держится в callback; callback не вызывает window API.
+/// Никаких копий пикселей, title-аллоцирования или аллокаций списка.
+pub fn for_each_imprint(mut visit: impl FnMut(ImprintView<'_>)) {
+    let ws = WINDOWS.lock();
+    let mut views = [None; MAX_IMPRINTS];
+    let mut len = 0;
+    for w in ws.iter().filter(|w| w.state == WindowState::Minimized) {
+        if let Some(card) = &w.imprint {
+            if len == MAX_IMPRINTS {
+                break;
+            }
+            views[len] = Some(ImprintView {
+                key: card.key, window_id: w.id, title: &w.title, surface: &card.surface,
+            });
+            len += 1;
+        }
+    }
+    views[..len].sort_unstable_by_key(|v| core::cmp::Reverse(v.map(|v| v.key.epoch)));
+    for view in views[..len].iter().flatten().copied() {
+        visit(view);
+    }
+}
+
+/// Обрабатывает клик только по ещё существующему снимку этого сворачивания.
+/// Старая область клика после close/restore, вытеснения или другого snapshot
+/// не влияет даже на фокус других окон.
+pub fn restore_imprint(key: ImprintKey) -> bool {
+    let mut ws = WINDOWS.lock();
+    let Some(index) = ws.iter().position(|w| {
+        w.id == key.window_id && w.state == WindowState::Minimized
+            && w.imprint.as_ref().is_some_and(|card| card.key == key)
+    }) else {
+        return false;
+    };
+    focus_locked(&mut ws, index);
+    true
+}
+
+fn capture_imprint(source: &Surface) -> Option<Surface> {
+    let sw = source.width();
+    let sh = source.height().checked_sub(TITLE_H)?;
+    if sw == 0 || sh == 0 {
+        return None;
+    }
+    let rounded = |n: usize, mul: usize, div: usize| {
+        ((n as u128 * mul as u128 + div as u128 / 2) / div as u128) as usize
+    };
+    let (w, h) = if sw <= IMPRINT_MAX_W && sh <= IMPRINT_MAX_H {
+        (sw, sh)
+    } else if sw as u128 * IMPRINT_MAX_H as u128 >= sh as u128 * IMPRINT_MAX_W as u128 {
+        (IMPRINT_MAX_W, rounded(sh, IMPRINT_MAX_W, sw).max(1))
+    } else {
+        (rounded(sw, IMPRINT_MAX_H, sh).max(1), IMPRINT_MAX_H)
+    };
+    let mut thumb = Surface::new(w, h, source.format())?;
+    let src = source.pixels();
+    let dst = thumb.pixels_mut_full_write();
+    for y in 0..h {
+        let row_0 = (TITLE_H + sample_offset(y, 1, sh, h)) * sw;
+        let row_1 = (TITLE_H + sample_offset(y, 3, sh, h)) * sw;
+        for x in 0..w {
+            let col_0 = sample_offset(x, 1, sw, w);
+            let col_1 = sample_offset(x, 3, sw, w);
+            dst[y * w + x] = pixel_average([
+                src[row_0 + col_0], src[row_0 + col_1],
+                src[row_1 + col_0], src[row_1 + col_1],
+            ]);
+        }
+    }
+    Some(thumb)
+}
+
+/// Четверть и три четверти ячейки; деление до умножения не переполняет
+/// usize независимо от исходного размера. Не более четырёх чтений на пиксель.
+fn sample_offset(index: usize, sub: usize, source: usize, dest: usize) -> usize {
+    let numerator = index * 4 + sub;
+    let denominator = dest * 4;
+    (source / denominator) * numerator + (source % denominator) * numerator / denominator
+}
+
+fn pixel_average(p: [u32; 4]) -> u32 {
+    let avg = |shift| (p.iter().map(|v| (v >> shift) & 255).sum::<u32>() + 2) / 4;
+    (avg(16u32) << 16) | (avg(8u32) << 8) | avg(0u32)
 }
 
 /// Снимает фокус со всех окон (клик по обоям/панели).
@@ -382,11 +588,18 @@ pub fn with_window<R>(id: WindowId, f: impl FnOnce(&Window) -> R) -> Option<R> {
 
 /// Изменение данных окна под замком реестра; повышает генерацию.
 pub fn with_window_mut<R>(id: WindowId, f: impl FnOnce(&mut Window) -> R) -> Option<R> {
-    let r = WINDOWS.lock().iter_mut().find(|w| w.id == id).map(f);
-    if r.is_some() {
-        bump();
+    let mut ws = WINDOWS.lock();
+    let index = ws.iter().position(|w| w.id == id)?;
+    let before = ws[index].state;
+    let r = f(&mut ws[index]);
+    let after = ws[index].state;
+    if before != WindowState::Minimized && after == WindowState::Minimized {
+        record_imprint(&mut ws, index, before);
+    } else if before == WindowState::Minimized && after != WindowState::Minimized {
+        ws[index].imprint = None;
     }
-    r
+    bump();
+    Some(r)
 }
 
 /// Перемещение окна (drag).
@@ -535,26 +748,12 @@ fn check_pair(a: WindowId, b: WindowId, g0: u64) -> Result<&'static str, &'stati
 /// Прямой замок WINDOWS, БЕЗ bump(): события не меняют картинку.
 pub fn post_event(id: WindowId, packed: u64) {
     let mut ws = WINDOWS.lock();
-    if let Some(w) = ws.iter_mut().find(|w| w.id == id && w.owner_pid != 0) {
-        queue_event(w, packed);
+    if let Some(w) = ws.iter_mut().find(|w| w.id == id) {
+        if w.owner_pid != 0 {
+            if w.event_queue.len() >= 256 { w.event_queue.remove(0); }
+            w.event_queue.push(packed);
+        }
     }
-}
-
-fn queue_event(w: &mut Window, packed: u64) {
-    if w.event_queue.len() >= 256 { w.event_queue.remove(0); }
-    w.event_queue.push(packed);
-}
-
-/// A physical keyboard event is packaged only after confirming the focused
-/// user window. The closure must not call anything that acquires WINDOWS.
-pub(crate) fn post_focused_key(pack: impl FnOnce() -> u64) -> bool {
-    let mut ws = WINDOWS.lock();
-    let Some(w) = ws.iter_mut().find(|w| w.focused) else { return false };
-    if w.owner_pid == 0 || w.state == WindowState::Minimized {
-        return false;
-    }
-    queue_event(w, pack());
-    true
 }
 
 /// E2a: FIFO-снятие события. None = пусто. Тоже без bump().
@@ -564,14 +763,50 @@ pub fn pop_event(id: WindowId) -> Option<u64> {
     if w.event_queue.is_empty() { None } else { Some(w.event_queue.remove(0)) }
 }
 
-/// E4: Alt+Tab — поднять и сфокусировать следующее видимое окно по z.
-/// Замки берутся последовательно (visible_zordered -> focused_id ->
-/// raise_and_focus), вложения нет; вызывается из обработчика клавиатуры.
+/// E4: сперва прежний порядок видимых окон вокруг текущего фокуса, затем
+/// свёрнутые окна приложений. Размер экрана, отсутствие миниатюры или её
+/// вытеснение не лишают приложение пути назад. Скрытые окна ядра, как и
+/// прежде, не выбираются; видимая консоль остаётся обычным участником.
 pub fn cycle_focus() {
-    let ids = visible_zordered();
-    if ids.is_empty() { return; }
-    let cur = focused_id();
-    let pos = cur.and_then(|c| ids.iter().position(|&i| i == c)).unwrap_or(ids.len() - 1);
-    let next = ids[(pos + 1) % ids.len()];
-    raise_and_focus(next);
+    let mut ws = WINDOWS.lock();
+    let current = ws.iter().find(|w| w.focused && w.state != WindowState::Minimized)
+        .map(|w| (w.z, w.id));
+    let current_id = current.map_or(0, |(_, id)| id);
+    if current_id == 0 || LAST_TAB_FOCUS.load(Ordering::Relaxed) != current_id {
+        for w in ws.iter_mut() {
+            w.tab_z = w.z;
+            w.tab_band = if w.id == current_id {
+                0
+            } else if w.state == WindowState::Minimized {
+                3
+            } else if current.is_some_and(|pivot| (w.z, w.id) < pivot) {
+                2
+            } else {
+                1
+            };
+        }
+    }
+
+    // Ключ не меняется от raise, поэтому повторное нажатие не может
+    // бесконечно переключать только часть окон. Один замок, без Vec/копии.
+    let rank = |w: &Window| (w.tab_band, w.tab_z, w.id);
+    let pivot = ws.iter().find(|w| w.id == current_id).map(rank);
+    let mut first = None;
+    let mut next = None;
+    for (i, w) in ws.iter().enumerate() {
+        if w.id == current_id || (w.state == WindowState::Minimized && w.owner_pid == 0) {
+            continue;
+        }
+        let key = rank(w);
+        if first.is_none_or(|(best, _)| key < best) {
+            first = Some((key, i));
+        }
+        if pivot.is_none_or(|p| key > p) && next.is_none_or(|(best, _)| key < best) {
+            next = Some((key, i));
+        }
+    }
+    if let Some((_, i)) = next.or(first) {
+        LAST_TAB_FOCUS.store(ws[i].id, Ordering::Relaxed);
+        focus_locked(&mut ws, i);
+    }
 }

@@ -8,77 +8,25 @@
 //! (завершает процесс переднего плана).
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::sys::errno;
 
-use crate::keyboard::{self, Key, text_char};
+use crate::keyboard::{self, line::tty_key};
 use crate::scheduler;
 use crate::sync::SpinLock;
-
-const MAX_LINE: usize = 1024;
-// Раскладка канонического TTY; ABI событий GUI и редактор shell не меняются.
-static RUSSIAN: AtomicBool = AtomicBool::new(false);
-
-fn erase_character(line: &mut Vec<u8>) -> bool {
-    let Some(last) = line.pop() else { return false };
-    if last & 0xC0 == 0x80 {
-        while let Some(byte) = line.pop() {
-            if byte & 0xC0 != 0x80 { break; }
-        }
-    }
-    true
-}
 
 /// Непрочитанный остаток последней строки.
 static PENDING: SpinLock<VecDeque<u8>> = SpinLock::new("tty", VecDeque::new());
 
-fn echo(bytes: &[u8]) {
-    crate::console::write_bytes(bytes);
-}
-
 /// Читает строку с клавиатуры (с эхом). Пустой результат — конец файла.
 fn read_line() -> Result<Vec<u8>, i64> {
-    let mut line = Vec::new();
+    let mut line = String::new();
     loop {
         let event = keyboard::read_key_interruptible().ok_or(errno::EINTR)?;
-        if event.tty_layout_toggle {
-            RUSSIAN.fetch_xor(true, Ordering::Relaxed);
-            continue;
-        }
-        match event.key {
-            Key::Enter => {
-                echo(b"\n");
-                line.push(b'\n');
-                return Ok(line);
-            }
-            Key::Backspace => {
-                if erase_character(&mut line) {
-                    echo(b"\x08 \x08");
-                }
-            }
-            Key::Char(4) => {
-                if line.is_empty() {
-                    return Ok(line);
-                }
-            }
-            Key::Char(0x15) => {
-                for _ in line.iter().filter(|&&b| b & 0xC0 != 0x80) {
-                    echo(b"\x08 \x08");
-                }
-                line.clear();
-            }
-            Key::Char(c) if (0x20..0x7F).contains(&c) => {
-                let ch = text_char(event, c, RUSSIAN.load(Ordering::Relaxed));
-                let mut encoded = [0; 4];
-                let bytes = ch.encode_utf8(&mut encoded).as_bytes();
-                if line.len() + bytes.len() < MAX_LINE {
-                    line.extend_from_slice(bytes);
-                    echo(bytes);
-                }
-            }
-            _ => {}
+        if tty_key(&mut line, event.key, crate::console::write_bytes) {
+            return Ok(line.into_bytes());
         }
     }
 }

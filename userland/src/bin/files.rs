@@ -1,237 +1,297 @@
-//! files — файловый менеджер (A5). readdir + spawn + двойной клик.
+//! Files — полный снимок каталога, открытие по Enter или двойному клику.
 #![no_std]
 #![no_main]
-use userland::{create_window, window_fill, window_text, destroy_window, println, entry,
-    Args, get_event, sleep_ms, error_text, readdir, spawn, uptime_ms};
+
+extern crate alloc;
+
+use abi::sys::{EV_BUTTON, EV_CLOSED, EV_KEY, EV_MOTION, EV_RESIZED, EV_SCROLL};
+use alloc::{format, string::String};
+use userland::{
+    Args, create_window, destroy_window, entry, error_text, get_event, io, println, sleep_ms,
+    theme_color, uptime_ms, window_fill, window_text,
+};
+
+#[path = "files_icons/mod.rs"]
+mod row_icons;
+#[path = "files/view.rs"]
+mod view;
+#[path = "files/refresh_status.rs"]
+mod refresh_status;
+use view::{HEADER, Hit, Layout, PAD, ROW, TOP_Y, Target, View, label};
+
 entry!(main);
-const TOP_Y: usize = 40; const ROW: usize = 18; const PAD: usize = 8;
-const MAXE: usize = 128; const NAMEL: usize = 64;
-static mut NAMES: [[u8; NAMEL]; MAXE] = [[0; NAMEL]; MAXE];
-static mut NLEN: [usize; MAXE] = [0; MAXE];
-static mut ISDIR: [bool; MAXE] = [false; MAXE];
-static mut COUNT: usize = 0;
-static mut CWD: [u8; 256] = [0; 256];
-static mut CWDLEN: usize = 0;
-static mut SEL_I: usize = 0; static mut TOP: usize = 0;
-static mut CUR_W: u32 = 480; static mut CUR_H: u32 = 420;
-static mut MX: i32 = 0; static mut MY: i32 = 0;
-static mut LAST_I: usize = usize::MAX; static mut LAST_T: u64 = 0;
-fn cwd_ptr() -> *mut u8 { core::ptr::addr_of_mut!(CWD) as *mut u8 }
-// SAFETY: files — один поток (без fork и потоков); addr_of!(CWDLEN) не создаёт ссылку, поле Copy.
-fn cwd_len() -> usize { unsafe { *core::ptr::addr_of!(CWDLEN) } }
-// SAFETY: один поток; COUNT — usize-статик, читается через addr_of! без образования ссылки.
-fn count() -> usize { unsafe { *core::ptr::addr_of!(COUNT) } }
-// SAFETY: один поток; CUR_W — u32-статик, addr_of! даёт адрес, заимствования нет.
-fn cw() -> usize { unsafe { *core::ptr::addr_of!(CUR_W) as usize } }
-// SAFETY: один поток; CUR_H — u32-статик, addr_of! даёт адрес, заимствования нет.
-fn chh() -> usize { unsafe { *core::ptr::addr_of!(CUR_H) as usize } }
-fn rows() -> usize { ((chh().saturating_sub(TOP_Y + 8)) / ROW).max(1) }
-fn set_cwd(s: &[u8]) {
-    let n = s.len().min(255);
-    // SAFETY: один поток; n <= 255 < sizeof(CWD) = 256, области copy_nonoverlapping не
-    // пересекаются (источник — аргумент, приёмник — статический CWD).
-    unsafe { core::ptr::copy_nonoverlapping(s.as_ptr(), cwd_ptr(), n); *core::ptr::addr_of_mut!(CWDLEN) = n; }
+
+const TEXT_X: usize = PAD + row_icons::SIZE + 6;
+const INVERT_TEXT: u32 = 0x8000_0000;
+
+struct Files {
+    view: View,
+    w: usize,
+    h: usize,
+    message: Option<String>,
 }
-fn cwd_str() -> &'static str {
-    // SAFETY: cwd_ptr() — начало статического CWD[256], CWDLEN пишется только в set_cwd (<= 255).
-    unsafe { core::str::from_utf8(core::slice::from_raw_parts(cwd_ptr(), cwd_len())).unwrap_or("/") }
-}
-fn name_str(i: usize) -> &'static str {
-    // SAFETY: i всегда < count() <= MAXE (проверка у вызывающих); NLEN[i] <= NAMEL (см. load_dir),
-    // поэтому срез NAMES[i][..NLEN[i]] целиком внутри статического элемента.
-    unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(NAMES[i]) as *const u8,
-        *core::ptr::addr_of!(NLEN[i]))).unwrap_or("?") }
-}
-// SAFETY: один поток; вызывается с i < count() <= MAXE, ISDIR — статический массив [bool; MAXE].
-fn is_dir(i: usize) -> bool { unsafe { *core::ptr::addr_of!(ISDIR[i]) } }
-fn load_dir() {
-    let mut buf = [0u8; 8192];
-    let n = readdir(cwd_str(), &mut buf);
-    // SAFETY: один поток; сброс счётников списка перед загрузкой, все три поля — Copy-статики.
-    unsafe { *core::ptr::addr_of_mut!(COUNT) = 0; *core::ptr::addr_of_mut!(SEL_I) = 0; *core::ptr::addr_of_mut!(TOP) = 0; }
-    if n <= 0 { return; }
-    let mut c = 0usize;
-    for line in buf[..n as usize].split(|b| *b == b'\n') {
-        if line.len() < 3 || c >= MAXE { continue; }
-        let mut parts = line.split(|b| *b == b'\t');
-        let kind = parts.next().unwrap_or(b"");
-        let _size = parts.next().unwrap_or(b"");
-        let name = parts.next().unwrap_or(b"");
-        if name.is_empty() { continue; }
-        let nl = name.len().min(NAMEL);
-        // SAFETY: один поток; цикл выше отбрасывает c >= MAXE, поэтому NAMES[c]/NLEN[c]/ISDIR[c]
-        // — существующие элементы статических массивов [_; MAXE], а nl <= NAMEL — размер элемента.
-        unsafe {
-            core::ptr::copy_nonoverlapping(name.as_ptr(), core::ptr::addr_of_mut!(NAMES[c]) as *mut u8, nl);
-            *core::ptr::addr_of_mut!(NLEN[c]) = nl;
-            *core::ptr::addr_of_mut!(ISDIR[c]) = kind == b"D";
-            c += 1;
+
+impl Files {
+    fn layout(&self) -> Layout {
+        Layout::new(self.w, self.h, self.view.entries.len())
+    }
+
+    fn open(&mut self) -> io::Result<()> {
+        match self.view.target()? {
+            Some(Target::Directory(path)) => self.view = View::load(&path)?,
+            Some(Target::Notes(path)) => {
+                userland::spawn_arg("/bin/notes.elf", &path)?;
+            }
+            Some(Target::Program(path)) => {
+                let pid = userland::spawn(&path, "");
+                if pid < 0 {
+                    return Err(io::Error::Os(-pid));
+                }
+            }
+            None => {}
         }
+        Ok(())
     }
-    // SAFETY: один поток; c <= MAXE (ограничение цикла), COUNT — usize-статик этого процесса.
-    unsafe { *core::ptr::addr_of_mut!(COUNT) = c; }
-}
-fn build_path(i: usize, out: &mut [u8]) -> usize {
-    let cw = cwd_str().as_bytes(); let nm = name_str(i).as_bytes();
-    let mut n = 0;
-    for &b in cw { if n < out.len() { out[n] = b; n += 1; } }
-    if n > 0 && out[n - 1] != b'/' && n < out.len() { out[n] = b'/'; n += 1; }
-    for &b in nm { if n < out.len() { out[n] = b; n += 1; } }
-    n
-}
-fn open_item(i: usize) {
-    if i >= count() { return; }
-    let mut path = [0u8; 320];
-    let n = build_path(i, &mut path);
-    let p = core::str::from_utf8(&path[..n]).unwrap_or("/");
-    if is_dir(i) {
-        if name_str(i) == ".." {
-            let c = cwd_str();
-            let cut = c.rfind('/').unwrap_or(0);
-            let np = if cut == 0 { "/" } else { &c[..cut] };
-            set_cwd(np.as_bytes());
-        } else { set_cwd(p.as_bytes()); }
-        load_dir();
-        return;
+
+    fn show(&mut self, result: io::Result<()>) {
+        // Ignored actions on a stale snapshot must not hide the read error.
+        if result.is_ok() && self.view.is_stale() {
+            return;
+        }
+        self.message = result.err().map(|error| {
+            println!("files: {}", error);
+            if error == io::Error::Os(userland::errno::EFBIG) {
+                String::from("directory too large")
+            } else {
+                format!("{}", error)
+            }
+        });
     }
-    let low = name_str(i);
-    if low.ends_with(".txt") || low.ends_with(".TXT") {
-        let mut args = [0u8; 320];
-        let mut an = 0;
-        for &b in p.as_bytes() { if an < args.len() { args[an] = b; an += 1; } }
-        let a = core::str::from_utf8(&args[..an]).unwrap_or("");
-        spawn("/bin/notes.elf", a);
-    } else if low.ends_with(".elf") || low.ends_with(".ELF") {
-        spawn(p, "");
-    }
-}
-fn redraw(win: u64) {
-    let (w, h) = (cw(), chh());
-    let bg = userland::theme_color(0);
-    let text = userland::theme_color(4);
-    let dim = userland::theme_color(5);
-    let selc = userland::theme_color(2);
-    window_fill(win, 0, 0, w as u32, h as u32, bg);
-    window_text(win, PAD as u32, 28, cwd_str().as_bytes(), dim);
-    // SAFETY: один поток; TOP — usize-статик, чтение через addr_of! без создания ссылки.
-    let top = unsafe { *core::ptr::addr_of!(TOP) };
-    // SAFETY: один поток; SEL_I — usize-статик, всегда < count() (следит redraw/обработчик клавиш).
-    let sel = unsafe { *core::ptr::addr_of!(SEL_I) };
-    let mut y = TOP_Y;
-    for r in 0..rows() {
-        let i = top + r;
-        if i >= count() { break; }
-        if i == sel { window_fill(win, 0, y as u32, w as u32, ROW as u32, selc); }
-        let fg = if is_dir(i) { userland::theme_color(3) } else { text };
-        let nm = name_str(i);
-        window_text(win, (PAD + 4) as u32, (y + 1) as u32, nm.as_bytes(), fg);
-        y += ROW;
-    }
-    // D2: scrollbar списка (целочисленно, как в notes).
-    let total = count();
-    let vis = rows();
-    if total > vis {
-        let sb_w = 6usize;
-        let sb_x = w.saturating_sub(sb_w + 2);
-        let sb_h = h.saturating_sub(TOP_Y + 8);
-        if sb_h > 0 {
-            let mut th = sb_h * vis / total;
-            if th < 8 { th = 8; }
-            if th > sb_h { th = sb_h; }
-            let span = sb_h - th;
-            let denom = total - vis;
-            let ty = if denom > 0 { span * top / denom } else { 0 };
-            window_fill(win, sb_x as u32, TOP_Y as u32, sb_w as u32, sb_h as u32, userland::theme_color(7));
-            window_fill(win, sb_x as u32, (TOP_Y + ty) as u32, sb_w as u32, th as u32, userland::theme_color(3));
+
+    fn redraw(&self, win: u64) {
+        let bg = theme_color(0);
+        let text = theme_color(4);
+        let accent = theme_color(3);
+        let layout = self.layout();
+        let rows = layout.rows;
+        let right = layout.right;
+        let total = self.view.entries.len();
+        window_fill(win, 0, 0, self.w as u32, self.h as u32, bg);
+        // The compositor covers the first 40 px. Keep the existing cwd
+        // draw on failed refresh too, so no error descenders leak into row 1.
+        let stale = self.view.is_stale();
+        let (title, ink) = match (&self.message, stale) {
+            (Some(message), false) => (message.as_str(), theme_color(6)),
+            _ => (self.view.cwd.as_str(), theme_color(5)),
+        };
+        let header = label(title, self.w.saturating_sub(2 * PAD) / 8);
+        window_text(win, PAD as u32, HEADER as u32, header.as_bytes(), ink);
+        let cols = right.saturating_sub(TEXT_X) / 8;
+        for (row, entry) in self
+            .view
+            .entries
+            .iter()
+            .skip(self.view.top)
+            .take(rows)
+            .enumerate()
+        {
+            let y = TOP_Y + row * ROW;
+            let selected = self.view.top + row == self.view.selected;
+            if selected {
+                window_fill(win, 0, y as u32, self.w as u32, ROW as u32, accent);
+            }
+            let fg = if entry.is_dir { accent } else { text };
+            row_icons::paint(
+                win,
+                entry.name.as_bytes(),
+                entry.is_dir,
+                PAD,
+                y + 1,
+                right,
+                self.h,
+                if selected { bg } else { fg },
+            );
+            let name = label(&entry.name, cols);
+            let ink = if selected { accent | INVERT_TEXT } else { fg };
+            if !name.is_empty() {
+                window_text(win, TEXT_X as u32, (y + 1) as u32, name.as_bytes(), ink);
+            }
+        }
+        let height = self.h.saturating_sub(TOP_Y + PAD);
+        if total > rows && height != 0 {
+            let thumb = (height * rows / total).max(8).min(height);
+            let offset = (height - thumb) * self.view.top / (total - rows);
+            window_fill(win, right as u32, TOP_Y as u32, 6, height as u32, theme_color(7));
+            window_fill(win, right as u32, (TOP_Y + offset) as u32, 6, thumb as u32, accent);
+        }
+        if stale {
+            let reason = self.message.as_deref().unwrap_or("directory read failed");
+            refresh_status::draw(win, self.w, self.h, &layout, reason, theme_color(6));
         }
     }
 }
-fn item_at(my: i32) -> Option<usize> {
-    if my < TOP_Y as i32 { return None; }
-    // SAFETY: один поток; TOP читается через addr_of!, результат всё равно ограничен count().
-    let top = unsafe { *core::ptr::addr_of!(TOP) };
-    let i = top + ((my - TOP_Y as i32) as usize) / ROW;
-    if i < count() { Some(i) } else { None }
+
+fn valid_start_dir(path: &str) -> bool {
+    if path == "/" { return true; }
+    path.len() <= abi::sys::MAX_PATH_BYTES && path.strip_prefix('/').is_some_and(|tail|
+        tail.split('/').all(|c| !c.is_empty() && c != "." && c != ".."
+            && !c.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))))
 }
-fn main(_args: Args) -> i32 {
-    println!("files: opening /");
-    let id = create_window("files", 160, 80, 480, 420);
-    if id < 0 { println!("files: {}", error_text(id)); return 1; }
-    let win = id as u64;
-    set_cwd(b"/");
-    load_dir();
-    redraw(win);
-    println!("files: dbl-click open, Enter open, Backspace up, wheel scroll, Q/Esc quit");
+
+fn show_start_failure(win: u64, message: &str) -> i32 {
+    // Первые 40 px отданы системному заголовку. Ошибка остаётся видимой
+    // при запуске Files по устаревшему пути с полки; подмена на «/» запрещена.
+    let mut size = (480u32, 420u32);
+    let paint = |(w,h): (u32,u32)| {
+        let bg = theme_color(0);
+        let fg = theme_color(4);
+        window_fill(win, 0, 0, w, h, bg);
+        let cols = (w as usize).saturating_sub(20) / 8;
+        window_text(win, 10, 56, label("Cannot open requested folder", cols).as_bytes(), fg);
+        window_text(win, 10, 78, label(message, cols).as_bytes(), theme_color(6));
+    };
+    paint(size);
     loop {
         let ev = get_event(win);
         if (ev as i64) < 0 { break; }
-        let kind = ev >> 56;
-        if kind == 0 { sleep_ms(20); continue; }
-        if kind == 4 { break; }
-        if kind == 3 {
-            let w = ((ev >> 32) & 0xFFFF) as u32; let h = ((ev >> 16) & 0xFFFF) as u32;
-            if w > 0 && h > 0 && userland::window_resize(win, w, h) == 0 {
-                // SAFETY: один поток; размеры подтверждены window_resize, пишутся Copy-статики.
-                unsafe { *core::ptr::addr_of_mut!(CUR_W) = w; *core::ptr::addr_of_mut!(CUR_H) = h; }
-                redraw(win);
-            }
-            continue;
-        }
-        if kind == 1 {
-            // SAFETY: один поток; MX/MY — i32-статики, пишутся из события мыши, ссылок нет.
-            unsafe { MX = ((ev >> 32) & 0xFFFF) as u16 as i16 as i32; MY = ((ev >> 16) & 0xFFFF) as u16 as i16 as i32; }
-            continue;
-        }
-        if kind == 6 {
-            let d = ((ev & 0xFF) as u8) as i8;
-            // SAFETY: один поток; TOP читается/пишется через addr_of!, значение clamp(0, max) <= count().
-            unsafe {
-                let max = count().saturating_sub(rows()) as i32;
-                let t = *core::ptr::addr_of!(TOP) as i32;
-                *core::ptr::addr_of_mut!(TOP) = (t - i32::from(d) * 3).clamp(0, max) as usize;
-            }
-            redraw(win); continue;
-        }
-        if kind == 2 && ev & 1 != 0 {
-            // SAFETY: один поток; MY — i32-статик, чтение без образования ссылки.
-            let my = unsafe { MY };
-            if let Some(i) = item_at(my) {
-                // SAFETY: один поток; i подтверждён item_at() (i < count()), запись в Copy-статик.
-                unsafe { *core::ptr::addr_of_mut!(SEL_I) = i; }
-                let now = uptime_ms();
-                // SAFETY: один поток; LAST_I/LAST_T — Copy-статики дедупликации двойного клика.
-                let (li, lt) = unsafe { (*core::ptr::addr_of!(LAST_I), *core::ptr::addr_of!(LAST_T)) };
-                // SAFETY: один поток; сброс LAST_I по тому же Copy-статику, i < count().
-                if li == i && now.saturating_sub(lt) < 500 { open_item(i); unsafe { *core::ptr::addr_of_mut!(LAST_I) = usize::MAX; } }
-                // SAFETY: один поток; те же LAST_I/LAST_T: сброс метки клика на текущий элемент.
-                else { unsafe { *core::ptr::addr_of_mut!(LAST_I) = i; *core::ptr::addr_of_mut!(LAST_T) = now; } }
-                redraw(win);
-            }
-            continue;
-        }
-        if kind == 5 && (ev >> 8) & 1 != 0 {
-            let c = (ev & 0xFF) as u8; let sc = (((ev >> 16) & 0xFF) as u8) & 0x7F;
-            if c == 27 || c == b'q' || c == b'Q' { break; }
-            let mut dirty = true;
-            // SAFETY: один поток; блок читает/пишет Copy-статики SEL_I/TOP, границы
-            // проверяются по count()/rows(), ссылки на статики не образуются.
-            unsafe {
-                let sel = *core::ptr::addr_of!(SEL_I);
-                if c == 13 { open_item(sel); }
-                else if c == 8 {
-                    let cwv = cwd_str(); let cut = cwv.rfind('/').unwrap_or(0);
-                    let np = if cut == 0 { "/" } else { &cwv[..cut] };
-                    set_cwd(np.as_bytes()); load_dir();
+        match ev >> 56 {
+            EV_CLOSED => break,
+            EV_KEY if ev & (1 << 8) != 0 && matches!(ev as u8, 27 | b'q' | b'Q') => break,
+            EV_RESIZED => {
+                let w = ((ev >> 32) & 0xFFFF) as u32;
+                let h = ((ev >> 16) & 0xFFFF) as u32;
+                if w != 0 && h != 0 && userland::window_resize(win, w, h) == 0 {
+                    size = (w,h);
+                    paint(size);
                 }
-                else if c == 0 && sc == 0x48 { if sel > 0 { *core::ptr::addr_of_mut!(SEL_I) = sel - 1; } }
-                else if c == 0 && sc == 0x50 { if sel + 1 < count() { *core::ptr::addr_of_mut!(SEL_I) = sel + 1; } }
-                else { dirty = false; }
-                let s = *core::ptr::addr_of!(SEL_I); let t = *core::ptr::addr_of!(TOP);
-                if s < t { *core::ptr::addr_of_mut!(TOP) = s; }
-                if s >= t + rows() { *core::ptr::addr_of_mut!(TOP) = s + 1 - rows(); }
             }
-            if dirty { redraw(win); }
+            0 => sleep_ms(20),
+            _ => {}
         }
+    }
+    destroy_window(win);
+    1
+}
+
+fn main(args: Args) -> i32 {
+    let path = match args.operand() {
+        Ok(None) => Some("/"),
+        Ok(Some(path)) if valid_start_dir(path) => Some(path),
+        _ => None,
+    };
+    let id = create_window("files", 160, 80, 480, 420);
+    if id < 0 {
+        println!("files: {}", error_text(id));
+        return 1;
+    }
+    let win = id as u64;
+    let Some(path) = path else {
+        println!("files: invalid initial directory");
+        return show_start_failure(win, "Use an absolute directory path");
+    };
+    let view = match View::load(path) {
+        Ok(v) => v,
+        Err(error) => {
+            println!("files: requested directory failed: {}", error);
+            return show_start_failure(win, &format!("{}", error));
+        }
+    };
+    let mut files = Files {
+        view,
+        w: 480,
+        h: 420,
+        message: None,
+    };
+    let mut mouse = (-1, -1);
+    let mut last_click: Option<(usize, u64)> = None;
+    files.redraw(win);
+    println!("files: opening {}", files.view.cwd);
+    println!(
+        "files: dbl-click open, Enter open, Backspace up, wheel scroll, F5 refresh, Q/Esc quit"
+    );
+    loop {
+        let ev = get_event(win);
+        if (ev as i64) < 0 {
+            break;
+        }
+        let layout = files.layout();
+        let rows = layout.rows;
+        match ev >> 56 {
+            0 => {
+                sleep_ms(20);
+                continue;
+            }
+            EV_CLOSED => break,
+            EV_RESIZED => {
+                let w = ((ev >> 32) & 0xFFFF) as u32;
+                let h = ((ev >> 16) & 0xFFFF) as u32;
+                if w == 0 || h == 0 || userland::window_resize(win, w, h) != 0 {
+                    continue;
+                }
+                files.w = w as usize;
+                files.h = h as usize;
+                files.view.reflow(files.layout().rows);
+                last_click = None;
+            }
+            EV_MOTION => {
+                mouse = ((ev >> 32) as i16 as i32, (ev >> 16) as i16 as i32);
+                continue;
+            }
+            EV_SCROLL if !files.view.is_stale() => {
+                files.view.scroll(ev as i8, rows);
+                files.message = None;
+                last_click = None;
+            }
+            EV_BUTTON if ev & 0x101 == 0x101 && !files.view.is_stale() => match layout.hit(&files.view, mouse.0, mouse.1) {
+                Some(Hit::Item(i)) => {
+                    files.view.select(i, rows);
+                    files.message = None;
+                    let now = uptime_ms();
+                    if last_click
+                        .is_some_and(|(prev, time)| i == prev && now.saturating_sub(time) < 500)
+                    {
+                        let result = files.open();
+                        files.show(result);
+                        last_click = None;
+                    } else {
+                        last_click = Some((i, now));
+                    }
+                }
+                None => {
+                    last_click = None;
+                    continue;
+                }
+            },
+            EV_KEY if ev & (1 << 8) != 0 => {
+                last_click = None;
+                let result = match (ev as u8, (ev >> 16) as u8) {
+                    (27 | b'q' | b'Q', _) => break,
+                    (13, _) => files.open(),
+                    (8, _) => files.view.up(rows),
+                    (0, 0x3f) => files.view.refresh(rows),
+                    (0, 0x48) => {
+                        files.view.move_selection(-1, rows);
+                        Ok(())
+                    }
+                    (0, 0x50) => {
+                        files.view.move_selection(1, rows);
+                        Ok(())
+                    }
+                    (0, 0x47) => {
+                        files.view.select(0, rows);
+                        Ok(())
+                    }
+                    (0, 0x4f) => {
+                        files.view.select(usize::MAX, rows);
+                        Ok(())
+                    }
+                    _ => continue,
+                };
+                files.show(result);
+            }
+            _ => continue,
+        }
+        files.redraw(win);
     }
     destroy_window(win);
     println!("files: done");

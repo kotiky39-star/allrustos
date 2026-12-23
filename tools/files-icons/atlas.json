@@ -1,0 +1,70 @@
+{
+  "format": "qah-coverage-u8-rowmajor-v1",
+  "generator": "stdlib 8x8 SSAA",
+  "source_sha256": "fbc6cea1413a2a5b3625c74b84417845bba70c60cd22ffa1aa9fc26dc35ffd48",
+  "icons": [
+    "i-apps",
+    "i-search",
+    "i-settings",
+    "i-terminal",
+    "i-notes",
+    "i-brush",
+    "i-files",
+    "i-gauge",
+    "i-bell",
+    "i-wifi",
+    "i-bluetooth",
+    "i-volume",
+    "i-battery",
+    "i-moon",
+    "i-sun",
+    "i-power",
+    "i-restart",
+    "i-user",
+    "i-network",
+    "i-display",
+    "i-keyboard",
+    "i-mouse",
+    "i-lock",
+    "i-check",
+    "i-chevron",
+    "i-close",
+    "i-plus",
+    "i-minus",
+    "i-clock",
+    "i-camera",
+    "i-trash",
+    "i-info",
+    "i-window",
+    "i-disk",
+    "i-folder",
+    "i-paste",
+    "i-file-elf",
+    "i-file-so",
+    "i-file-ko",
+    "i-file-txt",
+    "i-file-bmp",
+    "i-file-dmp",
+    "i-wifi-off",
+    "i-battery-charging",
+    "i-battery-low",
+    "i-network-off"
+  ],
+  "atlases": {
+    "16": {
+      "stride": 256,
+      "bytes": 11776,
+      "sha256": "4e26d1257ead70cd0e9ed56c091eda6f807a09fe1ff45dd126b8278a2a962485"
+    },
+    "20": {
+      "stride": 400,
+      "bytes": 18400,
+      "sha256": "9d4dfddb0f9be85e3b9cd9ef1a8a07074e04ce438edf5d815b73265e0b1bc2c0"
+    },
+    "24": {
+      "stride": 576,
+      "bytes": 26496,
+      "sha256": "c66d27f44ccbf8a37d9b793b80387a148ec48f3f365ca28b8085e45fb0960de2"
+    }
+  }
+}
