@@ -4,12 +4,22 @@
 use userland::{create_window, window_fill, window_text, destroy_window, println, entry,
     Args, get_event, sleep_ms, error_text, readdir, spawn, uptime_ms};
 entry!(main);
+#[path = "files_icons/mod.rs"]
+mod row_icons;
+
 const TOP_Y: usize = 40; const ROW: usize = 18; const PAD: usize = 8;
 const MAXE: usize = 128;
+const NO_ITEM: usize = usize::MAX;
+const F5_SCAN: u8 = 0x3f;
+const F5_TIMEOUT_MS: u64 = 2_000;
 // Existing syscall limits (kernel/src/syscall.rs), in UTF-8 bytes.
 const DIRECTORY_BYTES: usize = 64 * 1024;
 const PATH_CAP: usize = 1024;
-static mut DIR_BYTES: [u8; DIRECTORY_BYTES] = [0; DIRECTORY_BYTES];
+// Read into an inactive slot: even a partially written EIO buffer cannot
+// corrupt the names (or icon classifications) of the displayed snapshot.
+static mut DIR_BYTES: [[u8; DIRECTORY_BYTES]; 2] = [[0; DIRECTORY_BYTES]; 2];
+static mut ACTIVE_DIR: usize = 0;
+static mut READ_FAILED: bool = false;
 #[derive(Clone, Copy)]
 struct Entry { start: usize, end: usize, directory: bool }
 const EMPTY: Entry = Entry { start: 0, end: 0, directory: false };
@@ -49,53 +59,97 @@ fn entry(i: usize) -> Entry {
     // SAFETY: callers check i < count() <= MAXE.
     unsafe { *core::ptr::addr_of!(ENTRIES[i]) }
 }
-fn name_str(i: usize) -> &'static str {
-    let Entry { start, end, .. } = entry(i);
-    // SAFETY: validated UTF-8 span in load_dir; callers do not keep the borrow over another load.
-    unsafe {
-        let p = core::ptr::addr_of!(DIR_BYTES).cast::<u8>().add(start);
-        core::str::from_utf8_unchecked(core::slice::from_raw_parts(p, end - start))
-    }
+// SAFETY: the single event thread only publishes slot 0 or 1.
+fn active_dir() -> usize { unsafe { *core::ptr::addr_of!(ACTIVE_DIR) } }
+// SAFETY: the single event thread reads and writes this Copy state.
+fn read_failed() -> bool { unsafe { *core::ptr::addr_of!(READ_FAILED) } }
+// No reference is formed: callers validate the slot before dereferencing.
+fn dir_ptr(slot: usize) -> *mut [u8; DIRECTORY_BYTES] {
+    core::ptr::addr_of_mut!(DIR_BYTES).cast::<[u8; DIRECTORY_BYTES]>().wrapping_add(slot)
+}
+fn with_name<R>(i: usize, f: impl FnOnce(&str, bool) -> R) -> Option<R> {
+    if i >= count() { return None; }
+    let Entry { start, end, directory } = entry(i);
+    // SAFETY: active slot and span were published from one validated read;
+    // callers consume the borrow before the published listing can change.
+    let data = unsafe {
+        core::slice::from_raw_parts(dir_ptr(active_dir()).cast::<u8>().add(start), end - start)
+    };
+    core::str::from_utf8(data).ok().map(|name| f(name, directory))
 }
 fn notice(message: Option<&'static str>) {
     // SAFETY: access is single-threaded; Option<&str> is copied, never borrowed.
     unsafe { *core::ptr::addr_of_mut!(NOTICE) = message; }
     if let Some(message) = message { println!("files: {}", message); }
 }
-fn load_dir() {
-    // SAFETY: load_dir owns the directory buffer for the duration of this call. No file name is borrowed here.
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(DIR_BYTES) };
-    // SAFETY: all fields are Copy in this single-threaded process; resetting even on errors invalidates clicks.
-    unsafe { COUNT = 0; SEL_I = 0; TOP = 0; LAST_I = usize::MAX; LAST_T = 0; }
-    notice(None);
-    let n = readdir(cwd_str(), buf);
-    if n < 0 { notice(Some("Unable to read directory")); return; }
-    let Some(bytes) = buf.get(..n as usize) else { notice(Some("Invalid directory data")); return };
+fn directory_rows(bytes: &[u8]) -> impl Iterator<Item = (Entry, &str)> {
     let mut pos = 0;
-    let mut c = 0;
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
-        if c == MAXE { break; }
+    bytes.split_inclusive(|&byte| byte == b'\n').filter_map(move |line| {
         let start = pos;
         pos += line.len();
-        let Some(row) = line.strip_suffix(b"\n") else { break };
-        let mut parts = row.splitn(3, |&b| b == b'\t');
-        let Some(kind @ (b"D" | b"F")) = parts.next() else { continue };
-        let Some(size) = parts.next() else { continue };
-        if size.is_empty() || !size.iter().all(u8::is_ascii_digit) { continue; }
-        let Some(name) = parts.next() else { continue };
-        let Ok(name) = core::str::from_utf8(name) else { continue };
+        let row = line.strip_suffix(b"\n")?;
+        let mut parts = row.splitn(3, |&byte| byte == b'\t');
+        let kind @ (b"D" | b"F") = parts.next()? else { return None };
+        let size = parts.next()?;
+        if size.is_empty() || !size.iter().all(u8::is_ascii_digit) { return None; }
+        let name = core::str::from_utf8(parts.next()?).ok()?;
         if name.is_empty() || name == "." || name == ".." ||
-            name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\')) { continue; }
-        // SAFETY: c is bounded by MAXE and the span lies wholly inside the checked UTF-8 record.
+            name.chars().any(|ch| ch.is_control() || matches!(ch, '/' | '\\')) { return None; }
+        let end = start + row.len();
+        Some((Entry { start: end - name.len(), end, directory: kind == b"D" }, name))
+    })
+}
+fn load_dir() { read_directory(false); }
+fn read_directory(refresh: bool) {
+    // No pending double click can carry across an attempted list update.
+    // SAFETY: these Copy fields are owned by the single event thread.
+    let (old_sel, old_top) = unsafe {
+        LAST_I = NO_ITEM;
+        LAST_T = 0;
+        (SEL_I, TOP)
+    };
+    let slot = active_dir() ^ 1;
+    // SAFETY: slot is the inactive member of a two-slot static. No other
+    // borrow of that slot exists on this thread. Reading the active slot is OK.
+    let staging = unsafe { &mut *dir_ptr(slot) };
+    let n = readdir(cwd_str(), staging);
+    let Some(bytes) = usize::try_from(n).ok().and_then(|n| staging.get(..n)) else {
+        // Refresh shows the prior snapshot, locked against activation. Failed
+        // navigation cannot show rows from the other directory.
+        // SAFETY: these Copy fields are owned by the single event thread.
         unsafe {
-            *core::ptr::addr_of_mut!(ENTRIES[c]) = Entry {
-                start: start + row.len() - name.len(), end: start + row.len(), directory: kind == b"D",
-            };
+            READ_FAILED = true;
+            if !refresh { COUNT = 0; SEL_I = 0; TOP = 0; }
         }
+        notice(Some(if count() > 0 { "List stale - F5 retry" } else { "Read failed - F5 retry" }));
+        return;
+    };
+    let restored = if refresh {
+        with_name(old_sel, |old, dir| {
+            let mut matching = directory_rows(bytes).take(MAXE).enumerate()
+                .filter(|(_, (e, name))| *name == old && e.directory == dir);
+            let first = matching.next().map(|(i, _)| i);
+            if matching.next().is_none() { first } else { None }
+        }).flatten()
+    } else { None };
+    let mut c = 0;
+    for (e, name) in directory_rows(bytes).take(MAXE) {
+        // SAFETY: c < MAXE and e describes a checked span inside the new slot.
+        unsafe { *core::ptr::addr_of_mut!(ENTRIES[c]) = e; }
+        row_icons::remember(c, name.as_bytes(), e.directory);
         c += 1;
     }
-    // SAFETY: COUNT is an unaliased Copy field in a single-threaded process.
-    unsafe { COUNT = c; }
+    let sel = if refresh { restored.unwrap_or(NO_ITEM) } else { 0 };
+    let vis = rows();
+    let mut top = if refresh { old_top.min(c.saturating_sub(vis)) } else { 0 };
+    if sel < c {
+        if sel < top { top = sel; }
+        if sel - top >= vis { top = sel + 1 - vis; }
+    }
+    // SAFETY: publish the single-thread-owned listing only after all spans
+    // and icon kinds are updated. No staging access follows publication.
+    unsafe { ACTIVE_DIR = slot; COUNT = c; SEL_I = sel; TOP = top; READ_FAILED = false; }
+    notice(None);
 }
 fn build_path<'a>(name: &str, out: &'a mut [u8]) -> Option<&'a str> {
     let dir = cwd_str();
@@ -118,26 +172,31 @@ fn up() {
     load_dir();
 }
 fn open_item(i: usize) {
-    if i >= count() { return; }
+    if read_failed() { return; }
+    let mut buf = [0u8; PATH_CAP];
+    let Some(path_parts) = with_name(i, |name, directory| {
+        let ext = name.rsplit_once('.').map(|(_, ext)| ext);
+        let text = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("txt"));
+        let elf = ext.is_some_and(|ext| ext.eq_ignore_ascii_case("elf"));
+        build_path(name, &mut buf).map(|path| (path.len(), directory, text, elf))
+    }) else { return; };
     notice(None);
-    let name = name_str(i);
-    let mut path = [0u8; PATH_CAP];
-    let Some(path) = build_path(name, &mut path) else {
+    let Some((n, directory, text, executable)) = path_parts else {
         notice(Some("Path too long to open")); return;
     };
-    if entry(i).directory {
+    let Ok(path) = core::str::from_utf8(&buf[..n]) else { return };
+    if directory {
         set_cwd(path);
         load_dir();
         return;
     }
-    let ext = name.rsplit_once('.').map(|(_, ext)| ext);
-    let result = if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("txt")) {
+    let result = if text {
         // SPAWN splits argv on Unicode whitespace. Never hand Notes a partial path.
         if path.chars().any(char::is_whitespace) {
             notice(Some("Notes cannot open paths containing whitespace")); return;
         }
         spawn("/bin/notes.elf", path)
-    } else if ext.is_some_and(|ext| ext.eq_ignore_ascii_case("elf")) {
+    } else if executable {
         // Executable paths use the separate pathname argument, not the argv string.
         spawn(path, "")
     } else { return };
@@ -164,13 +223,19 @@ fn redraw(win: u64) {
     let bg = userland::theme_color(0);
     let text = userland::theme_color(4);
     let dim = userland::theme_color(5);
-    let selc = userland::theme_color(2);
+    let folder_color = userland::theme_color(3);
+    let selc = folder_color;
+    const INVERT_TEXT: u32 = 0x8000_0000;
+    let right = if count() > rows() { w.saturating_sub(8) } else { w };
+    let text_x = PAD + row_icons::SIZE + 6;
     window_fill(win, 0, 0, w as u32, h as u32, bg);
     let mut label = [0u8; PATH_CAP];
     let label_limit = (w.saturating_sub(PAD + 16) / 8).min(label.len());
     // SAFETY: single thread, loads a Copy field; message points to a literal.
-    let heading = unsafe { *core::ptr::addr_of!(NOTICE) }.unwrap_or_else(cwd_str);
-    window_text(win, PAD as u32, 28, clipped_label(heading, &mut label[..label_limit]), dim);
+    let message = unsafe { *core::ptr::addr_of!(NOTICE) };
+    let heading = message.unwrap_or_else(cwd_str);
+    let heading_color = if read_failed() { userland::theme_color(6) } else { dim };
+    window_text(win, PAD as u32, 28, clipped_label(heading, &mut label[..label_limit]), heading_color);
     // SAFETY: один поток; TOP — usize-статик, чтение через addr_of! без создания ссылки.
     let top = unsafe { *core::ptr::addr_of!(TOP) };
     // SAFETY: один поток; SEL_I — usize-статик, всегда < count() (следит redraw/обработчик клавиш).
@@ -180,9 +245,15 @@ fn redraw(win: u64) {
         let i = top + r;
         if i >= count() { break; }
         if i == sel { window_fill(win, 0, y as u32, w as u32, ROW as u32, selc); }
-        let fg = if entry(i).directory { userland::theme_color(3) } else { text };
-        let nm = name_str(i);
-        window_text(win, (PAD + 4) as u32, (y + 1) as u32, clipped_label(nm, &mut label[..label_limit]), fg);
+        let _ = with_name(i, |name, directory| {
+            let fg = if directory { folder_color } else { text };
+            row_icons::paint(win, i, PAD, y + 1, right, h, if i == sel { bg } else { fg });
+            let limit = (right.saturating_sub(text_x) / 8).min(label.len());
+            if limit != 0 {
+                let ink = if i == sel { selc | INVERT_TEXT } else { fg };
+                window_text(win, text_x as u32, (y + 1) as u32, clipped_label(name, &mut label[..limit]), ink);
+            }
+        });
         y += ROW;
     }
     // D2: scrollbar списка (целочисленно, как в notes).
@@ -198,7 +269,7 @@ fn redraw(win: u64) {
             if th > sb_h { th = sb_h; }
             let span = sb_h - th;
             let denom = total - vis;
-            let ty = if denom > 0 { span * top / denom } else { 0 };
+            let ty = if denom > 0 { span * top.min(denom) / denom } else { 0 };
             window_fill(win, sb_x as u32, TOP_Y as u32, sb_w as u32, sb_h as u32, userland::theme_color(7));
             window_fill(win, sb_x as u32, (TOP_Y + ty) as u32, sb_w as u32, th as u32, userland::theme_color(3));
         }
@@ -219,7 +290,8 @@ fn main(_args: Args) -> i32 {
     set_cwd("/");
     load_dir();
     redraw(win);
-    println!("files: dbl-click open, Enter open, Backspace up, wheel scroll, Q/Esc quit");
+    println!("files: dbl-click open, Enter open, Backspace up, wheel scroll, F5 refresh, Q/Esc quit");
+    let mut f5_down = None;
     loop {
         let ev = get_event(win);
         if (ev as i64) < 0 { break; }
@@ -227,6 +299,7 @@ fn main(_args: Args) -> i32 {
         if kind == 0 { sleep_ms(20); continue; }
         if kind == 4 { break; }
         if kind == 3 {
+            f5_down = None;
             let w = ((ev >> 32) & 0xFFFF) as u32; let h = ((ev >> 16) & 0xFFFF) as u32;
             if w > 0 && h > 0 && userland::window_resize(win, w, h) == 0 {
                 // SAFETY: один поток; размеры подтверждены window_resize, пишутся Copy-статики.
@@ -241,6 +314,7 @@ fn main(_args: Args) -> i32 {
             continue;
         }
         if kind == 6 {
+            f5_down = None;
             let d = ((ev & 0xFF) as u8) as i8;
             // SAFETY: один поток; TOP читается/пишется через addr_of!, значение clamp(0, max) <= count().
             unsafe {
@@ -251,6 +325,8 @@ fn main(_args: Args) -> i32 {
             redraw(win); continue;
         }
         if kind == 2 && ev & 1 != 0 {
+            f5_down = None;
+            if read_failed() { continue; }
             // SAFETY: один поток; MY — i32-статик, чтение без образования ссылки.
             let my = unsafe { MY };
             if let Some(i) = item_at(my) {
@@ -267,8 +343,28 @@ fn main(_args: Args) -> i32 {
             }
             continue;
         }
-        if kind == 5 && (ev >> 8) & 1 != 0 {
-            let c = (ev & 0xFF) as u8; let sc = (((ev >> 16) & 0xFF) as u8) & 0x7F;
+        if kind == 5 {
+            let c = ev as u8;
+            let raw = (ev >> 16) as u8;
+            let sc = raw & 0x7f;
+            let pressed = ev & (1 << 8) != 0;
+            let modified = ev & (7 << 9) != 0;
+            if c == 0 && sc == F5_SCAN {
+                // Match the PS/2 make/break flags and require both phases.
+                // Auto-repeat starts no reads; a lost release ages out.
+                if (raw & 0x80 == 0) != pressed { f5_down = None; continue; }
+                if pressed {
+                    f5_down = (!modified).then(uptime_ms);
+                } else if let Some(started) = f5_down.take() {
+                    if !modified && uptime_ms().saturating_sub(started) <= F5_TIMEOUT_MS {
+                        read_directory(true);
+                        redraw(win);
+                    }
+                }
+                continue;
+            }
+            if !pressed { continue; }
+            f5_down = None;
             if c == 27 || c == b'q' || c == b'Q' { break; }
             let mut dirty = true;
             // SAFETY: один поток; блок читает/пишет Copy-статики SEL_I/TOP, границы
@@ -279,12 +375,20 @@ fn main(_args: Args) -> i32 {
                 else if c == 8 {
                     up();
                 }
-                else if c == 0 && sc == 0x48 { if sel > 0 { *core::ptr::addr_of_mut!(SEL_I) = sel - 1; } }
-                else if c == 0 && sc == 0x50 { if sel + 1 < count() { *core::ptr::addr_of_mut!(SEL_I) = sel + 1; } }
+                else if c == 0 && (sc == 0x48 || sc == 0x50) && !read_failed() {
+                    let n = count();
+                    if sel == NO_ITEM && n > 0 { SEL_I = TOP.min(n - 1); }
+                    else if sel < n {
+                        if sc == 0x48 && sel > 0 { SEL_I = sel - 1; }
+                        if sc == 0x50 && sel + 1 < n { SEL_I = sel + 1; }
+                    }
+                }
                 else { dirty = false; }
                 let s = *core::ptr::addr_of!(SEL_I); let t = *core::ptr::addr_of!(TOP);
-                if s < t { *core::ptr::addr_of_mut!(TOP) = s; }
-                if s >= t + rows() { *core::ptr::addr_of_mut!(TOP) = s + 1 - rows(); }
+                if s < count() {
+                    if s < t { *core::ptr::addr_of_mut!(TOP) = s; }
+                    if s >= t + rows() { *core::ptr::addr_of_mut!(TOP) = s + 1 - rows(); }
+                }
             }
             if dirty { redraw(win); }
         }

@@ -172,16 +172,27 @@ fn build_path(out: &mut [u8]) -> usize {
     for &b in nm { if n < out.len() { out[n] = b; n += 1; } }
     n
 }
-fn do_save() {
+fn do_save(smoke_save: bool) {
     let mut path = [0u8; 200]; let pn = build_path(&mut path);
     let p = core::str::from_utf8(&path[..pn]).unwrap_or("");
     let fd = open(p, O_WRONLY | O_CREAT | O_TRUNC);
-    if fd < 0 { set_msg(b"save failed"); return; }
+    if fd < 0 {
+        set_msg(b"save failed");
+        if smoke_save { println!("notes: smoke save failed (open)"); }
+        return;
+    }
     let n = len();
     // SAFETY: bp() — начало статического BUF[CAP], n = len() и set_len никогда не пишет > CAP.
     let slice = unsafe { core::slice::from_raw_parts(bp(), n) };
-    write(fd as u64, slice); close(fd as u64);
+    let written = write(fd as u64, slice);
+    let closed = close(fd as u64);
+    if written != n as i64 || closed != 0 {
+        set_msg(b"save failed");
+        if smoke_save { println!("notes: smoke save failed (write/close)"); }
+        return;
+    }
     set_msg(b"saved");
+    if smoke_save { println!("notes: smoke save complete ({} bytes)", n); }
 }
 fn load_file(p: &str) {
     let fd = open(p, O_RDONLY);
@@ -320,7 +331,8 @@ fn main(args: Args) -> i32 {
     let id = create_window("notes", 200, 100, 400, 300);
     if id < 0 { println!("notes: {}", error_text(id)); return 1; }
     let win = id as u64;
-    if let Some(p) = args.get(1) { load_file(p); }
+    let smoke_save = args.get(1) == Some("--smoke-save");
+    if let Some(p) = args.get(1).filter(|_| !smoke_save) { load_file(p); }
     redraw(win, true);
     println!("notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits");
     loop {
@@ -386,7 +398,7 @@ fn main(args: Args) -> i32 {
                 // SAFETY: один поток; MODE = 0 (обычный режим) — единственное значение besides 1/2.
                 if c == 27 { unsafe { *core::ptr::addr_of_mut!(MODE) = 0; } redraw(win, true); continue; }
                 if c == 13 {
-                    if mode == 1 { do_save(); } else { do_open(); }
+                    if mode == 1 { do_save(smoke_save); } else { do_open(); }
                     // SAFETY: один поток; выход из диалога — MODE = 0, других читателей нет.
                     unsafe { *core::ptr::addr_of_mut!(MODE) = 0; }
                     redraw(win, true); continue;
@@ -415,8 +427,13 @@ fn main(args: Args) -> i32 {
                 redraw(win, true); continue;
             }
             if ctrl && c == 1 { set_sel(0, len()); set_pos(len()); redraw(win, true); continue; }
-            // SAFETY: один поток; MODE = 1 — переход в диалог «save as», конкурентов нет.
-            if ctrl && c == 19 { unsafe { *core::ptr::addr_of_mut!(MODE) = 1; } name_clear(); redraw(win, true); continue; }
+            if ctrl && c == 19 {
+                // SAFETY: один поток; MODE = 1 — переход в диалог «save as», конкурентов нет.
+                unsafe { *core::ptr::addr_of_mut!(MODE) = 1; }
+                name_clear(); redraw(win, true);
+                if smoke_save { println!("notes: smoke save dialog ready"); }
+                continue;
+            }
             // SAFETY: один поток; MODE = 2 — переход в диалог «open», других владельцев нет.
             if ctrl && c == 15 { unsafe { *core::ptr::addr_of_mut!(MODE) = 2; } name_clear(); redraw(win, true); continue; }
             let n = len();
