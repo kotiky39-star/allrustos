@@ -9,14 +9,61 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::sys::errno;
 
-use crate::keyboard::{self, Key};
+use crate::keyboard::{self, Key, KeyEvent};
 use crate::scheduler;
 use crate::sync::SpinLock;
 
 const MAX_LINE: usize = 1024;
+// Раскладка канонического TTY; ABI событий GUI и редактор shell не меняются.
+static RUSSIAN: AtomicBool = AtomicBool::new(false);
+
+// Физические клавиши PS/2 set 1. Ctrl-команды, Alt-сочетания и COM1
+// не преобразуются; CapsLock применяется только к буквам.
+fn text_char(event: KeyEvent, ascii: u8, russian: bool) -> char {
+    if !russian || event.modifiers.ctrl || event.modifiers.alt || event.extended {
+        return char::from(ascii);
+    }
+    let code = event.scancode;
+    let letter = match code {
+        0x10..=0x1B => "йцукенгшщзхъ".chars().nth((code - 0x10) as usize),
+        0x1E..=0x28 => "фывапролджэ".chars().nth((code - 0x1E) as usize),
+        0x2C..=0x34 => "ячсмитьбю".chars().nth((code - 0x2C) as usize),
+        0x29 => Some('ё'),
+        _ => None,
+    };
+    if let Some(ch) = letter {
+        return if event.modifiers.shift ^ event.modifiers.caps_lock {
+            ch.to_uppercase().next().unwrap_or(ch)
+        } else {
+            ch
+        };
+    }
+    match (code, event.modifiers.shift) {
+        (0x03, true) => '"',
+        (0x04, true) => '№',
+        (0x05, true) => ';',
+        (0x07, true) => ':',
+        (0x08, true) => '?',
+        (0x2B, true) => '/',
+        (0x35, false) if ascii == b'/' => '.',
+        (0x35, true) if ascii == b'?' => ',',
+        _ => char::from(ascii),
+    }
+}
+
+fn erase_character(line: &mut Vec<u8>) -> bool {
+    let Some(last) = line.pop() else { return false };
+    if last & 0xC0 == 0x80 {
+        while let Some(byte) = line.pop() {
+            if byte & 0xC0 != 0x80 { break; }
+        }
+    }
+    true
+}
 
 /// Непрочитанный остаток последней строки.
 static PENDING: SpinLock<VecDeque<u8>> = SpinLock::new("tty", VecDeque::new());
@@ -30,6 +77,10 @@ fn read_line() -> Result<Vec<u8>, i64> {
     let mut line = Vec::new();
     loop {
         let event = keyboard::read_key_interruptible().ok_or(errno::EINTR)?;
+        if event.tty_layout_toggle {
+            RUSSIAN.fetch_xor(true, Ordering::Relaxed);
+            continue;
+        }
         match event.key {
             Key::Enter => {
                 echo(b"\n");
@@ -37,7 +88,7 @@ fn read_line() -> Result<Vec<u8>, i64> {
                 return Ok(line);
             }
             Key::Backspace => {
-                if line.pop().is_some() {
+                if erase_character(&mut line) {
                     echo(b"\x08 \x08");
                 }
             }
@@ -47,15 +98,18 @@ fn read_line() -> Result<Vec<u8>, i64> {
                 }
             }
             Key::Char(0x15) => {
-                for _ in 0..line.len() {
+                for _ in line.iter().filter(|&&b| b & 0xC0 != 0x80) {
                     echo(b"\x08 \x08");
                 }
                 line.clear();
             }
             Key::Char(c) if (0x20..0x7F).contains(&c) => {
-                if line.len() < MAX_LINE - 1 {
-                    line.push(c);
-                    echo(&[c]);
+                let ch = text_char(event, c, RUSSIAN.load(Ordering::Relaxed));
+                let mut encoded = [0; 4];
+                let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+                if line.len() + bytes.len() < MAX_LINE {
+                    line.extend_from_slice(bytes);
+                    echo(bytes);
                 }
             }
             _ => {}

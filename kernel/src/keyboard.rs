@@ -73,10 +73,12 @@ pub struct KeyEvent {
     pub pressed: bool,
     pub modifiers: Modifiers,
     pub scancode: u8,
+    pub extended: bool,
+    pub tty_layout_toggle: bool,
 }
 
 const EMPTY_EVENT: KeyEvent =
-    KeyEvent { key: Key::Unknown, pressed: false, modifiers: Modifiers { shift: false, ctrl: false, alt: false, caps_lock: false, num_lock: false }, scancode: 0 };
+    KeyEvent { key: Key::Unknown, pressed: false, modifiers: Modifiers { shift: false, ctrl: false, alt: false, caps_lock: false, num_lock: false }, scancode: 0, extended: false, tty_layout_toggle: false };
 
 /// Раскладка US без Shift (индекс — скан-код набора 1).
 const NORMAL: [u8; 0x3A] = [
@@ -236,6 +238,7 @@ impl Decoder {
                 _ => Key::Unknown,
             }
         };
+        let before = self.modifiers();
         match key {
             Key::Shift => {
                 if code == 0x2A {
@@ -267,7 +270,10 @@ impl Decoder {
             Key::Char(c) if modifiers.ctrl && c.is_ascii_alphabetic() => Key::Char(c.to_ascii_lowercase() & 0x1F),
             other => other,
         };
-        Some(KeyEvent { key, pressed, modifiers, scancode })
+        let tty_layout_toggle = pressed && !modifiers.ctrl
+            && modifiers.alt && modifiers.shift && !(before.alt && before.shift)
+            && matches!(key, Key::Alt | Key::Shift);
+        Some(KeyEvent { key, pressed, modifiers, scancode, extended, tty_layout_toggle })
     }
 }
 
@@ -457,7 +463,7 @@ fn deliver(event: KeyEvent) {
 
 fn serial_event(key: Key, ctrl: bool) -> KeyEvent {
     let modifiers = Modifiers { ctrl, ..KEYBOARD.lock().decoder.modifiers() };
-    KeyEvent { key, pressed: true, modifiers, scancode: 0 }
+    KeyEvent { key, pressed: true, modifiers, scancode: 0, extended: false, tty_layout_toggle: false }
 }
 
 /// Преобразует байт с COM1 в событие клавиатуры (обрабатывает ESC-последовательности стрелок).

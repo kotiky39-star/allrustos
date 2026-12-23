@@ -20,9 +20,9 @@
 //! * `ct`   — Command Table: CFIS в [0..20), PRDT с 0x80 (до 16 записей по 16 Б);
 //! * `fis`  — область приёма FIS (256 Б, нужна для FRE).
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
+use fat::{BlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
 
 use crate::arch::pci;
 use crate::memory::frame;
@@ -86,7 +86,7 @@ static MSI_ON: AtomicBool = AtomicBool::new(false);
 static IRQ_WAITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static ABAR: AtomicU32 = AtomicU32::new(0);
 static PORT: AtomicU32 = AtomicU32::new(0);
-static SECTORS: AtomicU64 = AtomicU64::new(0);
+static SECTORS: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 
 /// DMA-кадры, размещаются лениво при первом использовании.
@@ -385,7 +385,7 @@ pub fn init() -> usize {
         return 0;
     }
     PORT.store(first, Ordering::Relaxed);
-    SECTORS.store(sectors, Ordering::Relaxed);
+    SECTORS.store(sectors as u32, Ordering::Relaxed);
     READY.store(true, Ordering::Relaxed);
     crate::log_ok!(
         "AHCI: ABAR {:#x}, port {} active, {} MiB",
@@ -409,7 +409,12 @@ pub unsafe fn force_unlock_io() {
 /// WP3.3: FLUSH CACHE EXT — данные из кэша диска на носитель (дамп при
 /// панике обязан пережить перезагрузку). Команда без данных: PRDTL = 0.
 pub fn flush_cache() -> bool {
-    disk().is_some_and(|mut disk| disk.flush_persistent().is_ok())
+    if !READY.load(Ordering::Relaxed) {
+        return false;
+    }
+    let reg = dma();
+    let _io = IO.lock();
+    issue(reg, PORT.load(Ordering::Relaxed), 0, 0, CMD_FLUSH_CACHE_EXT, false).is_ok()
 }
 
 /// WP8.1: прерываний AHCI (MSI) принято.
@@ -465,26 +470,11 @@ pub fn irq_count() -> u64 {
     IRQS.load(Ordering::Relaxed)
 }
 
-/// Cached IDENTIFY count for the selected LBA view, not a second port probe.
-#[cfg(feature = "volume-inventory")]
-pub fn reported_lbas() -> u64 { SECTORS.load(Ordering::Relaxed) }
-
 /// Дескриптор диска (первый активный порт).
 pub fn disk() -> Option<AhciDisk> {
     READY
         .load(Ordering::Relaxed)
         .then_some(AhciDisk { port: PORT.load(Ordering::Relaxed) as u8 })
-}
-
-impl DurableBlockDevice for AhciDisk {
-    fn flush_persistent(&mut self) -> Result<()> {
-        if !READY.load(Ordering::Acquire) {
-            return Err(FatError::Io);
-        }
-        let reg = dma();
-        let _io = IO.lock();
-        issue(reg, u32::from(self.port), 0, 0, CMD_FLUSH_CACHE_EXT, false)
-    }
 }
 
 impl BlockDevice for AhciDisk {
