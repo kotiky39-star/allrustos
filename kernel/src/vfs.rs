@@ -9,6 +9,9 @@
 
 pub mod mapped;
 
+#[cfg(feature = "wp161-vfs-create-new")]
+pub(crate) mod create_new;
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
