@@ -2,6 +2,9 @@
 //!
 //! Запрос уходит из обычного UDP-сокета на порт 53; ответ разбирается с
 //! учётом сжатия имён и доставляется сокету сетевым стеком (`netd`).
+//! [`resolve_at`] позволяет явно задать сервер и порт (например, локальный
+//! DNS-ответчик хоста в смоук-тесте, чтобы `make test` не зависел от
+//! внешнего DNS); обычный путь по умолчанию не меняется.
 
 use alloc::vec::Vec;
 
@@ -77,19 +80,23 @@ fn parse_answer(data: &[u8], id: u16) -> Option<Ipv4> {
     None
 }
 
-/// Резолвит A-запись имени; ждёт ответа до 2 с.
+/// Резолвит A-запись имени через DNS-сервер из DHCP (порт 53); ждёт до 2 с.
 pub fn resolve(name: &str) -> Result<Ipv4, &'static str> {
-    let server = config().dns;
-    if server == [0; 4] {
+    resolve_at(name, config().dns, DNS_PORT)
+}
+
+/// Резолвит A-запись имени через явно заданный сервер и порт; ждёт до 2 с.
+pub fn resolve_at(name: &str, server: Ipv4, port: u16) -> Result<Ipv4, &'static str> {
+    if server == [0; 4] || port == 0 {
         return Err("dns: no server");
     }
     let id = socket::open().ok_or("dns: no socket")?;
-    let result = query(id, name, server);
+    let result = query(id, name, server, port);
     socket::close(id);
     result
 }
 
-fn query(id: u32, name: &str, server: Ipv4) -> Result<Ipv4, &'static str> {
+fn query(id: u32, name: &str, server: Ipv4, port: u16) -> Result<Ipv4, &'static str> {
     let mut q = Vec::with_capacity(32);
     q.extend_from_slice(&QUERY_ID.to_be_bytes());
     q.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
@@ -100,10 +107,13 @@ fn query(id: u32, name: &str, server: Ipv4) -> Result<Ipv4, &'static str> {
     }
     q.extend_from_slice(&1u16.to_be_bytes()); // A
     q.extend_from_slice(&1u16.to_be_bytes()); // IN
-    socket::send(id, server, DNS_PORT, &q).map_err(|_| "dns: send failed")?;
+    socket::send(id, server, port, &q).map_err(|_| "dns: send failed")?;
     for _ in 0..200 {
         time::sleep_ms(10);
-        if let Some((_, _, data)) = socket::recv(id)
+        // Ответ принимается только от запрошенного сервера и порта.
+        if let Some((src_ip, src_port, data)) = socket::recv(id)
+            && src_ip == server
+            && src_port == port
             && let Some(ip) = parse_answer(&data, QUERY_ID)
         {
             return Ok(ip);

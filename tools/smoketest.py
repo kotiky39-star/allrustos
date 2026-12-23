@@ -37,6 +37,11 @@ SHIFTED = {
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
 DUMP_TAIL_PROMPT = r"re:\| " + ROOT_PROMPT_REGEX + " crash panic"
 
+# Локальная сеть главной фазы (DHCP/ARP/ICMP/NDP/DNS на кадрах Ethernet,
+# tools/local_net.py): make test не зависит от внешнего DNS и UDP-сокетов
+# хоста. Фазы tcp/virtio-net остаются на slirp.
+from local_net import LocalNet
+
 
 def demo_error(text, n):
     """Проверяем все потоки команды demo, допуская миграцию и любой порядок между потоками."""
@@ -98,7 +103,7 @@ def launcher_notes_mouse_points(log):
 
 
 class Machine:
-    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000"):
+    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000", local_net=None):
         self.log_path = os.path.join(workdir, "serial.log")
         self.sock_path = os.path.join(workdir, "monitor.sock")
         # WP6.3: диск можно подключить через AHCI (по умолчанию), virtio-blk или NVMe.
@@ -122,9 +127,14 @@ class Machine:
         # WP10.1: SMEP/SMAP в TCG включаются явно; --extra '-cpu host' (KVM) их переопределяет.
         # WP7.1: hostfwd пробрасывает TCP-порт хоста в гостевой (эхо tcpdemo на 7).
         # WP7.6: сетевой адаптер можно заменить на virtio-net.
-        netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
-        net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
-                    if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
+        # Главная фаза: локальная сеть на кадрах Ethernet (local_net,
+        # -netdev dgram на unix-сокете) вместо slirp — без внешнего DNS.
+        if local_net is not None:
+            net_args = ["-netdev", local_net.netdev, "-device", "e1000,netdev=net0"]
+        else:
+            netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
+            net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
+                        if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
                "-cpu", "qemu64,+smep,+smap"] + shlex.split(args.firmware) + disk_args + net_args + [
             "-no-reboot", "-display", "none",
@@ -530,6 +540,12 @@ def main():
         suffix = f" (expected {expect!r})" if not ok and expect is not None else ""
         print(f"[{status}] {name}{suffix}")
 
+    # Локальная сеть главной фазы (см. LocalNet): DHCP выдаёт ту же аренду,
+    # что slirp (dns 10.0.2.3), а nslookup/netdemo ходят на DNS 10.0.2.100.
+    local_net = LocalNet().start()
+    print("local network: dgram/unix, DHCP 10.0.2.15/24 gw 10.0.2.2 "
+          "dns 10.0.2.3, DNS server 10.0.2.100:53")
+
     steps = [
     ("boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
         ("sync mcs lock", None, "force-unlock + waiters OK", 1),
@@ -566,17 +582,21 @@ def main():
         ("msi route active", None, "msi: ahci vector 0x46 -> APIC 1", 5),
         # WP1.4: E1000, ARP/IPv4/ICMP и UDP-сокеты из ring 3.
         ("e1000 link", None, "e1000: MAC", 5),
-        # WP7.2: адрес, маска, шлюз и DNS получены по DHCP (QEMU slirp).
+        # WP7.2: адрес, маска, шлюз и DNS получены по DHCP (локальная сеть).
         ("dhcp lease", None, "dhcp: lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3", 10),
         ("net icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
         ("net config applied", "net\n", "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3", 10),
         ("net ping command", "ping\n", "3 received", 15),
-        # WP7.7: IPv6/NDP/ICMPv6 echo до шлюза slirp (fec0::2).
+        # WP7.7: IPv6/NDP/ICMPv6 echo до шлюза локальной сети (fec0::2).
         ("net ping6 command", "ping6\n", "3 received", 15),
-        # WP7.3: DNS-резолвер; без сети/DNS на хосте шаг пропускается (SKIP, не PASS).
-        ("nslookup", "nslookup example.com\n",
-         ("re:nslookup: example\\.com -> \\d+\\.\\d+\\.\\d+\\.\\d+", "re:dns: (no answer|no server|send failed)"), 15),
-        ("netdemo udp", "netdemo\n", "re:netdemo: poll ->1 readable[\\s\\S]*netdemo: UDP reply", 20),
+        # WP7.3: DNS-резолвер против локального ответчика хоста: точный
+        # документационный адрес 192.0.2.123, без SKIP и внешнего DNS.
+        ("nslookup", "nslookup example.com 10.0.2.100 53\n",
+         "nslookup: example.com -> 192.0.2.123", 15),
+        ("netdemo udp", "netdemo 10.0.2.100 53\n",
+         "re:netdemo: poll ->1 readable[\\s\\S]*netdemo: UDP reply \\d+ bytes "
+         "from 10\\.0\\.2\\.100:53[\\s\\S]*"
+         "netdemo: DNS A example\\.com -> 192\\.0\\.2\\.123", 20),
         # WP7.5: netd ждёт пакета во сне на прерывании, а не в цикле опроса.
         ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 10),
         # WP7.4: RX/TX обслуживаются по прерыванию (netd спит до IRQ).
@@ -762,7 +782,7 @@ def main():
             sys.exit(f"BLOCKED: {reason}")
 
     workdir = tempfile.mkdtemp(prefix="cos-test-")
-    machine = Machine(args, workdir)
+    machine = Machine(args, workdir, local_net=local_net)
     try:
         for name, keys, expect, timeout in steps:
             if not should_run(name):
@@ -791,6 +811,14 @@ def main():
                                   [] if name in {"cert inspect exact DNS metadata", "cert inspect one wildcard label"}
                                   else ["3"])
                 ok = shown and exits == expected_exits
+            if name in {"nslookup", "netdemo udp"}:
+                # Запрос обязан дойти до локального ответчика и быть валидным:
+                # nslookup — ID ядра 0x434F, netdemo — ID ring 3 0x1234.
+                want_id = 0x434F if name == "nslookup" else 0x1234
+                if local_net.errors or want_id not in local_net.seen_ids:
+                    print(f"local network DNS: seen={local_net.seen_ids} "
+                          f"errors={local_net.errors}")
+                    ok = False
             if name == "demo threads" and ok:
                 # WP8.8: одного сообщения с AP недостаточно. Проверяем каждый PID и все шаги.
                 problem = demo_error(machine.text()[machine.offset:], n)
@@ -969,6 +997,7 @@ def main():
                 record(name, True, "gui", marker, skip=True, elapsed=0.0)
     finally:
         machine.stop()
+        local_net.stop()
         try:
             with open(machine.log_path, "rb") as src, open(args.keep_log, "wb") as dst:
                 dst.write(src.read())

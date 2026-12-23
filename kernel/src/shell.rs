@@ -73,7 +73,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("affinity", "affinity [pid [mask]]: show/set allowed CPUs"),
     ("lockbench", "lockbench: MCS vs ticket lock under load"),
     ("irq", "irq: IRQ routing and per-CPU counters"),
-    ("nslookup", "nslookup <name>: resolve A record via DNS"),
+    ("nslookup", "nslookup <name> [server [port]]: resolve A record via DNS (default: DHCP server)"),
     ("insmod", "insmod <file.ko>: load a kernel module"),
     ("rmmod", "rmmod <name>: unload a kernel module (frees pages and tables)"),
     ("lsmod", "list loaded kernel modules"),
@@ -1757,17 +1757,48 @@ impl Shell {
         outln!(self, "{} packets transmitted, {} received", 3, received);
     }
 
-    /// WP7.3: A-запись через DNS-сервер из DHCP.
+    /// WP7.3: A-запись через DNS-сервер из DHCP; необязательные сервер и
+    /// порт позволяют направить запрос на явный сервер (смоук-тест — на
+    /// локальный ответчик хоста, без внешнего DNS).
     fn cmd_nslookup(&mut self, args: &[&str]) {
         if !crate::net::is_ready() {
             errln!("nslookup: no network device");
             return;
         }
         let Some(name) = args.first() else {
-            errln!("usage: nslookup <name>");
+            errln!("usage: nslookup <name> [server [port]]");
             return;
         };
-        match crate::net::dns::resolve(name) {
+        let result = match (args.get(1), args.get(2), args.get(3)) {
+            (None, None, None) => crate::net::dns::resolve(name),
+            (Some(server), port, None) => {
+                let parsed_port = match port {
+                    None => Some(53),
+                    Some(text)
+                        if !text.is_empty()
+                            && text.len() <= 5
+                            && text.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        text.parse::<u16>().ok().filter(|p| *p != 0)
+                    }
+                    Some(_) => None,
+                };
+                match (crate::net::parse_ip(server), parsed_port) {
+                    (Some(server), Some(port)) => {
+                        crate::net::dns::resolve_at(name, server, port)
+                    }
+                    _ => {
+                        errln!("usage: nslookup <name> [server [port]]");
+                        return;
+                    }
+                }
+            }
+            _ => {
+                errln!("usage: nslookup <name> [server [port]]");
+                return;
+            }
+        };
+        match result {
             Ok(ip) => outln!(self, "nslookup: {} -> {}", name, crate::net::ip_str(ip)),
             Err(e) => errln!("{}", e),
         }
