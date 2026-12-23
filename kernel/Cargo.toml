@@ -24,6 +24,8 @@ wp87-edge-wide = ["wp87-witness"]
 wp87-edge-late = ["wp87-witness"]
 # Dormant, console-only batch admission; no transport refs.
 wp132-console-batch = []
+# Independently opt in to SMP-safe fixed console reader parking.
+wp132-console-read-park = []
 
 [dependencies]
 abi = { path = "../abi" }

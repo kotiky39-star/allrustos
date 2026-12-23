@@ -249,11 +249,19 @@ pub fn read_key_interruptible() -> Option<KeyEvent> {
             }
             None => {
                 if crate::scheduler::is_running() {
-                    if crate::scheduler::current_killed() {
+                    #[cfg(not(feature = "wp132-console-read-park"))]
+                    {
+                        if crate::scheduler::current_killed() {
+                            cpu::irq_restore(irq);
+                            return None;
+                        }
+                        crate::scheduler::block_on_keyboard();
+                    }
+                    #[cfg(feature = "wp132-console-read-park")]
+                    if !crate::scheduler::block_on_keyboard_if_empty(|| KEYBOARD.lock().queue.len == 0) {
                         cpu::irq_restore(irq);
                         return None;
                     }
-                    crate::scheduler::block_on_keyboard();
                 } else {
                     cpu::enable_and_hlt();
                     cpu::disable_interrupts();

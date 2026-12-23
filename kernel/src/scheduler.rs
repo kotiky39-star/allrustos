@@ -1147,8 +1147,39 @@ pub(crate) fn sleep_native(tick: u64, #[cfg(feature="wp87-exact")] absolute: u64
 }
 
 /// Ждёт события клавиатуры (вызывается с запрещёнными прерываниями).
+#[cfg(not(feature = "wp132-console-read-park"))]
 pub fn block_on_keyboard() {
     block_current(TaskState::BlockedKeyboard);
+}
+
+/// Register the existing keyboard wait state only while the real queue is
+/// empty. Caller keeps local IF clear and holds no KEYBOARD guard. The
+/// predicate only samples the queue (SCHED -> KEYBOARD); producers commit
+/// under KEYBOARD, drop it, then use wake_keyboard_waiters under SCHED.
+/// False is the legacy kill/EINTR case; ordinary pending signals are not
+/// consumed or promoted to an interrupt here.
+#[cfg(feature = "wp132-console-read-park")]
+pub(crate) fn block_on_keyboard_if_empty(still_empty: impl FnOnce() -> bool) -> bool {
+    debug_assert!(!cpu::interrupts_enabled());
+    let park = {
+        let mut guard = SCHED.lock();
+        let Some(sched) = guard.as_mut() else { return true };
+        let current = percpu::current().current_pid.load(Ordering::Relaxed);
+        let task = sched.tasks.get_mut(&current).expect("current task vanished");
+        if task.killed {
+            return false;
+        }
+        if task.is_idle || !still_empty() {
+            false
+        } else {
+            task.state = TaskState::BlockedKeyboard;
+            true
+        }
+    };
+    if park {
+        schedule();
+    }
+    true
 }
 
 /// WP6.6: блокирует текущую задачу в очереди `key`, если `still()` истинно.
