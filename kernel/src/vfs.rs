@@ -8,6 +8,8 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
+#[cfg(feature = "wp163-gpt-metadata")]
+mod gpt_metadata;
 #[cfg(feature = "wp163-root-observation")]
 mod root_observation;
 
@@ -179,9 +181,17 @@ pub fn init() -> Result<(String, String), &'static str> {
     };
     RAW_DISK.call_once(|| disk);
     #[cfg(not(feature = "volume-inventory"))]
-    let mut fs = FatFs::mount(disk).map_err(|e| e.as_str())?;
+    let mut fs = FatFs::mount(disk).map_err(|e| {
+        #[cfg(feature = "wp163-gpt-metadata")]
+        let e = gpt_metadata::preserve_mount_error(disk, e);
+        e.as_str()
+    })?;
     #[cfg(feature = "volume-inventory")]
-    let (mut fs, inventory) = FatFs::mount_with_inventory(disk, disk.reported_lbas()).map_err(|e| e.as_str())?;
+    let (mut fs, inventory) = FatFs::mount_with_inventory(disk, disk.reported_lbas()).map_err(|e| {
+        #[cfg(feature = "wp163-gpt-metadata")]
+        let e = gpt_metadata::preserve_mount_error(disk, e);
+        e.as_str()
+    })?;
     // WP6.7: том, закрытый не чисто (паника, сброс питания), проверяем до работы.
     if fs.is_dirty().map_err(|e| e.as_str())? {
         crate::log_warn!("volume dirty: checking FAT");

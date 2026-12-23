@@ -18,6 +18,8 @@ wp163-boot-origin = []
 wp86-scale = []
 volume-inventory = []
 wp163-root-observation = ["volume-inventory"]
+# Observe GPT metadata on the already selected 512-byte NVMe only after NotFat.
+wp163-gpt-metadata = []
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
 wp87-witness = ["wp87-exact"]

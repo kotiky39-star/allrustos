@@ -19,6 +19,9 @@ use crate::arch::pci;
 use crate::memory::{frame, paging};
 use crate::sync::Mutex;
 
+#[cfg(feature = "wp163-gpt-metadata")]
+mod gpt_profile;
+
 // ---- Регистры контроллера (смещения от BAR0) ----
 const CAP: u64 = 0x00;
 const CC: u64 = 0x14;
@@ -80,6 +83,8 @@ struct Nvme {
     prp: u64,
     /// Ёмкость пространства имён, секторов по 512 Б.
     capacity: u64,
+    #[cfg(feature = "wp163-gpt-metadata")]
+    gpt_512_blocks: Option<u64>,
 }
 
 /// Замок сериализует доступ к регистрам и очередям контроллера.
@@ -308,6 +313,8 @@ pub fn init() -> usize {
         data: 0,
         prp: 0,
         capacity: 0,
+        #[cfg(feature = "wp163-gpt-metadata")]
+        gpt_512_blocks: None,
     };
     let cap = read64(&st, CAP);
     let mqes = (cap & 0xFFFF) as u16 + 1;
@@ -370,6 +377,18 @@ pub fn init() -> usize {
         return 0;
     }
     st.capacity = nsze;
+    #[cfg(feature = "wp163-gpt-metadata")]
+    {
+        // SAFETY: this is the same fully completed Identify Namespace buffer
+        // read above; both fields are within that DMA page and before reuse.
+        let (flbas, dps) = unsafe {
+            (
+                core::ptr::read_volatile((hhdm(data) + gpt_profile::FLBAS_OFFSET) as *const u8),
+                core::ptr::read_volatile((hhdm(data) + gpt_profile::DPS_OFFSET) as *const u8),
+            )
+        };
+        st.gpt_512_blocks = gpt_profile::admit(nsze, flbas, dps, lbaf);
+    }
     // IO-очередь 1: CQ (16-байтные записи), затем SQ (64-байтные).
     let Some(io_sq) = frame::alloc_contiguous(page(qsize as usize * 64)) else {
         crate::log_warn!("nvme: no memory for IO queues");
@@ -428,6 +447,53 @@ pub fn disk() -> Option<NvmeDisk> {
 /// Диск NVMe — копируемый дескриптор (состояние контроллера глобальное).
 #[derive(Clone, Copy)]
 pub struct NvmeDisk;
+
+/// A local I/O route, not a UEFI handle or an authenticated disk identity.
+#[cfg(feature = "wp163-gpt-metadata")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GptMetadataRoute {
+    pub bar: u64,
+    pub namespace: u32,
+    pub blocks: u64,
+}
+
+#[cfg(feature = "wp163-gpt-metadata")]
+fn gpt_metadata_route(st: &Nvme) -> Option<GptMetadataRoute> {
+    let blocks = st.gpt_512_blocks?;
+    (st.bar != 0 && blocks == st.capacity).then_some(GptMetadataRoute {
+        bar: st.bar,
+        namespace: IO_NAMESPACE,
+        blocks,
+    })
+}
+
+#[cfg(feature = "wp163-gpt-metadata")]
+impl NvmeDisk {
+    pub(crate) fn gpt_metadata_route(self) -> Option<GptMetadataRoute> {
+        if !READY.load(Ordering::Acquire) {
+            return None;
+        }
+        NVME.lock().as_ref().and_then(gpt_metadata_route)
+    }
+
+    pub(crate) fn read_gpt_metadata(
+        self,
+        route: GptMetadataRoute,
+        lba: u64,
+        dst: &mut [u8; SECTOR_SIZE],
+    ) -> Result<()> {
+        if !READY.load(Ordering::Acquire) || !gpt_profile::allowed_metadata_lba(route.blocks, lba) {
+            return Err(FatError::Io);
+        }
+        let mut guard = NVME.lock();
+        let st = guard.as_mut().ok_or(FatError::Io)?;
+        // Bind validation and the one read command under the same controller lock.
+        if gpt_metadata_route(st) != Some(route) {
+            return Err(FatError::Io);
+        }
+        io_cmd(st, OP_READ, lba, dst)
+    }
+}
 
 #[cfg(feature = "wp163-root-observation")]
 impl NvmeDisk {

@@ -210,10 +210,10 @@ unit: $(SO_LIBS)
 	build/scheduler-affinity-test
 	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
 	build/wp86-lapic-test
-	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
+	rustc --edition=2024 --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/libabi.rlib
+	rustc --edition=2024 --test tools/slot_preview_test.rs --extern abi=build/libabi.rlib -o build/slot-preview-test
 	build/slot-preview-test
 	@mkdir -p build/boot-health-test
-	rustc --edition=2024 --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/libabi.rlib
 	rustc --edition=2024 --test tools/boot_health_test.rs --extern abi=build/libabi.rlib -o build/boot-health-test/suite
 	build/boot-health-test/suite
 	rustc --edition=2024 --crate-type=rlib --crate-name fat fat/src/lib.rs -o build/libfat.rlib
