@@ -1,4 +1,39 @@
-pub use abi::status::RtcDateTime as DateTime;
+/// Календарные дата и время.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DateTime {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl DateTime {
+    pub fn pack(self) -> u64 {
+        (u64::from(self.year) << 40) | (u64::from(self.month) << 32)
+            | (u64::from(self.day) << 24) | (u64::from(self.hour) << 16)
+            | (u64::from(self.minute) << 8) | u64::from(self.second)
+    }
+
+    pub fn unpack(value: u64) -> Option<Self> {
+        let date = Self {
+            year: (value >> 40) as u16, month: (value >> 32) as u8,
+            day: (value >> 24) as u8, hour: (value >> 16) as u8,
+            minute: (value >> 8) as u8, second: value as u8,
+        };
+        let year = date.year;
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let days = match date.month {
+            2 => 28 + u8::from(leap),
+            4 | 6 | 9 | 11 => 30,
+            1..=12 => 31,
+            _ => return None,
+        };
+        (value >> 56 == 0 && (1..=9999).contains(&year) && (1..=days).contains(&date.day)
+            && date.hour < 24 && date.minute < 60 && date.second < 60).then_some(date)
+    }
+}
 
 pub fn sample(century: u8, mut read: impl FnMut(u8) -> u8) -> Option<DateTime> {
     let mut previous = None;

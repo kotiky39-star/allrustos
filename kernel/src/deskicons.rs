@@ -70,8 +70,8 @@ pub fn draw(s: &mut Surface) {
         if cy + BOX_H > bottom { break; }
         let ic = match e.kind { 1 => &icons::FOLDER, 3 => &icons::NOTE, _ => &icons::FILE };
         icons::draw(s, cx + (BOX_W - 16) / 2, cy + 4, ic, theme::text());
-        for (j, b) in e.name.bytes().take(8).enumerate() {
-            s.draw_char(cx + j * 8, cy + 24, b, theme::text_dim(), theme::bg());
+        for (j, ch) in e.name.chars().take(8).enumerate() {
+            s.draw_glyph(cx + j * 8, cy + 24, crate::font::glyph_char(ch), theme::text_dim(), theme::bg());
         }
         if i == sel { gfx::rect_rounded_outline(s, cx, cy, BOX_W, BOX_H, theme::radius::MD, theme::accent()); }
     }
@@ -107,9 +107,9 @@ pub fn open(i: usize) {
     };
     let path = alloc::format!("/{}", name);
     match kind {
-        1 => { let _ = crate::process::spawn("/bin/files.elf", &[String::from("files")], "/"); }
-        3 => { let _ = crate::process::spawn("/bin/notes.elf", &[path], "/"); }
-        2 => { let _ = crate::process::spawn(&path, &[name], "/"); }
+        1 => { crate::process::launch_desktop(crate::process::GuiSource::Icon, "/bin/files.elf", &[String::from("files"), path], "/"); }
+        3 => { crate::process::launch_desktop(crate::process::GuiSource::Icon, "/bin/notes.elf", &[String::from("notes"), path], "/"); }
+        2 => { crate::process::launch_desktop(crate::process::GuiSource::Icon, &path, &[name], "/"); }
         _ => {}
     }
 }

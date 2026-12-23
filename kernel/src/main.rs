@@ -36,10 +36,14 @@ mod nvme;
 mod panic;
 mod pipe;
 mod process;
+mod environment;
 mod rtc;
 mod scheduler;
 mod serial;
 mod shell;
+mod shell_jobs;
+mod shell_syntax;
+mod alarm;
 mod signal;
 mod smp;
 mod sysinfo;
@@ -49,6 +53,8 @@ mod syscall;
 mod time;
 mod tlb;
 mod tty;
+#[path = "console/utf8.rs"]
+mod utf8;
 mod vfs;
 mod vma;
 mod virtio;
@@ -237,7 +243,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             a.revision,
             core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
             a.table_count,
-            a.cpu_count,
+            a.cpus.as_slice().len(),
             if a.s5_found { "found" } else { "missing" }
         ),
         None => log_warn!("ACPI tables not found"),
@@ -316,6 +322,11 @@ deskicons::start();
         log_ok!("netd started (pid {})", netd);
     }
 
+    match process::start_gui_init() {
+        Ok(pid) => log_ok!("WP11.6 GUI init registered pid {}", pid),
+        Err(e) => log_warn!("WP11.6 GUI init unavailable: {}; desktop app launches disabled", abi::sys::errno::describe(e)),
+    }
+
     log_ok!("System calls: int 0x80 ({} calls), user programs run in ring 3", abi::sys::SYSCALL_COUNT);
     // WP3.1: область модулей ядра (PD создаётся здесь и общая для всех слотов).
     match lkm::init() {
@@ -333,7 +344,7 @@ match interrupts::self_test_ipi() {
 
     smp::init();
     // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
-    let mut apic_ids = [0u32; 32];
+    let mut apic_ids = [0u32; arch::percpu::CPU_SLOTS];
     let cpu_n = smp::apic_ids(&mut apic_ids);
     let moved = interrupts::apic::ioapic_distribute(&apic_ids[..cpu_n]);
     if moved > 0 {

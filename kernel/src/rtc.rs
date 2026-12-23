@@ -24,13 +24,8 @@ fn read_clock() -> Option<DateTime> {
 }
 
 pub fn now() -> DateTime {
-    try_now().unwrap_or_default()
-}
-
-/// Сохраняет отличие неудачного чтения от настоящей календарной даты.
-pub(crate) fn try_now() -> Option<DateTime> {
     let _guard = LOCK.lock();
-    read_clock()
+    read_clock().unwrap_or_default()
 }
 
 /// Только после halt_others с IF=0: владелец LOCK может быть остановлен.

@@ -57,7 +57,14 @@ pub const SYS_WINDOW_RESIZE: u64 = 23;
 pub const SYS_CLIPBOARD_SET: u64 = 24;
 pub const SYS_CLIPBOARD_GET: u64 = 25;
 pub const SYS_READDIR: u64 = 26;
+/// Старший бит buf_len: либо весь каталог, либо EFBIG без частичного ответа.
+pub const READDIR_COMPLETE: u64 = 1 << 63;
+pub const READDIR_MAX: usize = 64 * 1024;
 pub const SYS_SPAWN: u64 = 27;
+/// Старший бит args_len: строка целиком становится argv[1], включая пробелы.
+pub const SPAWN_ONE_ARG: u64 = 1 << 63;
+/// Максимальная длина строки системного вызова в байтах UTF-8.
+pub const MAX_PATH_BYTES: usize = 1024;
 pub const SYS_SETTINGS_SET: u64 = 28;
 pub const SYS_SETTINGS_GET: u64 = 29;
 /// `socket(domain, type, proto) -> fd` (только AF_INET/SOCK_DGRAM).
@@ -123,8 +130,15 @@ pub const SYS_ACCEPT: u64 = 55;
 pub const SYS_SEND: u64 = 56;
 /// `recv(fd, ptr, len) -> байт` (0 — EOF) — WP7.1: принять данные из TCP-потока.
 pub const SYS_RECV: u64 = 57;
+/// alarm(seconds) -> оставшиеся секунды старого таймера (0 — отмена).
+pub const SYS_ALARM: u64 = 58;
+/// WP11.3: getenv(name_ptr, name_len, out_ptr, out_cap).
+/// Returns UTF-8 byte length (out_cap=0 queries length), -ENOENT if absent,
+/// or -ENOSPC without a partial write when the supplied buffer cannot fit it.
+// Номер 58 оставлен для SYS_ALARM (WP11.5).
+pub const SYS_GETENV: u64 = 59;
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 58;
+pub const SYSCALL_COUNT: u64 = 60;
 
 /// Флаги защиты для mmap/mprotect.
 pub mod mman {
@@ -149,6 +163,8 @@ pub mod mman {
 
 /// Номера сигналов (POSIX-подобные).
 pub mod signals {
+    pub const SA_RESTART: u64 = 0x1000_0000;
+    pub const SA_NODEFER: u64 = 0x4000_0000;
     pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
     pub const SIGQUIT: u32 = 3;
@@ -205,9 +221,33 @@ pub const EV_RESIZED: u64 = 3;
 pub const EV_CLOSED: u64 = 4;
 /// E2b: клавиша (bits 0..7 = ASCII, bit 8 = pressed, bits 16..23 = scancode).
 /// A1: bit 9 = Ctrl, bit 10 = Shift, bit 11 = Alt.
+/// WP12.2: для символов вне ASCII биты 32..52 содержат код Unicode,
+/// младший байт равен нулю. Формат всех прежних клавиш сохранён.
 pub const EV_KEY: u64 = 5;
+
+/// Текстовая часть события клавиатуры.
+pub const fn key_text_bits(ch: char) -> u64 {
+    if ch.is_ascii() { ch as u64 } else { (ch as u64) << 32 }
+}
+
+/// Печатный символ нажатой клавиши. Управляющие клавиши обрабатываются отдельно.
+pub fn key_text(event: u64) -> Option<char> {
+    if event >> 56 != EV_KEY || event & (1 << 8) == 0 { return None; }
+    let low = (event & 0xff) as u8;
+    let high = ((event >> 32) & 0xff_ffff) as u32;
+    let c = match (low, high) {
+        (0x20..=0x7e, 0) => low as char,
+        (0, 0x80..) => char::from_u32(high)?,
+        _ => return None,
+    };
+    (!c.is_control()).then_some(c)
+}
+
 /// F4: колесо мыши (bits 0..7 = дельта i8, вверх положительно).
 pub const EV_SCROLL: u64 = 6;
+
+/// Предел строки канонического tty с учётом перевода строки.
+pub const TTY_LINE_BYTES: usize = 1024;
 
 /// Стандартные дескрипторы.
 pub const STDIN: u64 = 0;
