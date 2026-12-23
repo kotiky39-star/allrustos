@@ -13,27 +13,36 @@ pub const GAP: usize = 12;
 pub const REGULATOR_SIZE: usize = 56;
 pub const REGULATOR_MARGIN: usize = 16;
 
+mod heliosphere;
+
+fn render_wallpaper(surface: &mut Surface, light: bool, accent: u32) {
+    let (w, h, format) = (surface.width(), surface.height(), surface.format());
+    let mut scene = heliosphere::Scene { pixels: surface.pixels_mut_full_write(), w, h, light, accent };
+    scene.render(|rgb| format.encode(rgb));
+}
+
 pub fn draw_wallpaper(surface: &mut Surface) {
-    let w = surface.width();
-    let h = surface.height();
-    let top = theme::bg();
-    let bot = theme::panel();
-    // Взвешенная сумма каналов без вещественной арифметики (AP-5).
-    for y in 0..h {
-        let channel = |shift: u32| {
-            let a = ((top >> shift) & 0xFF) as usize;
-            let b = ((bot >> shift) & 0xFF) as usize;
-            ((a * (h - y) + b * y) / h) as u32
-        };
-        gfx::hline(surface, 0, y, w, (channel(16) << 16) | (channel(8) << 8) | channel(0));
-    }
-    let spacing = 24usize;
-    let dot_color = theme::border();
-    for y in (0..h).step_by(spacing) {
-        for x in (0..w).step_by(spacing) {
-            surface.set_pixel(x, y, dot_color);
+    render_wallpaper(surface, theme::is_light(), theme::accent());
+}
+
+/// WP15.9: Same production renderer, explicitly independent of current theme
+/// and initial Surface content. The checksums cover every pixel, not a crop.
+pub fn wallpaper_self_test() -> Result<&'static str, &'static str> {
+    let mut surface = Surface::new(320, 240, gfx::PixelFormat::from_device_bgr(true))
+        .ok_or("wallpaper test allocation")?;
+    for (light, accent, expected) in [
+        (false, 0x4fd1b5, 0x30e8ac1208391196u64),
+        (true, 0x0b8570, 0xf8bb3555c860581eu64),
+    ] {
+        for fill in [0x00ff00, 0xff00ff] {
+            surface.pixels_mut().fill(fill);
+            render_wallpaper(&mut surface, light, accent);
+            if heliosphere::checksum(surface.pixels()) != expected {
+                return Err("wallpaper frame checksum mismatch");
+            }
         }
     }
+    Ok("wallpaper frame checksums passed")
 }
 
 pub const CORE_X: usize = 16;
@@ -78,7 +87,10 @@ pub fn draw_taskbar(surface: &mut Surface) {
     let w = surface.width();
     let bar_top = surface.height().saturating_sub(TASKBAR_HEIGHT);
     
-    // Прозрачный фон панели (резерв 80 px без сплошной заливки, только острова)
+    // Эта offscreen-полоса переиспользуется. Сглаживание углов смешивает
+    // новый цвет с текущим пикселем, поэтому начинаем с фона новой Surface,
+    // а не со старых пикселей панели (в том числе предыдущей темы).
+    surface.clear(0);
     // Остров 1: «Ядро» (Core)
     let core_x = CORE_X;
     let island_y = bar_top + ISLAND_Y;

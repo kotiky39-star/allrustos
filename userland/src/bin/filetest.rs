@@ -43,59 +43,53 @@ fn run() -> Result<(), i32> {
     Ok(())
 }
 
-// A distinct scratch file; do not truncate a path that already exists.
-const TTY_PATH: &str = "/wp122-in.txt";
-const TTY_EXPECTED: &[u8] = "ПриветЁ OK\n".as_bytes();
-
-fn tty_roundtrip() -> Result<(), i32> {
-    println!("filetest tty: ready for PS/2 input");
-    let mut input = [0u8; 64];
-    let n = check("read keyboard stdin", userland::read(abi::sys::STDIN, &mut input))? as usize;
-    if input.get(..n) != Some(TTY_EXPECTED) {
-        println!("filetest tty: unexpected stdin bytes: {:?}", input.get(..n));
+// Host qualification sends an unpredictable suffix through physical PS/2
+// input. This probe knows the scratch pathname, not the expected content.
+fn tty_roundtrip(path: &str) -> Result<(), i32> {
+    let Some(token) = path.strip_prefix("/wp122-").and_then(|s| s.strip_suffix(".txt")) else {
         return Err(1);
-    }
-    let existing = userland::open(TTY_PATH, O_RDONLY);
-    if existing >= 0 {
-        userland::close(existing as u64);
-    }
+    };
+    if token.len() != 8 || !token.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(1); }
+    let existing = userland::open(path, O_RDONLY);
+    if existing >= 0 { userland::close(existing as u64); }
     if existing != -abi::sys::errno::ENOENT {
-        println!("filetest tty: refusing to write an existing or inaccessible scratch path");
+        println!("filetest tty: refusing an existing or inaccessible scratch path");
         return Err(1);
     }
-    let fd = check("create tty scratch file", userland::open(TTY_PATH, O_WRONLY | O_CREAT))? as u64;
-    let write = userland::write(fd, &input[..n]);
-    let close = userland::close(fd);
-    let readback = (|| {
-        if check("write tty bytes", write)? != n as i64 {
-            println!("filetest tty: short write");
-            return Err(1);
-        }
-        check("close tty writer", close)?;
-        let fd = check("reopen tty scratch file", userland::open(TTY_PATH, O_RDONLY))? as u64;
-        let mut bytes = [0u8; 64];
-        let count = userland::read(fd, &mut bytes);
-        let mut trailing = [0];
-        let eof = userland::read(fd, &mut trailing);
-        let close = userland::close(fd);
-        let count = check("read tty file", count)? as usize;
-        check("close tty reader", close)?;
-        if bytes.get(..count) != Some(TTY_EXPECTED) || eof != 0 {
-            println!("filetest tty: incorrect file bytes or EOF");
-            return Err(1);
-        }
-        Ok(())
-    })();
-    let unlink = userland::unlink(TTY_PATH);
-    readback?;
-    check("unlink tty scratch file", unlink)?;
-    println!("filetest tty: exact UTF-8 read-back OK ({} bytes plus EOF)", n);
+    println!("filetest tty: ready for PS/2 input");
+    let mut input = [0u8; 128];
+    let n = check("read keyboard stdin", userland::read(abi::sys::STDIN, &mut input))? as usize;
+    let Some(bytes) = input.get(..n) else { return Err(1); };
+    if bytes.last() != Some(&b'\n') || core::str::from_utf8(bytes).is_err() {
+        println!("filetest tty: invalid UTF-8 input or incomplete line");
+        return Err(1);
+    }
+    let fd = check("create tty scratch file", userland::open(path, O_WRONLY | O_CREAT))? as u64;
+    let wrote = userland::write(fd, bytes);
+    let closed = userland::close(fd);
+    check("close tty writer", closed)?;
+    if check("write tty bytes", wrote)? != n as i64 { return Err(1); }
+    let fd = check("reopen tty scratch file", userland::open(path, O_RDONLY))? as u64;
+    let mut got = [0u8; 128];
+    let mut at = 0;
+    let result = loop {
+        if at == n { break Ok(()); }
+        let count = userland::read(fd, &mut got[at..n]);
+        if count <= 0 || count as usize > n - at { break Err(1); }
+        at += count as usize;
+    };
+    let eof = userland::read(fd, &mut [0u8; 1]);
+    check("close tty reader", userland::close(fd))?;
+    result?;
+    if &got[..n] != bytes || eof != 0 { return Err(1); }
+    // Leave the test file for independent host-side FAT inspection.
+    println!("filetest tty: persisted {} bytes plus EOF in {}", n, path);
     Ok(())
 }
 
 fn main(args: Args) -> i32 {
     if args.get(1) == Some("tty") {
-        return tty_roundtrip().err().unwrap_or(0);
+        return args.get(2).map_or(1, |path| tty_roundtrip(path).err().unwrap_or(0));
     }
     println!("filetest: FAT file operations from user mode");
     if let Err(code) = run() {

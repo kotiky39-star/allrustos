@@ -186,6 +186,7 @@ unit: $(SO_LIBS)
 	@mkdir -p build
 	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
 	build/crashdump-test
+	python3 -B tools/test_demo.py
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:
@@ -202,7 +203,7 @@ test: build check-ovmf unit safety
 	rm -f build/test.img
 	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/test.img build/root >/dev/null
-	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),)
+	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --mkimage "$(MKIMAGE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),)
 
 backup:
 	tools/backup.sh $(or $(LABEL),manual)
@@ -240,7 +241,7 @@ help:
 	@echo "make run-nographic       boot without a window (console on serial)"
 	@echo "make debug / make gdb    QEMU with GDB stub / attach GDB"
 	@echo "make test                automated smoke test (boot, shell commands, ring 3); runs make unit first"
-	@echo "make unit                host unit tests of abi (ELF) and fat (FAT16/32 on an in-memory disk)"
+	@echo "make unit                host unit tests of abi, fat, crash dumps and demo smoke checks"
 	@echo "make image               recreate the disk image from scratch (FAT=16|32)"
 	@echo "make inspect [DIR=/bin]  list the image contents on the host"
 	@echo "make fsck                check the image with fsck.fat"

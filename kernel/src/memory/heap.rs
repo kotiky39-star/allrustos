@@ -239,6 +239,17 @@ impl Heap {
         true
     }
 
+    fn allocate_list(&mut self, layout: Layout) -> *mut u8 {
+        let ptr = self.list_alloc(layout.size(), layout.align());
+        if !ptr.is_null() {
+            return ptr;
+        }
+        if self.grow(layout.size() + layout.align() + MIN_BLOCK) {
+            return self.list_alloc(layout.size(), layout.align());
+        }
+        null_mut()
+    }
+
     /// Расширяет регион кучи минимум на `min_bytes`.
     fn grow(&mut self, min_bytes: usize) -> bool {
         let bytes = align_up((min_bytes as u64).max(HEAP_GROW_MIN), PAGE_SIZE);
@@ -283,14 +294,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
         if !heap.free_list_ready {
             return heap.bump_alloc(layout);
         }
-        let ptr = heap.list_alloc(layout.size(), layout.align());
-        if !ptr.is_null() {
-            return ptr;
-        }
-        if heap.grow(layout.size() + layout.align() + MIN_BLOCK) {
-            return heap.list_alloc(layout.size(), layout.align());
-        }
-        null_mut()
+        heap.allocate_list(layout)
     }
 
     // SAFETY: блок принадлежит аллокатору и больше не используется вызывающим;
@@ -360,39 +364,92 @@ pub fn stats() -> HeapStats {
     }
 }
 
-/// Самопроверка: выравнивания, realloc на месте и с переносом, возврат памяти.
-pub fn self_test() -> Result<(), &'static str> {
-    use alloc::alloc::{alloc, dealloc, realloc};
-    let before = stats().used;
-    // SAFETY: все блоки выделяются и освобождаются с одинаковыми Layout.
-    unsafe {
-        let mut blocks: [(*mut u8, Layout); 6] = [(null_mut(), Layout::new::<u8>()); 6];
-        for (i, align) in [16usize, 64, 256, 4096, 32, 128].into_iter().enumerate() {
-            let layout = Layout::from_size_align(100 + i * 77, align).map_err(|_| "layout")?;
-            let p = alloc(layout);
-            if p.is_null() || (p as usize) % align != 0 {
-                return Err("aligned allocation failed");
-            }
-            core::ptr::write_bytes(p, i as u8 + 1, layout.size());
-            blocks[i] = (p, layout);
+/// Только ограниченные блоки самопроверки. Все успешно выделенные
+/// адреса записываются до проверки, освобождаются и при ранней ошибке.
+struct TestBlocks<'a> {
+    heap: &'a mut Heap,
+    blocks: [Option<(*mut u8, Layout)>; 6],
+}
+
+impl TestBlocks<'_> {
+    fn allocate(&mut self, index: usize, layout: Layout) -> Result<*mut u8, &'static str> {
+        let ptr = self.heap.allocate_list(layout);
+        if ptr.is_null() {
+            return Err("aligned allocation failed");
         }
-        let (p, layout) = blocks[0];
-        let grown = realloc(p, layout, 5000);
-        if grown.is_null() || *grown != 1 || *grown.add(99) != 1 {
-            return Err("realloc lost data");
+        self.blocks[index] = Some((ptr, layout));
+        if (ptr as usize) % layout.align() != 0 {
+            return Err("aligned allocation failed");
         }
-        let layout = Layout::from_size_align(5000, layout.align()).map_err(|_| "layout")?;
-        let shrunk = realloc(grown, layout, 40);
-        if shrunk != grown {
-            return Err("in-place shrink moved the block");
+        Ok(ptr)
+    }
+
+    fn resize(&mut self, index: usize, size: usize) -> Result<*mut u8, &'static str> {
+        let (old, layout) = self.blocks[index].ok_or("realloc without a block")?;
+        let new_layout = Layout::from_size_align(size, layout.align()).map_err(|_| "layout")?;
+        if self.heap.list_realloc_in_place(old as usize, layout.size(), size) {
+            self.blocks[index] = Some((old, new_layout));
+            return Ok(old);
         }
-        blocks[0] = (shrunk, Layout::from_size_align(40, 16).map_err(|_| "layout")?);
-        for (p, layout) in blocks {
-            dealloc(p, layout);
+
+        let new = self.heap.allocate_list(new_layout);
+        if new.is_null() {
+            return Err("realloc allocation failed");
+        }
+        // SAFETY: оба блока выданы тем же HEAP, не пересекаются и доступны
+        // до frees; копируем только общую длину обоих Layout.
+        unsafe { core::ptr::copy_nonoverlapping(old, new, layout.size().min(size)) };
+        self.heap.list_free(old as usize, layout.size());
+        self.blocks[index] = Some((new, new_layout));
+        Ok(new)
+    }
+}
+
+impl Drop for TestBlocks<'_> {
+    fn drop(&mut self) {
+        for (ptr, layout) in self.blocks.iter_mut().filter_map(Option::take) {
+            self.heap.list_free(ptr as usize, layout.size());
         }
     }
-    if stats().used != before {
-        return Err("memory leak in self-test");
+}
+
+fn check_test_blocks(heap: &mut Heap) -> Result<(), &'static str> {
+    let mut test = TestBlocks { heap, blocks: [None; 6] };
+    for (i, align) in [16usize, 64, 256, 4096, 32, 128].into_iter().enumerate() {
+        let layout = Layout::from_size_align(100 + i * 77, align).map_err(|_| "layout")?;
+        let ptr = test.allocate(i, layout)?;
+        // SAFETY: allocate вернул живой блок длины layout.size().
+        unsafe { core::ptr::write_bytes(ptr, i as u8 + 1, layout.size()) };
+    }
+    let grown = test.resize(0, 5000)?;
+    // SAFETY: живой блок после grow не меньше 5000 байт, первые 100
+    // байт были заполнены и принадлежат самопроверке.
+    if unsafe { *grown != 1 || *grown.add(99) != 1 } {
+        return Err("realloc lost data");
+    }
+    if test.resize(0, 40)? != grown {
+        return Err("in-place shrink moved the block");
     }
     Ok(())
+}
+
+fn self_test_heap(heap: &mut Heap) -> Result<(), &'static str> {
+    if !heap.free_list_ready {
+        return Err("heap free list not ready");
+    }
+    let before = heap.used;
+    let result = check_test_blocks(heap);
+    // Drop вернул принадлежащие тесту блоки, включая все ветви ошибок.
+    // Снимки сравниваются под одним HEAP: чужая задача не может ни
+    // сымитировать утечку, ни компенсировать её освобождением своего блока.
+    if heap.used != before {
+        return Err("memory leak in self-test");
+    }
+    result
+}
+
+/// Самопроверка: выравнивания, realloc на месте и с переносом, возврат памяти.
+/// Держит замок только для этой короткой серии заранее ограниченных операций.
+pub fn self_test() -> Result<(), &'static str> {
+    self_test_heap(&mut HEAP.lock())
 }

@@ -17,6 +17,9 @@ import tempfile
 import time
 import json
 
+from wp124_visual import check_guest as check_wp124_guest
+from wp122_keyboard import STEP as KEYBOARD_STEP, exercise as keyboard_exercise, finish as keyboard_finish
+
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
     ";": "semicolon", "'": "apostrophe", "[": "bracket_left", "]": "bracket_right", "\\": "backslash",
@@ -28,6 +31,65 @@ SHIFTED = {
     "{": "bracket_left", "}": "bracket_right", "|": "backslash", "~": "grave_accent",
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
+
+
+def demo_error(text, n):
+    """Проверяем все потоки команды demo, допуская миграцию и любой порядок между потоками."""
+    count = max(3, n)
+    expected = {chr(ord("A") + i) if i < 26 else str(i + 1) for i in range(count)}
+    pids = {}
+    steps = {}
+    ran_on_ap = False
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("demo:"):
+            return line
+        if line.startswith("all demo threads finished"):
+            break
+        if "[thread " not in line:
+            continue
+        match = re.fullmatch(r"\[thread (\S+) pid (\d+) cpu (\d+)\] step (\d+) at tick \d+", line)
+        if not match:
+            return f"invalid demo output: {line}"
+        label, pid, cpu, step = match.groups()
+        if int(cpu) >= n or int(pid) == 0:
+            return f"invalid CPU or PID: {line}"
+        ran_on_ap |= int(cpu) != 0
+        if pids.setdefault(label, int(pid)) != int(pid):
+            return f"PID changed for thread {label}"
+        steps.setdefault(label, []).append(int(step))
+    else:
+        return "missing demo completion"
+    if pids.keys() != expected or len(set(pids.values())) != count:
+        return f"expected {count} distinct demo threads, got {pids}"
+    for label, sequence in steps.items():
+        if sequence != [1, 2, 3, 4]:
+            return f"thread {label} steps: {sequence}"
+    if not ran_on_ap:
+        return "no demo thread ran on an AP"
+    if line != f"all demo threads finished: {count}":
+        return f"wrong demo completion: {line}"
+    return None
+
+
+def launcher_notes_mouse_points(log):
+    """Точки WP12.3 по текущей геометрии панели, лаунчера и Notes."""
+    fb = re.search(r"\bFramebuffer (\d+)x(\d+) stride ", log)
+    if not fb:
+        raise ValueError("нет размеров фреймбуфера в логе")
+    width, height = map(int, fb.groups())
+    if not 640 <= width <= 4096 or not 480 <= height <= 4096:
+        raise ValueError(f"неподдерживаемая геометрия WP12.3: {width}x{height}")
+
+    # desktop.rs: CORE_X=16, CORE_W=48, TASKBAR_HEIGHT=80,
+    # ISLAND_Y=16, ISLAND_H=48, LAUNCHER_H=220, зазор=8,
+    # первая строка Notes на +46 высотой 34. x=40 вне консоли (x>=80).
+    core = (40, height - 40)
+    notes = (40, height - 80 - 220 - 8 + 46 + 17)
+    # notes.rs: окно (200, 100, 400, 300). window.rs: кнопка Close,
+    # локально x=367..390, y=9..32; посылаем в середину.
+    close = (579, 121)
+    return core, notes, close
 
 
 class Machine:
@@ -86,6 +148,20 @@ class Machine:
         self.mon.sendall((command + "\n").encode())
         time.sleep(0.02)
         self._drain()
+
+    def mouse_move(self, dx, dy):
+        """Относительные дельты HMP, в безопасном диапазоне PS/2 за пакет."""
+        while dx or dy:
+            x = max(-100, min(100, dx))
+            y = max(-100, min(100, dy))
+            self.monitor(f"mouse_move {x} {y}")
+            dx -= x
+            dy -= y
+
+    def mouse_click(self):
+        # monitor ждёт и вычитывает ответ между нажатием и отпусканием.
+        self.monitor("mouse_button 1")
+        self.monitor("mouse_button 0")
 
     def text(self):
         try:
@@ -157,11 +233,48 @@ class Machine:
             self.proc.kill()
 
 
+def notes_save_smoke(machine, report):
+    """Проверка настоящего окна, фокуса, сохранения и чтения из shell."""
+    contents = "gui regression line"
+    ready = "notes: drag=select"
+    dialog = "notes: smoke save dialog ready"
+    completion = f"notes: smoke save complete ({len(contents)} bytes)"
+    machine.mark()
+    machine.type("/bin/notes.elf --smoke-save &\n")
+    opened = machine.wait_for(ready, 20)
+    report("gui: notes window", opened, ready)
+    dialog_ready = saved = closed = readback = False
+    if opened:
+        machine.chord("alt-tab")
+        machine.type(contents)
+        machine.mark()
+        machine.chord("ctrl-s")
+        dialog_ready = machine.wait_for(dialog, 10)
+        if dialog_ready:
+            machine.mark()
+            machine.type("gtest.txt\n")
+            saved = machine.wait_for(completion, 15)
+        # Не переключаем фокус между подтверждением диалога и Esc. После
+        # отказа не повторяем ввод и не пишем файл через shell.
+        machine.mark()
+        machine.chord("esc")
+        closed = machine.wait_for("notes: done", 10)
+        if saved and closed:
+            machine.mark()
+            machine.type("cat /docs/gtest.txt\n")
+            readback = machine.wait_for("re:^" + re.escape(contents) + "$", 15)
+    missing = (ready if not opened else dialog if not dialog_ready
+               else completion if not saved else "notes: done" if not closed else contents)
+    report("gui: notes save + shell read-back", readback, missing)
+    report("gui: notes quit", closed, "notes: done")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qemu", default="qemu-system-x86_64")
     ap.add_argument("--firmware", required=True)
     ap.add_argument("--image", default="build/disk.img")
+    ap.add_argument("--mkimage", default="target/x86_64-unknown-linux-gnu/release/mkimage")
     ap.add_argument("--mem", default="256M")
     ap.add_argument("--screenshot", default="build/test-screen.png")
     ap.add_argument("--keep-log", default="build/test-serial.log")
@@ -189,7 +302,7 @@ def main():
 
     STEP_SETS = {
         "boot to shell prompt": {"boot"},
-        "keyboard: RU/EN TTY UTF-8 file roundtrip": {"keyboard"},
+        KEYBOARD_STEP: {"keyboard"},
         # WP6.3: отдельная фаза на virtio-blk (свой запуск QEMU).
         "virtio": {"virtio"},
         # WP6.4: отдельная фаза на NVMe (свой запуск QEMU).
@@ -293,7 +406,7 @@ def main():
         "user #GP": {"ring3"},
         "background spin": {"ring3"},
         "ps": {"ring3"},
-        "demo threads": {"ring3"},
+        "demo threads": {"ring3", "smp"},
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
         "disk bench": {"fs", "smp"},
@@ -467,7 +580,7 @@ def main():
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
-        ("ktest all", "ktest all\n", "ktest: 13/13 OK", 45),
+        ("ktest all", "ktest all\n", "ktest: 14/14 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
         ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
@@ -483,7 +596,8 @@ def main():
         ("background spin", "spin 300 &\n", "started in background", 15),
         ("ps", "ps\n", "spin", 10),
         # WP8.2: задачи, созданные на BSP без привязки, балансировщик переносит на AP.
-        ("demo threads", "demo\n", "re:\\[thread [A-Z] pid \\d+ cpu [1-9]\\d*\\][\\s\\S]*all demo threads finished", 30),
+        # Дождаться перевода строки: число завершившихся потоков печатается после текста.
+        ("demo threads", "demo\n", rf"re:\[thread (?:[A-Z]|[1-9]\d*) pid \d+ cpu [1-9]\d*\][\s\S]*^all demo threads finished: {max(3, n)}\n", 30),
         # Повторный обмен после нагрузки на планировщик.
         ("pipes after migration", "pipetest\n", "PIPETEST: ALL OK", 15),
         ("affinity mask", "affinity\n", "re:affinity: pid \\d+ mask 0x[0-9a-f]+", 10),
@@ -522,6 +636,7 @@ def main():
 
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir)
+    keyboard_pending = None
     try:
         for name, keys, expect, timeout in steps:
             if not should_run(name):
@@ -536,6 +651,12 @@ def main():
                 machine.mark()
                 machine.type(keys)
             ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
+            if name == "demo threads" and ok:
+                # WP8.8: одного сообщения с AP недостаточно. Проверяем каждый PID и все шаги.
+                problem = demo_error(machine.text()[machine.offset:], n)
+                if problem:
+                    print(f"demo: {problem}")
+                    ok = False
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
@@ -570,26 +691,10 @@ def main():
             machine.type("sleep 600\n")
             ok = ok and machine.wait_for("done, exit code 42", 15)
             record("orphan adopted and reaped by the shell", ok, "ring3")
-        if should_run("keyboard: RU/EN TTY UTF-8 file roundtrip"):
-            machine.mark()
-            machine.type("filetest tty\n")
-            ready = machine.wait_for("filetest tty: ready for PS/2 input", 15)
-            expect = r"re:^filetest tty: exact UTF-8 read-back OK \(18 bytes plus EOF\)$"
-            ok = False
-            if ready:
-                machine.mark()
-                machine.chord("alt-shift")
-                # US physical names: Приветж[Backspace]Ё. No Unicode injection:
-                # only PS/2 make/break reaches the guest.
-                for key in ("shift-g", "h", "b", "d", "t", "n", "semicolon",
-                            "backspace", "shift-grave_accent"):
-                    machine.chord(key)
-                machine.chord("alt-shift")
-                machine.type(" OK\n")
-                ok = machine.wait_for(expect, 15)
-            record("keyboard: RU/EN TTY UTF-8 file roundtrip", ok, "keyboard", expect)
-        # ============ C1: GUI-регрессия, только клавиатура ============
-        # Мышь не инжектим: тест остаётся headless. Фокус на окно, созданное
+        if should_run(KEYBOARD_STEP):
+            keyboard_pending = keyboard_exercise(machine)
+        # ============ C1: GUI-регрессия, клавиатура и мышь HMP ============
+        # Клавиатурные сценарии ниже по-прежнему headless. Фокус на окно, созданное
         # из shell, переводится Alt+Tab (E4 cycle_focus) — это тоже проверка.
         # Сколько нажатий нужно:
         #   1 — если фокус на консоли (цикл из 2 окон: console -> app);
@@ -608,20 +713,8 @@ def main():
                 machine.chord("alt-tab")
                 time.sleep(0.4)
 
-        # notes: окно -> фокус -> ввод -> Ctrl+S -> чтение файла из shell.
-        gui("gui: notes window", "notes\n", "notes: creating window")
-        focus(1)
-        machine.type("gui regression line")
-        machine.chord("ctrl-s")
-        time.sleep(0.3)
-        machine.type("gtest.txt\n")
-        time.sleep(0.8)
-        focus(1)
-        gui("gui: notes save + shell read-back", "cat /docs/gtest.txt\n", "gui regression line", 15)
-        focus(1)
-        machine.mark()
-        machine.chord("esc")
-        report("gui: notes quit", machine.wait_for("notes: done", 10), "notes: done")
+        # Notes: состояние подтверждает само окно; байты независимо читает shell.
+        notes_save_smoke(machine, report)
 
         # settings: пресет темы с клавиатуры (проверяет SYS_SETTINGS_SET).
         gui("gui: settings window", "settings\n", "settings: opening")
@@ -666,10 +759,40 @@ def main():
         machine.type("rm /docs/gtest.txt /paint.bmp\n")
         time.sleep(0.5)
 
+        # WP12.3: первые события мыши с начала этой headless-фазы, без
+        # USB-tablet; PS/2 начинает с (0,0) и чувствительности 100%.
+        # Успех только после успешного create_window и первой отрисовки,
+        # а не по сообщению Notes, напечатанному до создания окна.
+        mouse_step = "gui: mouse launcher opens Notes window"
+        notes_ready = "notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits"
+        if selected is not None and "gui" not in selected:
+            record(mouse_step, True, "gui", notes_ready, skip=True, elapsed=0.0)
+        else:
+            try:
+                core, notes, close = launcher_notes_mouse_points(machine.text())
+                machine.mouse_move(*core)
+                machine.mouse_click()
+                machine.mouse_move(notes[0] - core[0], notes[1] - core[1])
+                machine.mark()
+                machine.mouse_click()
+                opened = machine.wait_for(notes_ready, 15)
+                closed = False
+                if opened:
+                    machine.mouse_move(close[0] - notes[0], close[1] - notes[1])
+                    machine.mark()
+                    machine.mouse_click()
+                    closed = machine.wait_for("notes: done", 10)
+                report(mouse_step, opened and closed, notes_ready + "; notes: done")
+            except (OSError, ValueError) as error:
+                print(f"WP12.3 HMP: {error}")
+                report(mouse_step, False, notes_ready)
+
         time.sleep(1.0)
         shot = machine.screenshot(os.path.abspath(args.screenshot))
         if shot:
             print(f"screenshot: {shot}")
+
+        check_wp124_guest(machine, report)
     finally:
         machine.stop()
         try:
@@ -678,6 +801,9 @@ def main():
             print(f"serial log: {args.keep_log}")
         except OSError:
             pass
+    if should_run(KEYBOARD_STEP):
+        ok, detail = keyboard_finish(keyboard_pending, args.mkimage, args.image, args.report, machine.proc.poll())
+        record(KEYBOARD_STEP, ok, "keyboard", detail)
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
 
