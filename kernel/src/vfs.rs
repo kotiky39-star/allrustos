@@ -8,8 +8,6 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
-#[cfg(feature = "vfs-ordered-new-pilot")]
-mod ordered_new;
 
 use alloc::format;
 use alloc::string::String;
@@ -85,8 +83,6 @@ impl DurableBlockDevice for Disk {
 pub type Volume = FatFs<Disk>;
 
 static VOLUME: Mutex<Option<Volume>> = Mutex::new("vfs", None);
-#[cfg(feature = "vfs-ordered-new-pilot")]
-static ORDERED_LEASES: ordered_new::LeaseCounter = ordered_new::LeaseCounter::new();
 /// WP3.3: копия дескриптора диска для записи дампа при панике — без замка тома.
 static RAW_DISK: Once<Disk> = Once::new();
 
@@ -356,8 +352,6 @@ pub struct OpenFile {
     pub flags: u64,
     /// WP6.5: псевдофайл `/dev`/`/proc`, обслуживаемый VFS без диска.
     pub pseudo: Option<Pseudo>,
-    #[cfg(feature = "vfs-ordered-new-pilot")]
-    _lease: Option<ordered_new::OpenLease<'static>>,
 }
 
 /// Дескриптор: стандартный поток, файл, UDP-сокет или конец канала.
@@ -450,11 +444,7 @@ pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
     let abs = resolve(cwd, path);
     if let Some(p) = pseudo_of(&abs) {
         let entry = pseudo_entry(p.name(), false, p.size());
-        return Ok(OpenFile {
-            entry, pos: 0, flags, pseudo: Some(p),
-            #[cfg(feature = "vfs-ordered-new-pilot")]
-            _lease: None,
-        });
+        return Ok(OpenFile { entry, pos: 0, flags, pseudo: Some(p) });
     }
     with_volume(|fs| {
         let mut entry = match fs.lookup(&abs) {
@@ -472,11 +462,7 @@ pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
             fs.truncate(&mut entry, 0).map_err(errno_of)?;
         }
         let pos = if flags & O_APPEND != 0 { u64::from(entry.size) } else { 0 };
-        Ok(OpenFile {
-            entry, pos, flags, pseudo: None,
-            #[cfg(feature = "vfs-ordered-new-pilot")]
-            _lease: Some(ORDERED_LEASES.acquire_locked()),
-        })
+        Ok(OpenFile { entry, pos, flags, pseudo: None })
     })
 }
 
@@ -637,17 +623,6 @@ pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
         mapped::overlay(&entry, 0, &mut data);
         Ok(data)
     })
-}
-
-/// Experimental bridge only: the feature is default-off and no production
-/// command or syscall calls this. Keep the volume lock across admission,
-/// raw I/O and replacement/quarantine. Do not acquire SCHED/PAGES across I/O.
-#[cfg(feature = "vfs-ordered-new-pilot")]
-#[allow(dead_code)]
-fn save_new_ordered_internal(path: &str, data: &[u8]) -> Result<(), ordered_new::Error> {
-    let mut guard = VOLUME.lock();
-    let has_mapping = mapped::any_live_pages();
-    ordered_new::create_locked(&mut guard, &ORDERED_LEASES, has_mapping, path, data)
 }
 
 /// Создаёт или перезаписывает файл (`append` — дописывает в конец).
