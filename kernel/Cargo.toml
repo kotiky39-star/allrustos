@@ -15,6 +15,8 @@ bench = false
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
+# Manual read-only fixture qualification, never part of `ktest all`.
+wp116-nvme-prp2-test = ["volume-inventory"]
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
 wp87-witness = ["wp87-exact"]

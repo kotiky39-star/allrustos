@@ -123,5 +123,12 @@ pub fn run_all() -> (usize, usize, Option<&'static str>) {
 
 /// Запуск одного самотеста по имени.
 pub fn run_one(name: &str) -> Option<TestResult> {
+    #[cfg(feature = "wp116-nvme-prp2-test")]
+    if name == nvme_prp2::TEST_NAME {
+        return Some(nvme_prp2::run());
+    }
     TESTS.iter().find(|t| t.name == name).map(|t| (t.run)())
 }
+
+#[cfg(feature = "wp116-nvme-prp2-test")]
+mod nvme_prp2;
