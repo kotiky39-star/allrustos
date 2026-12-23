@@ -24,10 +24,8 @@ pub fn ready() -> bool {
 pub struct PerCpu {
     /// Указатель на себя (читается как gs:[0]).
     self_ptr: AtomicU64,
-    /// Logical scheduler/GS slot, not the hardware APIC identity.
+    /// Номер процессора.
     pub cpu_id: u32,
-    /// Full hardware routing ID, published with the per-CPU block.
-    apic_id: AtomicU32,
     /// PID задачи, выполняющейся сейчас.
     pub current_pid: AtomicU32,
     /// Задача idle этого процессора (её PID).
@@ -44,7 +42,6 @@ pub struct PerCpu {
     pub context_switches: AtomicU64,
     /// WP1.1f-a: сколько IPI принял ИМЕННО этот CPU.
     pub ipi_received: AtomicU64,
-    pub timer_ap_received: AtomicU64,
     /// WP1.1f-c: эпоха TLB, до которой синхронизирован этот CPU.
     pub tlb_epoch: AtomicU64,
     /// WP1.1f-d: сколько ленивых полных сбросов TLB сделал ИМЕННО этот CPU.
@@ -62,11 +59,10 @@ pub struct PerCpu {
 const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_E1000 - crate::interrupts::IRQ_BASE + 1) as usize;
 
 impl PerCpu {
-    const fn new(cpu_id: u32) -> Self {
+    pub const fn new() -> Self {
         PerCpu {
             self_ptr: AtomicU64::new(0),
-            cpu_id,
-            apic_id: AtomicU32::new(0),
+            cpu_id: 0,
             current_pid: AtomicU32::new(0),
             idle_pid: AtomicU32::new(0),
             need_resched: AtomicBool::new(false),
@@ -75,7 +71,6 @@ impl PerCpu {
             syscalls: AtomicU64::new(0),
             context_switches: AtomicU64::new(0),
             ipi_received: AtomicU64::new(0),
-            timer_ap_received: AtomicU64::new(0),
             tlb_epoch: AtomicU64::new(0),
             lazy_syncs: AtomicU64::new(0),
             irq_vectors: [const { AtomicU64::new(0) }; IRQ_SLOTS],
@@ -84,52 +79,28 @@ impl PerCpu {
             }
             }
             }
-#[cfg(feature = "wp86-scale")]
-pub const CPU_SLOTS: usize = abi::cpuset::CAPACITY;
-#[cfg(not(feature = "wp86-scale"))]
-pub const CPU_SLOTS: usize = 32;
-
-const fn ap_pool() -> [PerCpu; CPU_SLOTS - 1] {
-    let mut pool = [const { PerCpu::new(0) }; CPU_SLOTS - 1];
-    let mut i = 0;
-    while i < pool.len() {
-        pool[i] = PerCpu::new((i + 1) as u32);
-        i += 1;
+static AP_POOL: [PerCpu; 31] = [const { PerCpu::new() }; 31];
+static AP_NEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Выделяет статическую per-CPU структуру для AP (пул, без аллокаций).
+pub fn alloc_ap(cpu_id: u32) -> Option<&'static PerCpu> {
+    let i = AP_NEXT.fetch_add(1, Ordering::Relaxed);
+    let pc = AP_POOL.get(i)?;
+    // SAFETY: слот ещё не опубликован AP; пишем cpu_id через сырой указатель.
+    // SAFETY: слот выдан AP_NEXT только нам и ещё не опубликован AP;
+    // пишем cpu_id и self_ptr через сырой указатель.
+    unsafe {
+        let p = pc as *const PerCpu as *mut PerCpu;
+        core::ptr::addr_of_mut!((*p).cpu_id).write(cpu_id);
+        // WP1.1f-a: percpu::current() читает gs:[0] == self_ptr. У AP он
+        // оставался НУЛЁМ (заполнялся только у BSP в percpu::init), а
+        // trap_dispatch зовёт percpu::current() на каждом прерывании.
+        // Пока AP был в cli;hlt — латентно; с sti;hlt первый IPI даёт #PF.
+        (*core::ptr::addr_of_mut!((*p).self_ptr))
+            .store(pc as *const PerCpu as u64, Ordering::Relaxed);
     }
-    pool
-}
-
-static AP_POOL: [PerCpu; CPU_SLOTS - 1] = ap_pool();
-static AP_CLAIMED: AtomicU32 = AtomicU32::new(0);
-static BSP: PerCpu = PerCpu::new(0);
-
-/// Reserve one logical slot exactly once and publish its full ID; no write
-/// through a shared pointer into a Rust immutable static is required.
-pub fn alloc_ap(slot: u32, apic_id: u32) -> Option<&'static PerCpu> {
-    let prev = slot.checked_sub(1)?;
-    let pc = AP_POOL.get(prev as usize)?;
-    AP_CLAIMED.compare_exchange(prev, slot, Ordering::AcqRel, Ordering::Acquire).ok()?;
-    pc.apic_id.store(apic_id, Ordering::Relaxed);
-    pc.self_ptr.store(pc as *const _ as u64, Ordering::Release);
     Some(pc)
 }
-
-impl PerCpu {
-    pub fn apic_id(&self) -> u32 {
-        self.apic_id.load(Ordering::Acquire)
-    }
-}
-
-/// BSP already owns logical slot zero before the local APIC is discovered.
-pub fn record_bsp_apic(apic_id: u32) {
-    BSP.apic_id.store(apic_id, Ordering::Release);
-}
-
-pub fn apic_for_slot(slot: u32) -> Option<u32> {
-    if slot == 0 { return Some(BSP.apic_id()); }
-    let pc = AP_POOL.get((slot - 1) as usize)?;
-    (pc.self_ptr.load(Ordering::Acquire) != 0).then(|| pc.apic_id())
-}
+static BSP: PerCpu = PerCpu::new();
 
 /// Устанавливает GS базу на структуру BSP. Вызывать после `gdt::init`
 /// (загрузка селектора GS обнуляет базу).
@@ -149,10 +120,9 @@ pub fn init() {
 /// Перебирает зарегистрированные CPU (BSP первым). Удобно для статистики.
 pub fn for_each_cpu(mut f: impl FnMut(&'static PerCpu)) {
     f(&BSP);
-    for pc in &AP_POOL {
-        if crate::smp::is_ap_irq_ready(pc.cpu_id) {
-            f(pc);
-        }
+    let n = AP_NEXT.load(Ordering::Relaxed).min(AP_POOL.len());
+    for pc in &AP_POOL[..n] {
+        f(pc);
     }
 }
 

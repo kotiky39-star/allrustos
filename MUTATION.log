@@ -1,0 +1,20 @@
+
+running 1 test
+test memory::heap::host_cases::exact_business_self_test_restores_heap_and_coalesces ... FAILED
+
+failures:
+
+---- memory::heap::host_cases::exact_business_self_test_restores_heap_and_coalesces stdout ----
+
+thread 'memory::heap::host_cases::exact_business_self_test_restores_heap_and_coalesces' (3154697) panicked at mutation/heap-host-body.rs:486:13:
+assertion `left == right` failed
+  left: Err("memory leak in self-test")
+ right: Ok(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    memory::heap::host_cases::exact_business_self_test_restores_heap_and_coalesces
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+

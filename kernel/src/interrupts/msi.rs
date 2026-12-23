@@ -49,8 +49,6 @@ impl Route {
 
     pub fn enable(&self, dev: PciDevice) -> bool {
         let dest = super::apic::id();
-        // Legacy PCI MSI has only eight destination bits; 0xff is broadcast.
-        if dest >= 255 { return false; }
         let msg = MsiMessage::xapic(MsiTarget { dest, vector: self.vector });
         if !pci::enable_msi(&dev, msg) {
             return false;

@@ -1,0 +1,2 @@
+python3 tools/check_safety.py
+check_safety: 519 unsafe sites, every one has `// SAFETY:` or `# Safety`

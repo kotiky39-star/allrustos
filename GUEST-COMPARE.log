@@ -1,0 +1,15 @@
+wp12.4-smp4 heap sha256 dc3158f38b236d4cdc65d172b1783d68d613747f89bb9bba47f4d245eccb0d8a
+ktest all PASS ktest: 13/13 OK
+ktest heap FAIL ktest: heap OK (heap self-test passed)
+420 ktest: 13/13 OK
+422 ktest: heap FAIL: memory leak in self-test
+wp12.4-smp2 heap sha256 dc3158f38b236d4cdc65d172b1783d68d613747f89bb9bba47f4d245eccb0d8a
+ktest all PASS ktest: 13/13 OK
+ktest heap PASS ktest: heap OK (heap self-test passed)
+408 ktest: 13/13 OK
+410 ktest: heap OK (heap self-test passed)
+wp15.9-smp4 heap sha256 dc3158f38b236d4cdc65d172b1783d68d613747f89bb9bba47f4d245eccb0d8a
+ktest all PASS ktest: 14/14 OK
+ktest heap PASS ktest: heap OK (heap self-test passed)
+420 ktest: 14/14 OK
+422 ktest: heap OK (heap self-test passed)

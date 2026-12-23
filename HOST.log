@@ -1,0 +1,8 @@
+
+running 3 tests
+test memory::heap::host_cases::exact_business_self_test_restores_heap_and_coalesces ... ok
+test memory::heap::host_cases::partial_setup_and_moving_realloc_failure_release_every_block ... ok
+test memory::heap::host_cases::another_cpu_can_fool_old_snapshots_but_not_guarded_self_test ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,11 @@
+RUSTFLAGS="-Zpatchable-function-entry=5" \
+	cargo build -p kernel --release --target kernel/x86_64-cos-kernel.json -Zjson-target-spec -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
+   Compiling compiler_builtins v0.1.160 (/home/antony/.rustup/toolchains/nightly-2026-11-14-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/compiler-builtins/compiler-builtins)
+   Compiling core v0.0.0 (/home/antony/.rustup/toolchains/nightly-2026-11-14-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core)
+   Compiling kernel v0.1.0 (/home/antony/Projects/QAH-WP12.4-Heap-Test.UzindGmG/kernel)
+   Compiling alloc v0.0.0 (/home/antony/.rustup/toolchains/nightly-2026-11-14-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/alloc)
+   Compiling abi v0.1.0 (/home/antony/Projects/QAH-WP12.4-Heap-Test.UzindGmG/abi)
+   Compiling fat v0.1.0 (/home/antony/Projects/QAH-WP12.4-Heap-Test.UzindGmG/fat)
+    Finished `release` profile [optimized + debuginfo] target(s) in 24.82s
+warning: the following packages contain code that will be rejected by a future version of Rust: core v0.0.0 (/home/antony/.rustup/toolchains/nightly-2026-11-14-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core)
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 1`

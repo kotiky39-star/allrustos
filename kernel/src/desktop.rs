@@ -4,9 +4,6 @@ use crate::theme;
 use crate::window;
 use crate::sync::SpinLock;
 
-#[path = "fonts/onest_title.rs"]
-mod onest_title;
-
 
 pub const TASKBAR_HEIGHT: usize = 80;
 pub const ISLAND_Y: usize = 16; // 16 px от нижнего края панели (высота панели 80, острова на 16..64)
@@ -16,36 +13,27 @@ pub const GAP: usize = 12;
 pub const REGULATOR_SIZE: usize = 56;
 pub const REGULATOR_MARGIN: usize = 16;
 
-mod heliosphere;
-
-fn render_wallpaper(surface: &mut Surface, light: bool, accent: u32) {
-    let (w, h, format) = (surface.width(), surface.height(), surface.format());
-    let mut scene = heliosphere::Scene { pixels: surface.pixels_mut_full_write(), w, h, light, accent };
-    scene.render(|rgb| format.encode(rgb));
-}
-
 pub fn draw_wallpaper(surface: &mut Surface) {
-    render_wallpaper(surface, theme::is_light(), theme::accent());
-}
-
-/// WP15.9: Same production renderer, explicitly independent of current theme
-/// and initial Surface content. The checksums cover every pixel, not a crop.
-pub fn wallpaper_self_test() -> Result<&'static str, &'static str> {
-    let mut surface = Surface::new(320, 240, gfx::PixelFormat::from_device_bgr(true))
-        .ok_or("wallpaper test allocation")?;
-    for (light, accent, expected) in [
-        (false, 0x4fd1b5, 0x30e8ac1208391196u64),
-        (true, 0x0b8570, 0xf8bb3555c860581eu64),
-    ] {
-        for fill in [0x00ff00, 0xff00ff] {
-            surface.pixels_mut().fill(fill);
-            render_wallpaper(&mut surface, light, accent);
-            if heliosphere::checksum(surface.pixels()) != expected {
-                return Err("wallpaper frame checksum mismatch");
-            }
+    let w = surface.width();
+    let h = surface.height();
+    let top = theme::bg();
+    let bot = theme::panel();
+    // Взвешенная сумма каналов без вещественной арифметики (AP-5).
+    for y in 0..h {
+        let channel = |shift: u32| {
+            let a = ((top >> shift) & 0xFF) as usize;
+            let b = ((bot >> shift) & 0xFF) as usize;
+            ((a * (h - y) + b * y) / h) as u32
+        };
+        gfx::hline(surface, 0, y, w, (channel(16) << 16) | (channel(8) << 8) | channel(0));
+    }
+    let spacing = 24usize;
+    let dot_color = theme::border();
+    for y in (0..h).step_by(spacing) {
+        for x in (0..w).step_by(spacing) {
+            surface.set_pixel(x, y, dot_color);
         }
     }
-    Ok("wallpaper frame checksums passed")
 }
 
 pub const CORE_X: usize = 16;
@@ -90,17 +78,14 @@ pub fn draw_taskbar(surface: &mut Surface) {
     let w = surface.width();
     let bar_top = surface.height().saturating_sub(TASKBAR_HEIGHT);
     
-    // Эта offscreen-полоса переиспользуется. Сглаживание углов смешивает
-    // новый цвет с текущим пикселем, поэтому начинаем с фона новой Surface,
-    // а не со старых пикселей панели (в том числе предыдущей темы).
-    surface.clear(0);
+    // Прозрачный фон панели (резерв 80 px без сплошной заливки, только острова)
     // Остров 1: «Ядро» (Core)
     let core_x = CORE_X;
     let island_y = bar_top + ISLAND_Y;
     gfx::rect_rounded_fill(surface, core_x, island_y, CORE_W, ISLAND_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, core_x, island_y, CORE_W, ISLAND_H, theme::radius::LG, theme::border());
-    // Center the 16px ink region of the approved 20px navigation icon.
-    crate::icons::draw(surface, core_x + (CORE_W - 16) / 2, island_y + (ISLAND_H - 16) / 2, &crate::icons::LAUNCHER, theme::accent());
+    // Знак Ядра (COSMARK) в центре
+    crate::icons::draw(surface, core_x + (CORE_W - 24) / 2, island_y + (ISLAND_H - 24) / 2, &crate::icons::COSMARK, theme::accent());
 
     // Остров 2: «Задачи» (Tasks island)
     let items = window::list();
@@ -202,11 +187,14 @@ pub fn draw_titlebar(bb: &mut Surface, x: i32, y: i32, w: usize, title: &str, fo
     gfx::rect_rounded_fill(bb, chip_x, chip_y, 24, 24, 6, theme::raised());
     crate::icons::draw(bb, chip_x + 4, chip_y + 4, crate::icons::for_title(title), title_fg);
 
-    // Onest title, shared 16 px raster cell, semibold when focused.
-    let tx = bx + 16 + 24 + 10;
-    let ty = by + (title_h - onest_title::HEIGHT) / 2;
-    let text_limit = bx + w.saturating_sub(98); // no overlap with caption buttons
-    onest_title::draw(bb, tx, ty, text_limit.saturating_sub(tx), title, title_fg, focused);
+    // Название (16 px, 600 активное / 400 неактивное).
+    let mut tx = bx + 16 + 24 + 10; // отступ + иконка + зазор
+    let text_limit = bx + w.saturating_sub(98); // 10 px зазор до капсулы (левый край w-88)
+    for b in title.bytes().take((text_limit.saturating_sub(tx)) / 8) {
+        let ty = by + (title_h - 16) / 2;
+        bb.draw_char(tx, ty, b, title_fg, theme::surface());
+        tx += 8;
+    }
 
     // Капсула кнопок (DESIGN.md §4.4): высота 28, отступ 6 от правого края,
     // внутренний отступ 3, промежуток 2, кнопки 24×24.
@@ -439,7 +427,7 @@ pub fn draw_launcher(surface: &mut Surface) {
     gfx::rect_rounded_fill(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::border());
 
-    let title = b"QAH";
+    let title = b"CosmoOS Core";
     for (i, &ch) in title.iter().enumerate() {
         surface.draw_char(lx + 16 + i * 8, ly + 16, ch, theme::accent(), theme::elevated());
     }
@@ -515,10 +503,6 @@ pub fn close_pulser() {
     PULSER_OPEN.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn title_font_self_test() -> Result<(), &'static str> {
-    onest_title::self_test()
-}
-
 pub const PULSER_W: usize = 240;
 pub const PULSER_H: usize = 200;
 
@@ -535,7 +519,10 @@ pub fn draw_pulser(surface: &mut Surface) {
     gfx::rect_rounded_fill(surface, px, py, PULSER_W, PULSER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, px, py, PULSER_W, PULSER_H, theme::radius::LG, theme::border());
 
-    onest_title::draw(surface, px + 16, py + 16, PULSER_W - 32, "Пульт", theme::accent(), true);
+    let title = b"Quick Settings (Pulser)";
+    for (i, &ch) in title.iter().enumerate() {
+        surface.draw_char(px + 16 + i * 8, py + 16, ch, theme::accent(), theme::elevated());
+    }
     gfx::hline(surface, px + 12, py + 36, PULSER_W - 24, theme::border());
 
     let items = [
