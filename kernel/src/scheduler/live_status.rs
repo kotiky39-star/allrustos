@@ -1,6 +1,8 @@
 //! Feature-only scheduler ownership and nonblocking shadow transport.
 //! Legacy kernel statusd still owns the screen; no guest acceptance is implied.
 use super::status_role::Ticket;
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+use super::status_observation::{self as trace, MirrorReceipt, RetirementReceipt};
 use super::{Birth, Pid, SCHED, Scheduler, TaskKind, TaskState, current_pid};
 use crate::{
     pipe::{self, FrameTry, Pipe, PipeEnd},
@@ -80,6 +82,8 @@ pub(super) struct Detached {
     // Drop these endpoints only after SCHED is released, including error paths.
     _kernel: Option<Peers>,
     _worker: [Option<Handle>; 2],
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    pub(super) receipt: Option<RetirementReceipt>,
 }
 
 pub(super) fn detach(sched: &mut Scheduler, pid: Pid) -> Detached {
@@ -96,7 +100,15 @@ pub(super) fn detach(sched: &mut Scheduler, pid: Pid) -> Detached {
     } else {
         [None, None]
     };
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    let receipt = gone.transition.and_then(|transition| {
+        let seq = sched.status_lane.observe_next()?;
+        let fd_mask = u8::from(worker[0].is_some()) | (u8::from(worker[1].is_some()) << 1);
+        Some(RetirementReceipt { seq, transition, fd_mask })
+    });
     Detached {
+        #[cfg(feature = "wp116-statusd-revoke-observer")]
+        receipt,
         _kernel: gone.peers,
         _worker: worker,
     }
@@ -146,12 +158,24 @@ pub(super) fn restricted() -> bool {
         .is_some_and(|s| s.status_lane.is_worker(current_pid()))
 }
 
+#[cfg(not(feature = "wp116-statusd-revoke-observer"))]
 pub(super) fn revoke_exec() {
     let retired = {
         let mut guard = SCHED.lock();
         guard.as_mut().map(|s| detach(s, current_pid()))
     };
     drop(retired);
+}
+
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+pub(super) fn revoke_exec_observed() -> Option<RetirementReceipt> {
+    let retired = {
+        let mut guard = SCHED.lock();
+        guard.as_mut().map(|s| detach(s, current_pid()))
+    };
+    let receipt = retired.as_ref().and_then(|d| d.receipt);
+    drop(retired);
+    receipt
 }
 
 #[derive(Default)]
@@ -163,6 +187,8 @@ struct Effects {
 
 pub(super) fn mirror(packet: Packet) {
     let mut effects = Effects::default();
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    let observer;
     let (stamp, retired) = {
         let mut guard = SCHED.lock();
         let Some(s) = guard.as_mut() else {
@@ -190,6 +216,16 @@ pub(super) fn mirror(packet: Packet) {
         } else {
             None
         };
+        #[cfg(feature = "wp116-statusd-revoke-observer")]
+        {
+            observer = if retired.is_some() || (effects.first && !effects.stop) {
+                s.status_lane.observe_next().map(|seq| MirrorReceipt {
+                    seq, ticket, child: pid, closed: retired.is_some(),
+                })
+            } else {
+                None
+            };
+        }
         (stamp, retired)
     };
 
@@ -197,6 +233,8 @@ pub(super) fn mirror(packet: Packet) {
         pipe::wake_service_frame(channel);
     }
     drop(retired);
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    if let Some(receipt) = observer { trace::emit_mirror(receipt); }
     if effects.first && !effects.stop {
         crate::serial::write_str(&alloc::format!(
             "\nwp116-status-pair: first exact reply owner={} generation={} child={} epoch={}\n",

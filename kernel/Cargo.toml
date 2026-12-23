@@ -18,6 +18,7 @@ volume-inventory = []
 # Build-only embedded init/statusd pairing, not service launch.
 wp116-boot-elf-pair = []
 wp116-statusd-live-pair = ["wp116-boot-elf-pair", "dep:qah-status-v1"]
+wp116-statusd-revoke-observer = ["wp116-statusd-live-pair"]
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
 wp87-witness = ["wp87-exact"]

@@ -1,4 +1,6 @@
 //! Single service reservation owned by the active boot-init generation.
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+use super::status_observation::{PeerChange, RetiredKind, Retirement, SlotWitness};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Owner {
     pub pid: u32,
@@ -26,11 +28,15 @@ pub struct Gate<P> {
     generation: u64,
     epoch: u64,
     slot: Slot<P>,
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    observer_seq: u64,
 }
 
 pub struct Retired<P> {
     pub peers: Option<P>,
     pub detach: bool,
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    pub(super) transition: Option<Retirement>,
 }
 
 impl<P> Gate<P> {
@@ -40,6 +46,8 @@ impl<P> Gate<P> {
             generation: 0,
             epoch: 0,
             slot: Slot::Empty,
+            #[cfg(feature = "wp116-statusd-revoke-observer")]
+            observer_seq: 0,
         }
     }
     pub fn register(&mut self, pid: u32) {
@@ -114,17 +122,40 @@ impl<P> Gate<P> {
             _ => None,
         }
     }
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    pub(super) fn observe_next(&mut self) -> Option<u64> {
+        // Internal witness order only. It never gates a scheduler decision.
+        self.observer_seq = self.observer_seq.checked_add(1)?;
+        Some(self.observer_seq)
+    }
+
     pub fn retire(&mut self, pid: u32) -> Retired<P> {
         if self.is_worker(pid) {
-            let Slot::Worker { peers, .. } = core::mem::replace(&mut self.slot, Slot::Empty) else {
+            let Slot::Worker { peers, ticket, pid } = core::mem::replace(&mut self.slot, Slot::Empty) else {
                 unreachable!()
             };
+            #[cfg(not(feature = "wp116-statusd-revoke-observer"))]
+            let _ = (ticket, pid);
             return Retired {
+                #[cfg(feature = "wp116-statusd-revoke-observer")]
+                transition: Some(Retirement {
+                    role: RetiredKind::Worker,
+                    owner: ticket.owner,
+                    slot: SlotWitness::Worker { child: pid, epoch: ticket.epoch },
+                    peers: PeerChange::retiring(peers.is_some()),
+                }),
                 peers,
                 detach: true,
             };
         }
         if self.owner.is_some_and(|o| o.pid == pid) {
+            #[cfg(feature = "wp116-statusd-revoke-observer")]
+            let before = self.owner.map(|owner| (owner, match self.slot {
+                Slot::Pending(t) if t.owner == owner => SlotWitness::Pending { epoch: t.epoch },
+                Slot::Worker { ticket, pid, .. } if ticket.owner == owner =>
+                    SlotWitness::Worker { child: pid, epoch: ticket.epoch },
+                _ => SlotWitness::Vacant,
+            }));
             self.owner = None;
             let peers = match &mut self.slot {
                 Slot::Worker { peers, .. } => peers.take(),
@@ -134,11 +165,21 @@ impl<P> Gate<P> {
                 }
             };
             return Retired {
+                #[cfg(feature = "wp116-statusd-revoke-observer")]
+                transition: before.map(|(owner, slot)| Retirement {
+                    role: RetiredKind::Owner, owner, slot,
+                    peers: match slot {
+                        SlotWitness::Worker { .. } => PeerChange::retiring(peers.is_some()),
+                        _ => PeerChange::Absent,
+                    },
+                }),
                 peers,
                 detach: false,
             };
         }
         Retired {
+            #[cfg(feature = "wp116-statusd-revoke-observer")]
+            transition: None,
             peers: None,
             detach: false,
         }

@@ -330,8 +330,10 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     let pages = scheduler::with_current(|t| t.vmas.file_pages(0, u64::MAX, false));
     crate::vfs::mapped::flush(&pages, false)?;
     drop(pages);
-    #[cfg(feature = "wp116-statusd-live-pair")]
+    #[cfg(all(feature = "wp116-statusd-live-pair", not(feature = "wp116-statusd-revoke-observer")))]
     scheduler::statusd_revoke_exec();
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    let status_receipt = scheduler::statusd_revoke_exec_observed();
     let new_cr3 = space.pml4();
     let irq = cpu::irq_save();
     let (old, old_vmas, old_libs) = scheduler::with_current(|t| {
@@ -349,6 +351,8 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     drop(old);
     drop((old_vmas, old_libs));
     *frame = new_frame;
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    scheduler::statusd_exec_committed(status_receipt);
     Ok(())
 }
 

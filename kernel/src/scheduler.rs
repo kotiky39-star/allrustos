@@ -166,6 +166,10 @@ mod gui_reaper;
 mod live_status;
 #[cfg(feature = "wp116-statusd-live-pair")]
 mod status_role;
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+mod status_observation;
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+pub(crate) use status_observation::RetirementReceipt;
 use gui_reaper::{Birth, GuiReaper, Refusal};
 #[cfg(feature="wp87-exact")]
 mod deadline;
@@ -1415,6 +1419,8 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
             sched.foreground = 0;
         }
     }
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    let receipt = status_retired.receipt;
     #[cfg(feature = "wp116-statusd-live-pair")]
     drop(status_retired);
     for p in to_wake {
@@ -1422,6 +1428,10 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
     }
     // Другой CPU примет reschedule-IPI; свой (текущий) переключим здесь.
     percpu::current().need_resched.store(true, Ordering::Relaxed);
+    #[cfg(feature = "wp116-statusd-revoke-observer")]
+    if let Some(receipt) = receipt {
+        status_observation::emit_retirement(receipt, status_observation::RetireCause::Exit);
+    }
 }
 
 /// WP11.5: замена таймера под тем же замком, что и обработка тика.
@@ -1617,8 +1627,20 @@ pub(crate) fn start_bound_statusd(
 #[cfg(feature = "wp116-statusd-live-pair")]
 pub(crate) fn statusd_restricted() -> bool { live_status::restricted() }
 
-#[cfg(feature = "wp116-statusd-live-pair")]
+#[cfg(all(feature = "wp116-statusd-live-pair", not(feature = "wp116-statusd-revoke-observer")))]
 pub(crate) fn statusd_revoke_exec() { live_status::revoke_exec(); }
+
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+pub(crate) fn statusd_revoke_exec_observed() -> Option<RetirementReceipt> {
+    live_status::revoke_exec_observed()
+}
+
+#[cfg(feature = "wp116-statusd-revoke-observer")]
+pub(crate) fn statusd_exec_committed(receipt: Option<RetirementReceipt>) {
+    if let Some(receipt) = receipt {
+        status_observation::emit_retirement(receipt, status_observation::RetireCause::Exec);
+    }
+}
 
 #[cfg(feature = "wp116-statusd-live-pair")]
 pub(crate) fn statusd_mirror(packet: crate::status_service_wire::Packet) { live_status::mirror(packet); }
