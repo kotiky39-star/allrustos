@@ -6,7 +6,9 @@
 //! One exclusively owned xHC, one ERST segment, one polled No-Op at a time.
 //! See Intel xHCI r1.2b §§4.2, 4.6.2, 4.9, 5.4, 5.5.2, 6.4 and 6.5.
 
+mod deadline;
 mod ring;
+use deadline::Deadline;
 use ring::Position;
 
 const PAGE: u64 = 4096;
@@ -137,16 +139,30 @@ pub enum Error {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Budget { us: u64, samples: u32 }
+pub struct Budget { us: u64, samples: u32, total: Option<(u64, u32)> }
 
 impl Budget {
     /// Per waiting stage. Time is exclusive at the deadline; the sample bound
-    /// also terminates if a clock supplies no progress at all.
+    /// also terminates if a clock supplies no progress at all. The default
+    /// whole-operation cap is the sum of those caps: at most five stages
+    /// for reset/start, two for stop, and one for No-Op. It counts elapsed
+    /// time including preflight, register/DMA work, and gaps between stages.
     pub fn new(us: u64, samples: u32) -> Result<Self, Error> {
         if us == 0 || samples == 0 || samples > 1_000_000 {
             return Err(Error::Budget);
         }
-        Ok(Self { us, samples })
+        Ok(Self { us, samples, total: None })
+    }
+
+    /// Tightens the whole-operation cap without extending any stage or
+    /// resetting the cap between stages. Polls count observations, not the
+    /// clock reads bracketing them; the last allowed on-time poll can succeed.
+    pub fn with_total(mut self, us: u64, polls: u32) -> Result<Self, Error> {
+        if us == 0 || polls == 0 || polls > 5_000_000 { return Err(Error::Budget); }
+        self.total = Some(self.total.map_or((us, polls), |(prior_us, prior_polls)| {
+            (prior_us.min(us), prior_polls.min(polls))
+        }));
+        Ok(self)
     }
 }
 
@@ -247,21 +263,27 @@ impl Controller {
         self.phase = Phase::Failed;
         let op = self.regs.op;
         let rt = self.regs.rt;
+        let mut clock = Deadline::new(port, budget, 5);
 
         // A command already resetting must finish before changing R/S.
-        wait(port, budget, Stage::ReadyAtEntry, |io| {
+        clock.window(port, Stage::ReadyAtEntry)?.wait(port, |io| {
             Ok((read(io, op + USBSTS)? & CNR == 0 && read(io, op + USBCMD)? & HCRST == 0)
                 .then_some(()))
         })?;
         let command = read(port, op + USBCMD)?;
+        clock.before_action(port, Stage::Halt)?;
         port.write_reg32(op + USBCMD, command & !(RS | INTE));
-        wait_mask(port, budget, Stage::Halt, op + USBSTS, HCH, HCH)?;
+        wait_mask(port, &mut clock, Stage::Halt, op + USBSTS, HCH, HCH)?;
+        clock.before_action(port, Stage::Reset)?;
         port.write_reg32(op + USBCMD, HCRST);
-        wait_mask(port, budget, Stage::Reset, op + USBCMD, HCRST, 0)?;
-        wait_mask(port, budget, Stage::ReadyAfterReset, op + USBSTS, CNR | HCH, HCH)?;
-        if read(port, op + PAGESIZE)? & 1 == 0 {
+        wait_mask(port, &mut clock, Stage::Reset, op + USBCMD, HCRST, 0)?;
+        wait_mask(port, &mut clock, Stage::ReadyAfterReset, op + USBSTS, CNR | HCH, HCH)?;
+        let pages = read(port, op + PAGESIZE)?;
+        clock.check(port, Stage::ReadyAfterReset)?;
+        if pages & 1 == 0 {
             return Err(Error::Unsupported(Capability::Page4K));
         }
+        clock.before_action(port, Stage::Run)?;
 
         for page in [Dma::Commands, Dma::Events, Dma::Erst, Dma::Dcbaa] {
             port.dma_zero(page);
@@ -272,17 +294,25 @@ impl Controller {
         port.dma_write32(Dma::Erst, 8, u32::from(ring::ENTRIES));
         port.release_to_device();
 
+        clock.before_action(port, Stage::Run)?;
         port.write_reg32(op + CONFIG, 1);
+        clock.before_action(port, Stage::Run)?;
         self.dma_programmed = true;
         port.write_reg64(op + DCBAAP, self.plan.physical(Dma::Dcbaa));
+        clock.before_action(port, Stage::Run)?;
         port.write_reg64(op + CRCR, self.plan.physical(Dma::Commands) | 1);
+        clock.before_action(port, Stage::Run)?;
         // IP is RW1C. Acknowledge it with IE left disabled in this polled slice.
         port.write_reg32(rt + IMAN0, 1);
+        clock.before_action(port, Stage::Run)?;
         port.write_reg32(rt + ERSTSZ0, 1);
+        clock.before_action(port, Stage::Run)?;
         port.write_reg64(rt + ERDP0, event_base);
+        clock.before_action(port, Stage::Run)?;
         port.write_reg64(rt + ERSTBA0, self.plan.physical(Dma::Erst));
+        clock.before_action(port, Stage::Run)?;
         port.write_reg32(op + USBCMD, RS);
-        wait(port, budget, Stage::Run, |io| {
+        clock.window(port, Stage::Run)?.wait(port, |io| {
             Ok((operational_status(io, op)? & (CNR | HCH) == 0).then_some(()))
         })?;
         self.phase = Phase::Running;
@@ -293,43 +323,58 @@ impl Controller {
         if self.phase != Phase::Running { return Err(Error::WrongPhase); }
         // Do not reuse the slot after any ambiguous or failed completion.
         self.phase = Phase::Failed;
-        if operational_status(port, self.regs.op)? & (CNR | HCH) != 0 {
+        let mut clock = Deadline::new(port, budget, 1);
+        let mut wait = clock.window(port, Stage::NoOp)?;
+        let status = operational_status(port, self.regs.op)?;
+        wait.check(port)?;
+        if status & (CNR | HCH) != 0 {
             return Err(Error::ControllerFault);
         }
         let ptr = self.cmd.submit_noop(port, self.plan.physical(Dma::Commands));
+        wait.check(port)?;
         port.release_to_device();
         port.write_reg32(self.regs.db, 0);
         let mut pending = 0u32;
 
-        let result = wait(port, budget, Stage::NoOp, |io| {
-            if operational_status(io, self.regs.op)? & (CNR | HCH) != 0 {
-                return Err(Error::ControllerFault);
-            }
-            let Some(event) = self.event.take_event(io) else { return Ok(None); };
-            let rest_has_event = self.event.event_present(io);
-            let retire = if rest_has_event { event.offset } else { self.event.offset() };
+        loop {
+            let (next, event, rest_has_event) = wait.wait(port, |io| {
+                if operational_status(io, self.regs.op)? & (CNR | HCH) != 0 {
+                    return Err(Error::ControllerFault);
+                }
+                // Read via a temporary cursor. An expired observation cannot
+                // advance the shared cursor or write ERDP. This does not undo
+                // the command which was already submitted.
+                let mut next = self.event;
+                let Some(event) = next.take_event(io) else { return Ok(None); };
+                let rest_has_event = next.event_present(io);
+                Ok(Some((next, event, rest_has_event)))
+            })?;
+            let retire = if rest_has_event { event.offset } else { next.offset() };
             let erdp = self.plan.physical(Dma::Events) + u64::from(retire);
             if self.last_erdp != erdp {
-                io.write_reg64(self.regs.rt + ERDP0, erdp | EHB_ACK);
+                port.write_reg64(self.regs.rt + ERDP0, erdp | EHB_ACK);
                 self.last_erdp = erdp;
+                // If this issue itself took too long, it cannot be recalled.
+                // Keep Failed instead of returning a successful receipt.
+                wait.check(port)?;
             }
+            self.event = next;
             match event.kind {
                 PORT_CHANGE if event.code == SUCCESS => {
                     pending += 1;
-                    Ok(None)
+                    port.relax();
                 }
                 CCE => {
                     if event.parameter != ptr || event.slot != 0 {
                         return Err(Error::CompletionMismatch);
                     }
                     if event.code != SUCCESS { return Err(Error::CommandFailed(event.code)); }
-                    Ok(Some(NoOpReceipt { command_trb: ptr, queued_port_events_seen: pending }))
+                    self.phase = Phase::Running;
+                    return Ok(NoOpReceipt { command_trb: ptr, queued_port_events_seen: pending });
                 }
-                kind => Err(Error::UnexpectedEvent(kind)),
+                kind => return Err(Error::UnexpectedEvent(kind)),
             }
-        })?;
-        self.phase = Phase::Running;
-        Ok(result)
+        }
     }
 
     /// Requests stop only after registers are ready. Does not free DMA,
@@ -338,13 +383,15 @@ impl Controller {
         if !matches!(self.phase, Phase::Failed | Phase::Running) { return Err(Error::WrongPhase); }
         self.phase = Phase::Failed;
         let op = self.regs.op;
-        wait(port, budget, Stage::StopReady, |io| {
+        let mut clock = Deadline::new(port, budget, 2);
+        clock.window(port, Stage::StopReady)?.wait(port, |io| {
             Ok((read(io, op + USBSTS)? & CNR == 0 && read(io, op + USBCMD)? & HCRST == 0)
                 .then_some(()))
         })?;
         let cmd = read(port, op + USBCMD)?;
+        clock.before_action(port, Stage::StopHalt)?;
         port.write_reg32(op + USBCMD, cmd & !(RS | INTE));
-        wait_mask(port, budget, Stage::StopHalt, op + USBSTS, HCH, HCH)?;
+        wait_mask(port, &mut clock, Stage::StopHalt, op + USBSTS, HCH, HCH)?;
         self.phase = Phase::ObservedHalted;
         Ok(())
     }
@@ -361,23 +408,7 @@ fn operational_status(port: &mut impl Interface, op: u32) -> Result<u32, Error> 
 }
 
 fn wait_mask<P: Interface>(
-    port: &mut P, budget: Budget, stage: Stage, reg: u32, mask: u32, wanted: u32,
+    port: &mut P, clock: &mut Deadline, stage: Stage, reg: u32, mask: u32, wanted: u32,
 ) -> Result<(), Error> {
-    wait(port, budget, stage, |io| Ok((read(io, reg)? & mask == wanted).then_some(())))
-}
-
-fn wait<P: Interface, T>(
-    port: &mut P, budget: Budget, stage: Stage, mut poll: impl FnMut(&mut P) -> Result<Option<T>, Error>,
-) -> Result<T, Error> {
-    let since = port.now_us();
-    let mut last = since;
-    for _ in 0..budget.samples {
-        let now = port.now_us();
-        if now < last { return Err(Error::ClockWentBack(stage)); }
-        if now - since >= budget.us { return Err(Error::Timeout(stage)); }
-        last = now;
-        if let Some(value) = poll(port)? { return Ok(value); }
-        port.relax();
-    }
-    Err(Error::Timeout(stage))
+    clock.window(port, stage)?.wait(port, |io| Ok((read(io, reg)? & mask == wanted).then_some(())))
 }

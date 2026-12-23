@@ -17,6 +17,7 @@ enum Bus {
     W64(u32,u64),
     Zero(Dma),
     Data(Dma,u16,u32),
+    EventWord(u16),
     Publish,
     Acquire,
 }
@@ -24,9 +25,17 @@ enum Bus {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Edge { EntryReady, Halt, ResetClear, PostReady, Run }
 
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+enum Access {
+    RegRead(u32,u32),
+    RegWrite(u32,u32),
+    EventRead(u16),
+    WideWrite(u32,u64),
+}
+
 #[derive(Clone, Copy)]
 enum Reply {
-    Good, None, StaleCycle, OtherPointer, OtherSlot, FailedCode, PortThenGood,
+    Good, None, StaleCycle, OtherPointer, OtherHighPointer, OtherSlot, FailedCode, PortThenGood,
     PortOnly, TransferInstead, Fatal,
 }
 
@@ -51,6 +60,7 @@ struct Model {
     command_count: usize,
     event_count: usize,
     reply: Reply,
+    in_callback: Option<(Access,i64)>,
 }
 
 fn index(r: Dma) -> usize {
@@ -65,7 +75,16 @@ impl Model {
             db:0x2000, rt:0x1000, pages:1, status:0x800, cmd:5,
             hw_ticks:0, time:100, frozen_time:false, backward_time:false,
             stalled:None, transition:Some((2,Edge::EntryReady)), command_count:0,
-            event_count:0, reply:Reply::Good,
+            event_count:0, reply:Reply::Good, in_callback:None,
+        }
+    }
+
+    fn spend_inside(&mut self, access: Access) {
+        if let Some((expected,change))=self.in_callback {
+            if access==expected {
+                self.in_callback=None;
+                self.time=self.time.checked_add_signed(change).unwrap();
+            }
         }
     }
 
@@ -113,6 +132,12 @@ impl Model {
                 completion[0]^=0x10;
                 self.push_event(completion,false);
             }
+            Reply::OtherHighPointer => {
+                let low: [u8;4] = completion[..4].try_into().unwrap();
+                completion[4]^=0x40;
+                assert_eq!(completion[..4],low);
+                self.push_event(completion,false);
+            }
             Reply::OtherSlot => {
                 completion[15]=1;
                 self.push_event(completion,false);
@@ -141,10 +166,12 @@ impl Model {
 
 impl Interface for Model {
     fn read_reg32(&mut self,a:u32)->u32 {
-        match a { 0=>self.cap_version, 4=>self.cap_geom, 8=>self.cap_res,
+        let val=match a { 0=>self.cap_version, 4=>self.cap_geom, 8=>self.cap_res,
             0x10=>self.hcc, 0x14=>self.db, 0x18=>self.rt,
             0x40=>self.cmd, 0x44=>self.status, 0x48=>self.pages,
-            _=>panic!("read outside the fixture register map: {a:#x}") }
+            _=>panic!("read outside the fixture register map: {a:#x}") };
+        self.spend_inside(Access::RegRead(a,val));
+        val
     }
 
     fn write_reg32(&mut self,a:u32,v:u32) {
@@ -171,6 +198,7 @@ impl Interface for Model {
             (0x2000,0) => self.doorbell(),
             _=>panic!("write outside the fixture: {a:#x} = {v:#x}"),
         }
+        self.spend_inside(Access::RegWrite(a,v));
     }
 
     fn write_reg64(&mut self,a:u32,v:u64) {
@@ -184,6 +212,7 @@ impl Interface for Model {
             _=>panic!("64-bit write outside the fixture: {a:#x} = {v:#x}"),
         }
         self.bus.push(Bus::W64(a,v));
+        self.spend_inside(Access::WideWrite(a,v));
     }
 
     fn dma_zero(&mut self,r:Dma) {
@@ -196,6 +225,8 @@ impl Interface for Model {
         assert_eq!(r,Dma::Events);
         assert_eq!(p%4,0);
         assert!(p<256);
+        self.bus.push(Bus::EventWord(p));
+        self.spend_inside(Access::EventRead(p));
         let p=usize::from(p);
         u32::from_le_bytes(self.buf[index(r)][p..p+4].try_into().unwrap())
     }
@@ -470,3 +501,129 @@ fn detects_a_resettable_already_halted_controller_without_using_dma_early() {
     assert_eq!(c.phase(),Phase::Running);
     assert_eq!(c.noop(&mut m,budget()).unwrap().command_trb,BASE);
 }
+
+#[test]
+fn positive_entry_poll_must_return_strictly_before_deadline() {
+    for spent in [19,20,21] {
+        let mut m=Model::new();
+        m.cmd=0;
+        m.status=1;
+        m.transition=None;
+        let mut c=probe(&mut m).unwrap();
+        m.in_callback=Some((Access::RegRead(0x44,1),spent));
+        let result=c.reset_and_run(&mut m,budget());
+        assert_eq!(m.in_callback,None);
+        if spent<20 {
+            assert_eq!(result,Ok(()));
+            assert_eq!(c.phase(),Phase::Running);
+        } else {
+            assert_eq!(result,Err(Error::Timeout(Stage::ReadyAtEntry)));
+            assert_eq!(m.hw_ticks,0,"clock changed inside a successful read, never via relax");
+            assert!(m.reg_trace().is_empty());
+            assert!(!c.has_programmed_dma());
+            assert_eq!(c.phase(),Phase::Failed);
+        }
+    }
+}
+
+#[test]
+fn completion_payload_read_crossing_deadline_cannot_advance_erdp() {
+    for (delta,expected) in [
+        (19,None),
+        (20,Some(Error::Timeout(Stage::NoOp))),
+        (21,Some(Error::Timeout(Stage::NoOp))),
+        (-1,Some(Error::ClockWentBack(Stage::NoOp))),
+    ] {
+        let (mut m,mut c)=running();
+        let ticks=m.hw_ticks;
+        m.in_callback=Some((Access::EventRead(8),delta));
+        let result=c.noop(&mut m,budget());
+        assert_eq!(m.in_callback,None);
+        assert_eq!(m.hw_ticks,ticks,"no idle ticks in the interval");
+        assert_eq!(m.command_count,1);
+        assert_eq!(result.err(),expected);
+        if expected.is_some() {
+            assert_eq!(m.reg_trace().last(),Some(&Bus::W32(0x2000,0)));
+            assert_eq!(c.phase(),Phase::Failed);
+            assert!(c.has_programmed_dma());
+            assert_eq!(c.noop(&mut m,budget()),Err(Error::WrongPhase));
+        } else {
+            assert_eq!(m.reg_trace().last(),Some(&Bus::W64(0x1038,EVENT_BASE+0x18)));
+            assert_eq!(c.phase(),Phase::Running);
+        }
+    }
+}
+
+#[test]
+fn slow_retirement_issue_may_be_posted_but_must_not_report_success() {
+    let (mut m,mut c)=running();
+    let ack=EVENT_BASE+0x18;
+    m.in_callback=Some((Access::WideWrite(0x1038,ack),20));
+    assert_eq!(c.noop(&mut m,budget()),Err(Error::Timeout(Stage::NoOp)));
+    assert_eq!(m.in_callback,None);
+    assert_eq!(m.reg_trace().last(),Some(&Bus::W64(0x1038,ack)));
+    assert_eq!(c.phase(),Phase::Failed);
+    assert!(c.has_programmed_dma());
+}
+
+#[test]
+fn noop_preflight_and_submission_are_inside_the_timer() {
+    let (mut m,mut c)=running();
+    let before=m.reg_trace();
+    m.in_callback=Some((Access::RegRead(0x44,0),20));
+    assert_eq!(c.noop(&mut m,budget()),Err(Error::Timeout(Stage::NoOp)));
+    assert_eq!(m.in_callback,None);
+    assert_eq!(m.reg_trace(),before);
+    assert_eq!(m.command_count,0);
+    assert!(m.buf[0].iter().all(|&b|b==0));
+}
+
+#[test]
+fn positive_stop_poll_at_its_deadline_does_not_publish_halted() {
+    for spent in [17,18,19] {
+        let (mut m,mut c)=running();
+        let ticks=m.hw_ticks;
+        // The modeled stop is visible after two relaxes; the successful
+        // USBSTS read itself can run past the exclusive StopHalt bound.
+        m.in_callback=Some((Access::RegRead(0x44,1),spent));
+        let result=c.observe_halt(&mut m,budget());
+        assert_eq!(m.in_callback,None);
+        assert_eq!(m.hw_ticks,ticks+2);
+        assert_eq!(m.status&1,1);
+        if spent<18 {
+            assert_eq!(result,Ok(()));
+            assert_eq!(c.phase(),Phase::ObservedHalted);
+        } else {
+            assert_eq!(result,Err(Error::Timeout(Stage::StopHalt)));
+            assert_eq!(c.phase(),Phase::Failed);
+            assert!(c.has_programmed_dma());
+        }
+    }
+}
+
+#[test]
+fn acquire_must_follow_cycle_and_precede_every_payload_word() {
+    let (mut m,mut c)=running();
+    let start=m.bus.len();
+    c.noop(&mut m,budget()).unwrap();
+    let reads: Vec<_>=m.bus[start..].iter().copied()
+        .filter(|e|matches!(e,Bus::EventWord(..)|Bus::Acquire)).collect();
+    assert_eq!(reads,[
+        Bus::EventWord(12),Bus::Acquire,Bus::EventWord(0),Bus::EventWord(4),
+        Bus::EventWord(8),Bus::EventWord(28),
+    ]);
+}
+
+#[test]
+fn distinct_high_completion_pointer_with_equal_low_half_is_rejected() {
+    let (mut m,mut c)=running();
+    m.reply=Reply::OtherHighPointer;
+    assert_eq!(c.noop(&mut m,budget()),Err(Error::CompletionMismatch));
+    assert_eq!(m.buf[1][..4],COMPLETION_ONE[..4]);
+    assert_ne!(m.buf[1][4..8],COMPLETION_ONE[4..8]);
+    assert_eq!(m.buf[1][8..16],COMPLETION_ONE[8..16]);
+    assert_eq!(c.phase(),Phase::Failed);
+}
+
+#[path = "total_budget/mod.rs"]
+mod total_budget_cases;
