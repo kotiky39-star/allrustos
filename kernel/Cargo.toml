@@ -22,6 +22,8 @@ wp87-rollback = ["wp87-witness"]
 # Отдельные образы отрицательного контроля; обычная матрица их не использует.
 wp87-edge-wide = ["wp87-witness"]
 wp87-edge-late = ["wp87-witness"]
+# Dormant, console-only batch admission; no transport refs.
+wp132-console-batch = []
 
 [dependencies]
 abi = { path = "../abi" }

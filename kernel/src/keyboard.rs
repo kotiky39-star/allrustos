@@ -41,14 +41,14 @@ struct Queue {
     events: [KeyEvent; QUEUE_CAPACITY],
     head: usize,
     len: usize,
+    #[cfg(feature = "wp132-console-batch")] ingress: console_batch::Ingress<QUEUE_CAPACITY>,
 }
-
 impl Queue {
     fn push(&mut self, event: KeyEvent) -> bool {
         if self.len == QUEUE_CAPACITY {
             return false;
         }
-        self.events[(self.head + self.len) % QUEUE_CAPACITY] = event;
+        self.events[(self.head + self.len) % QUEUE_CAPACITY] = event; #[cfg(feature = "wp132-console-batch")] { self.ingress.clear_slot((self.head + self.len) % QUEUE_CAPACITY); }
         self.len += 1;
         true
     }
@@ -57,7 +57,7 @@ impl Queue {
         if self.len == 0 {
             return None;
         }
-        let event = self.events[self.head];
+        let event = self.events[self.head]; #[cfg(feature = "wp132-console-batch")] { self.ingress.clear_slot(self.head); }
         self.head = (self.head + 1) % QUEUE_CAPACITY;
         self.len -= 1;
         Some(event)
@@ -74,7 +74,7 @@ static KEYBOARD: SpinLock<Keyboard> = SpinLock::new(
     "keyboard",
     Keyboard {
         decoder: Decoder::new(),
-        queue: Queue { events: [EMPTY_EVENT; QUEUE_CAPACITY], head: 0, len: 0 },
+        queue: Queue { events: [EMPTY_EVENT; QUEUE_CAPACITY], head: 0, len: 0, #[cfg(feature = "wp132-console-batch")] ingress: console_batch::Ingress::new() },
         serial: SerialDecoder::new(),
     },
 );
@@ -277,4 +277,20 @@ pub fn read_key() -> KeyEvent {
 /// Счётчики: скан-коды, события, потерянные события.
 pub fn stats() -> (u64, u64, u64) {
     (SCANCODES.load(Ordering::Relaxed), EVENTS.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed))
+}
+
+#[cfg(feature = "wp132-console-batch")]
+#[allow(dead_code, reason = "dormant console-only helper; no admitted transport caller")]
+mod console_batch;
+
+/// Fixed shell/TTY queue, intentionally not the legacy deliver/router. No
+/// window, foreground signal, scheduler, input sampling or wake call here.
+#[cfg(feature = "wp132-console-batch")]
+#[allow(dead_code, reason = "no native producer is admitted by this opt-in")]
+fn try_console_key_batch(
+    batch: console_batch::Prepared<'_>,
+) -> Result<usize, console_batch::Refusal> {
+    let mut keyboard = KEYBOARD.lock();
+    let Queue { events, head, len, ingress } = &mut keyboard.queue;
+    ingress.accept(events, *head, len, batch)
 }
