@@ -119,6 +119,22 @@ kernel:
 		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE)),--features "$(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE))")
 	$(call check_soft_float,$(KERNEL_ELF))
 
+# Only this opt-in feature stages the byte-pinned payloads before kernel build.
+WP116_COMMA := ,
+ifneq ($(filter wp116-boot-elf-pair wp116-statusd-restart,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
+kernel: wp116-boot-elf-inputs
+endif
+
+.PHONY: wp116-boot-elf-inputs
+wp116-boot-elf-inputs:
+	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin init
+	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin statusd --features wp116-statusd-protocol
+	@mkdir -p build/wp116-boot-elf-pair
+	cp $(USER_DIR)/init build/wp116-boot-elf-pair/init.elf.tmp
+	cp $(USER_DIR)/statusd build/wp116-boot-elf-pair/statusd.elf.tmp
+	mv build/wp116-boot-elf-pair/init.elf.tmp build/wp116-boot-elf-pair/init.elf
+	mv build/wp116-boot-elf-pair/statusd.elf.tmp build/wp116-boot-elf-pair/statusd.elf
+
 stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
 
@@ -206,6 +222,7 @@ unit: $(SO_LIBS)
 	rustc --edition=2024 --test -D warnings tools/wp116_gui_reaper_test.rs -o build/wp116-gui-reaper-test
 	build/wp116-gui-reaper-test
 	python3 -B tools/test_wp116_gui_smoke.py
+	$(MAKE) --no-print-directory unit-wp116-status
 	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
 	build/wp86-lapic-test
 	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
@@ -220,6 +237,16 @@ unit: $(SO_LIBS)
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
 	build/wp166-preview-test
 	python3 -B tools/test_demo.py
+
+.PHONY: unit-wp116-status
+unit-wp116-status:
+	@mkdir -p build/wp116-status-host
+	rustc --edition=2024 -D warnings --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/wp116-status-host/libabi.rlib
+	rustc --edition=2024 -D warnings --crate-type=rlib --crate-name qah_status_v1 userland/services/status-v1/status_v1.rs -o build/wp116-status-host/libqah_status_v1.rlib
+	rustc --edition=2024 --test -D warnings --extern qah_status_v1=build/wp116-status-host/libqah_status_v1.rlib tools/wp116_statusd_protocol_test.rs -o build/wp116-status-host/protocol
+	build/wp116-status-host/protocol --test-threads=1
+	rustc --edition=2024 --test -D warnings --cfg 'feature="wp116-statusd-restart"' --extern abi=build/wp116-status-host/libabi.rlib --extern qah_status_v1=build/wp116-status-host/libqah_status_v1.rlib tools/wp116_status_restart_host.rs -o build/wp116-status-host/restart
+	build/wp116-status-host/restart --test-threads=1
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:

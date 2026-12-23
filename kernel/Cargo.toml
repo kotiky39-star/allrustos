@@ -15,10 +15,14 @@ bench = false
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
+# Qualification only: the production kernel renderer remains the fallback.
+wp116-boot-elf-pair = []
+wp116-statusd-restart = ["wp116-boot-elf-pair", "dep:qah-status-v1"]
 
 [dependencies]
 abi = { path = "../abi" }
 fat = { path = "../fat" }
+qah-status-v1 = { path = "../userland/services/status-v1", optional = true }
 
 [lints]
 workspace = true

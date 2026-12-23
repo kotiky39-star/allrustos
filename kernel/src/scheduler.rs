@@ -177,6 +177,10 @@ pub struct TaskInfo {
 }
 
 mod gui_reaper;
+#[cfg(feature = "wp116-statusd-restart")]
+mod live_status;
+#[cfg(feature = "wp116-statusd-restart")]
+mod status_role;
 use gui_reaper::{Birth, GuiReaper, Refusal};
 
 struct Scheduler {
@@ -185,6 +189,8 @@ struct Scheduler {
     next_pid: Pid,
     foreground: Pid,
     gui_reaper: GuiReaper,
+    #[cfg(feature = "wp116-statusd-restart")]
+    status_lane: status_role::Gate<live_status::Peers>,
 }
 
 impl Scheduler {
@@ -493,7 +499,10 @@ pub fn init() {
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
     *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1,
-        idle_count: 1, foreground: 0, gui_reaper: GuiReaper::default() });
+        idle_count: 1, foreground: 0, gui_reaper: GuiReaper::default(),
+        #[cfg(feature = "wp116-statusd-restart")]
+        status_lane: status_role::Gate::new(crate::time::HZ),
+    });
     percpu::current().current_pid.store(IDLE_PID, Ordering::Relaxed);
     percpu::current().idle_pid.store(IDLE_PID, Ordering::Relaxed);
 }
@@ -559,7 +568,15 @@ pub fn is_running() -> bool {
     SCHED.lock().is_some()
 }
 
-fn insert_task(mut task: Task, foreground: bool, birth: Birth) -> Result<Pid, i64> {
+fn insert_task(task: Task, foreground: bool, birth: Birth) -> Result<Pid, i64> {
+    insert_task_inner(task, foreground, birth,
+        #[cfg(feature = "wp116-statusd-restart")]
+        None)
+}
+
+fn insert_task_inner(mut task: Task, foreground: bool, birth: Birth,
+    #[cfg(feature = "wp116-statusd-restart")] status: Option<live_status::Launch>,
+) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
     // Resolve the desktop owner under the same lock used for ready and exit.
@@ -582,8 +599,27 @@ fn insert_task(mut task: Task, foreground: bool, birth: Birth) -> Result<Pid, i6
     let home = task.home_cpu;
     let affinity = task.affinity;
     if home as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
+    // Publish before the worker becomes runnable, against the same live
+    // owner and exact reservation that admitted ELF preparation.
+    #[cfg(feature = "wp116-statusd-restart")]
+    if let Some(launch) = status {
+        if birth != Birth::Inherit || task.parent != launch.ticket.owner.pid
+            || !live_status::owner_live(sched, task.parent)
+        {
+            drop(guard);
+            drop(launch);
+            return Err(ECHILD);
+        }
+        if let Err(peers) = sched.status_lane.publish(launch.ticket, pid, launch.peers) {
+            drop(guard);
+            drop(peers);
+            return Err(ECHILD);
+        }
+    }
     sched.tasks.insert(pid, Box::new(task));
     sched.gui_reaper.publish(birth, pid);
+    #[cfg(feature = "wp116-statusd-restart")]
+    if birth == Birth::Init { sched.status_lane.register(pid, crate::time::ticks()); }
     if foreground {
         sched.foreground = pid;
     }
@@ -689,13 +725,17 @@ pub(crate) fn spawn_desktop(spec: UserTaskSpec) -> Result<Pid, i64> {
 }
 
 fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, birth: Birth) -> Result<Pid, i64> {
+    insert_task(make_user_task(spec)?, foreground, birth)
+}
+
+fn make_user_task(spec: UserTaskSpec) -> Result<Task, i64> {
     let stack = KernelStack::new().ok_or(ENOMEM)?;
     let top = stack.top();
     let frame_addr = top - size_of::<TrapFrame>() as u64;
     // SAFETY: кадр помещается в вершину только что выделенного стека; выравнивание 16.
     unsafe { core::ptr::write(frame_addr as *mut TrapFrame, spec.frame) };
     let context = build_initial_context(frame_addr, idt::trap_exit_address(), 0, 0);
-    insert_task(Task {
+    Ok(Task {
         pid: 0,
         parent: spec.parent,
         name: spec.name,
@@ -728,7 +768,7 @@ fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, birth: Birth) -> Resul
         rss_peak: 0,
         mem_limit: DEFAULT_MEM_LIMIT_PAGES,
         slice: TIME_SLICE,
-    }, foreground, birth)
+    })
 }
 
 /// Пустой AP не ждёт в общей очереди ради попытки забрать чужую задачу.
@@ -1180,6 +1220,10 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
     let mut guard = SCHED.lock();
     let Some(sched) = guard.as_mut() else { return Reap::NoChildren };
     let parent = percpu::current().current_pid.load(Ordering::Relaxed);
+    #[cfg(feature = "wp116-statusd-restart")]
+    if block && filter.is_none() && live_status::owner_live(sched, parent) {
+        sched.status_lane.owner_wait(parent);
+    }
     let matches = |t: &Task| t.parent == parent && t.pid != parent && filter.is_none_or(|p| p == t.pid);
     let zombie = sched
         .tasks
@@ -1189,6 +1233,8 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
     if let Some(pid) = zombie {
         let task = sched.tasks.remove(&pid).expect("zombie vanished");
         let TaskState::Zombie(code) = task.state else { unreachable!() };
+        #[cfg(feature = "wp116-statusd-restart")]
+        sched.status_lane.reaped(parent, pid, crate::time::ticks());
         return Reap::Done(pid, code, task);
     }
     if !sched.tasks.values().any(|t| matches(t))
@@ -1209,10 +1255,14 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
 /// и будит родителя. После вызова задача больше не выбирается планировщиком.
 pub fn mark_current_zombie(code: i32, new_parent: Pid) {
     let mut to_wake = Vec::new();
+    #[cfg(feature = "wp116-statusd-restart")]
+    let status_retired;
     {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else { return };
         let current = percpu::current().current_pid.load(Ordering::Relaxed);
+        #[cfg(feature = "wp116-statusd-restart")]
+        { status_retired = live_status::detach(sched, current); }
         let parent = {
             let task = sched.tasks.get_mut(&current).expect("current task vanished");
             task.state = TaskState::Zombie(code);
@@ -1235,6 +1285,8 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
             sched.foreground = 0;
         }
     }
+    #[cfg(feature = "wp116-statusd-restart")]
+    drop(status_retired);
     for p in to_wake {
         wake_task(p, TaskState::BlockedWait);
     }
@@ -1398,3 +1450,25 @@ impl Task {
         (self.space.take(), core::mem::replace(&mut self.files, FileTable::empty()))
     }
 }
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn start_bound_statusd(
+    build: impl FnOnce(Pid, FileTable) -> Result<UserTaskSpec, i64>,
+) -> Result<Option<Pid>, i64> {
+    let Some(ticket) = live_status::reserve() else { return Ok(None) };
+    let result = live_status::make_launch(ticket).and_then(|(files, launch)| {
+        let task = make_user_task(build(ticket.owner.pid, files)?)?;
+        insert_task_inner(task, false, Birth::Inherit, Some(launch))
+    });
+    if result.is_err() { live_status::abort(ticket); }
+    result.map(Some)
+}
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn statusd_restricted() -> bool { live_status::restricted() }
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn statusd_revoke_exec() { live_status::revoke_exec(); }
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn statusd_mirror(packet: crate::status_service_wire::Packet) { live_status::mirror(packet); }

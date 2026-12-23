@@ -26,6 +26,12 @@ SECTIONS
         __text_end = .;
     } :text
 
+    .rodata.wp116_boot_pair : ALIGN(4K)
+    {
+        KEEP(*(.rodata.wp116_boot_init_elf .rodata.wp116_boot_statusd_elf))
+        . = ALIGN(4K);
+    } :rodata
+
     .rodata : ALIGN(4K)
     {
         __rodata_start = .;

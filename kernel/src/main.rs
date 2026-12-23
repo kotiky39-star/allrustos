@@ -48,6 +48,8 @@ mod signal;
 mod smp;
 mod sysinfo;
 mod status;
+#[cfg(feature = "wp116-statusd-restart")]
+mod status_service_wire;
 mod sync;
 mod syscall;
 mod time;
@@ -321,7 +323,13 @@ deskicons::start();
     }
 
     match process::start_gui_init() {
-        Ok(pid) => log_ok!("WP11.6 GUI init registered pid {}", pid),
+        Ok(pid) => {
+            log_ok!("WP11.6 GUI init registered pid {}", pid);
+            #[cfg(feature = "wp116-statusd-restart")]
+            if let Err(e) = process::start_statusd_supervisor() {
+                log_warn!("WP11.6 status worker supervisor unavailable: {}", abi::sys::errno::describe(e));
+            }
+        }
         Err(e) => log_warn!("WP11.6 GUI init unavailable: {}; desktop app launches disabled", abi::sys::errno::describe(e)),
     }
 

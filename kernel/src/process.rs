@@ -205,6 +205,7 @@ pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable
 
 /// Boot installs a real shell first, so even an init failure leaves a
 /// known adopter for the desktop tasks it already owns.
+#[cfg(not(feature = "wp116-boot-elf-pair"))]
 pub(crate) fn start_gui_init() -> Result<Pid, i64> {
     let args = [String::from("init"), String::from("--desktop-reaper")];
     let mut spec = prepare_task("/bin/init.elf", &args, "/", FileTable::new_std())?;
@@ -247,6 +248,8 @@ pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd
 /// (тот же `Arc<AddressSpace>`, общие таблицы страниц). Возвращает PID потомку,
 /// 0 — клону.
 pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
+    #[cfg(feature = "wp116-statusd-restart")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (files, cwd, env, name, vmas, libs, space) = scheduler::with_current(|t| {
         (
             t.files.clone(),
@@ -279,6 +282,8 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
 
 /// fork: потомок получает полную копию памяти, дескрипторов и кадр с rax = 0.
 pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
+    #[cfg(feature = "wp116-statusd-restart")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (parent_space, files, cwd, env, name, vmas, libs) = scheduler::with_current(|t| {
         (
             t.space.as_ref().cloned(),
@@ -322,10 +327,14 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
 
 /// exec: заменяет образ текущего процесса. При успехе `frame` описывает новую программу.
 pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i64> {
+    #[cfg(feature = "wp116-statusd-restart")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (space, new_frame) = prepare_image(path, args)?;
     let pages = scheduler::with_current(|t| t.vmas.file_pages(0, u64::MAX, false));
     crate::vfs::mapped::flush(&pages, false)?;
     drop(pages);
+    #[cfg(feature = "wp116-statusd-restart")]
+    scheduler::statusd_revoke_exec();
     let new_cr3 = space.pml4();
     let irq = cpu::irq_save();
     let (old, old_vmas, old_libs) = scheduler::with_current(|t| {
@@ -614,3 +623,10 @@ pub fn interrupt_foreground() -> bool {
         false
     }
 }
+
+#[cfg(feature = "wp116-boot-elf-pair")]
+mod wp116_boot_pair;
+#[cfg(feature = "wp116-boot-elf-pair")]
+pub(crate) use wp116_boot_pair::start_gui_init;
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) use wp116_boot_pair::start_statusd_supervisor;

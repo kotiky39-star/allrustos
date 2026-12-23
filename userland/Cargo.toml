@@ -39,8 +39,12 @@ name = "guidemo"
 test = false
 bench = false
 
+[features]
+wp116-statusd-protocol = ["dep:qah-status-v1"]
+
 [dependencies]
 abi = { path = "../abi" }
+qah-status-v1 = { path = "services/status-v1", optional = true }
 
 [[bin]]
 name = "eventdemo"
@@ -94,3 +98,10 @@ bench = false
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "statusd"
+path = "services/statusd.rs"
+test = false
+bench = false
+required-features = ["wp116-statusd-protocol"]
