@@ -47,12 +47,12 @@ fn name_str(i: usize) -> &'static str {
 }
 // SAFETY: один поток; вызывается с i < count() <= MAXE, ISDIR — статический массив [bool; MAXE].
 fn is_dir(i: usize) -> bool { unsafe { *core::ptr::addr_of!(ISDIR[i]) } }
-fn load_dir() {
+fn load_dir() -> i64 {
     let mut buf = [0u8; 8192];
     let n = readdir(cwd_str(), &mut buf);
     // SAFETY: один поток; сброс счётников списка перед загрузкой, все три поля — Copy-статики.
     unsafe { *core::ptr::addr_of_mut!(COUNT) = 0; *core::ptr::addr_of_mut!(SEL_I) = 0; *core::ptr::addr_of_mut!(TOP) = 0; }
-    if n <= 0 { return; }
+    if n <= 0 { return n; }
     let mut c = 0usize;
     for line in buf[..n as usize].split(|b| *b == b'\n') {
         if line.len() < 3 || c >= MAXE { continue; }
@@ -75,6 +75,7 @@ fn load_dir() {
     }
     // SAFETY: один поток; c <= MAXE (ограничение цикла), COUNT — usize-статик этого процесса.
     unsafe { *core::ptr::addr_of_mut!(COUNT) = c; }
+    n
 }
 fn build_path(i: usize, out: &mut [u8]) -> usize {
     let cw = cwd_str().as_bytes(); let nm = name_str(i).as_bytes();
@@ -171,13 +172,46 @@ fn item_at(my: i32) -> Option<usize> {
     let i = top + ((my - TOP_Y as i32) as usize) / ROW;
     if i < count() { Some(i) } else { None }
 }
-fn main(_args: Args) -> i32 {
-    println!("files: opening /");
+fn valid_start_dir(path: &str) -> bool {
+    if path == "/" { return true; }
+    path.len() <= 255 && path.strip_prefix('/').is_some_and(|tail|
+        tail.split('/').all(|c| !c.is_empty() && c != "." && c != ".."
+            && !c.chars().any(|ch| ch.is_control() || matches!(ch, '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))))
+}
+
+fn show_start_failure(win: u64, message: &str) -> i32 {
+    let bg = userland::theme_color(0);
+    let fg = userland::theme_color(4);
+    window_fill(win, 0, 0, cw() as u32, chh() as u32, bg);
+    window_text(win, 10, 25, b"Cannot open requested folder", fg);
+    window_text(win, 10, 47, message.as_bytes(), fg);
+    loop {
+        let ev=get_event(win);
+        let kind=ev>>56;
+        if (ev as i64)<0 || kind==4 ||
+            (kind==5 && (ev>>8)&1!=0 && matches!(ev as u8, 27 | b'q' | b'Q')) { break; }
+        if kind==0 {sleep_ms(20);}
+    }
+    destroy_window(win);
+    1
+}
+
+fn main(args: Args) -> i32 {
+    let requested = args.get(1);
+    let start = requested.unwrap_or("/");
+    let valid = valid_start_dir(start);
+    if valid { println!("files: opening {}", start); }
+    else { println!("files: invalid initial directory"); }
     let id = create_window("files", 160, 80, 480, 420);
     if id < 0 { println!("files: {}", error_text(id)); return 1; }
     let win = id as u64;
-    set_cwd(b"/");
-    load_dir();
+    if !valid { return show_start_failure(win,"Use an absolute directory path"); }
+    set_cwd(start.as_bytes());
+    let read = load_dir();
+    if requested.is_some() && read < 0 {
+        println!("files: requested directory failed: {}", error_text(read));
+        return show_start_failure(win,error_text(read));
+    }
     redraw(win);
     println!("files: dbl-click open, Enter open, Backspace up, wheel scroll, Q/Esc quit");
     loop {

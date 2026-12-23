@@ -102,6 +102,13 @@ SO_LINK := $(RUST_LLD) -flavor gnu -shared --hash-style=sysv -z relro -z now
 # бэктрейсов ядра. Модуль с SSE/AVX-регистрами отвергается при сборке.
 MOD_DIR := build/modules
 MOD_NAMES := hello badimport lpfix
+# WP9.4 test modules exist only in the opt-in FAT. Ordinary images stay stock.
+WP94_HEAP := $(filter wp94-module-heap wp94-heap-witness,$(KERNEL_FEATURES))
+WP94_WITNESS := $(filter wp94-heap-witness,$(KERNEL_FEATURES))
+WP94_MODE := $(if $(WP94_WITNESS),witness,$(if $(WP94_HEAP),heap,off))
+ifneq ($(WP94_HEAP),)
+MOD_NAMES += wp94_leakcheck wp94_initfail
+endif
 MOD_KOS := $(addprefix $(MOD_DIR)/,$(addsuffix .ko,$(MOD_NAMES)))
 
 .PHONY: all build cargo kernel stub user tools image run run-nographic debug gdb test unit backup addr2line \
@@ -153,7 +160,14 @@ build/.volume-inventory-mode: volume-inventory-mode-check
 		printf '%s\n' "$(if $(VOLUME_FEATURE),on,off)" > $@.tmp && mv -- $@.tmp $@; \
 	fi
 
-$(IMG): build/.volume-inventory-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
+.PHONY: wp94-heap-mode-check
+build/.wp94-heap-mode: wp94-heap-mode-check
+	@mkdir -p build
+	@if [[ "$$(cat $@ 2>/dev/null)" != "$(WP94_MODE)" ]]; then \
+		printf '%s\n' "$(WP94_MODE)" > $@.tmp && mv -- $@.tmp $@; \
+	fi
+
+$(IMG): build/.volume-inventory-mode build/.wp94-heap-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
@@ -217,6 +231,7 @@ unit: $(SO_LIBS)
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
 	build/wp166-preview-test
 	python3 -B tools/test_demo.py
+	python3 -B tools/test_native_gui_smoke.py
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:
@@ -228,12 +243,22 @@ fuzz:
 	$(CARGO) test -p abi --test fuzz_net -- --nocapture
 	$(CARGO) test -p fat --test fuzz_fat -- --nocapture
 
-test: build check-ovmf unit safety
+# A single verbatim preparation recipe shared with the stock test entry.
+# Host-only target builds identical FAT contents but never invokes smoketest.
+define make_test_fat
 	@test -d build/root || { echo "build/root missing: run make build first"; exit 1; }
 	rm -f build/test.img
 	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/test.img build/root >/dev/null
 	$(MKIMAGE) put build/test.img tools/fixtures >/dev/null
+endef
+
+.PHONY: wp94-host-test-image
+wp94-host-test-image: build
+	$(make_test_fat)
+
+test: build check-ovmf unit safety
+	$(make_test_fat)
 	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)
 
 backup:

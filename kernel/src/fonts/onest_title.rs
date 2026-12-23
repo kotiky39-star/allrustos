@@ -58,12 +58,12 @@ const fn valid(bank: &[u8]) -> bool {
 }
 const _: () = assert!(valid(REGULAR) && valid(SEMIBOLD));
 
-/// Draw the longest complete prefix that fits. Account for side bearing and ink
-/// as well as pen advance; never paint half a character into a caption button.
-pub(crate) fn draw(surface: &mut Surface, x: usize, y: usize, max_width: usize,
-                   text: &str, rgb: u32, focused: bool) {
-    if surface.height().saturating_sub(y) < HEIGHT { return; }
-    let limit = max_width.min(surface.width().saturating_sub(x)).min((i32::MAX / 64 - 1024) as usize) as i32;
+/// Visit exactly the positioned, nonempty stencils used by the normal raster.
+/// Callers bound `max_width` to their actual drawable area. No allocation or
+/// changes to the embedded assets, advances, side bearings, or clipping.
+pub(crate) fn visit(max_width: usize, text: &str, focused: bool,
+                    mut glyph_at: impl FnMut(usize, usize, &'static [u8])) {
+    let limit = max_width.min((i32::MAX / 64 - 1024) as usize) as i32;
     if limit <= 0 { return; }
     let bank = if focused { SEMIBOLD } else { REGULAR };
     let mut chars = text.chars().peekable();
@@ -77,11 +77,18 @@ pub(crate) fn draw(surface: &mut Surface, x: usize, y: usize, max_width: usize,
         if at < 0 || at + g.width as i32 > limit || origin + (advanced + 32) / 64 > limit {
             break;
         }
-        if g.width != 0 {
-            surface.draw_title_coverage(x + at as usize, y, g.width, HEIGHT, g.mask, rgb);
-        }
+        if g.width != 0 { glyph_at(at as usize, g.width, g.mask); }
         pen = advanced;
     }
+}
+
+/// Draw the longest complete prefix that fits. Account for side bearing and ink
+/// as well as pen advance; never paint half a character into a caption button.
+pub(crate) fn draw(surface: &mut Surface, x: usize, y: usize, max_width: usize,
+                   text: &str, rgb: u32, focused: bool) {
+    if surface.height().saturating_sub(y) < HEIGHT { return; }
+    let limit=max_width.min(surface.width().saturating_sub(x));
+    visit(limit,text,focused,|at,w,mask|surface.draw_title_coverage(x+at,y,w,HEIGHT,mask,rgb));
 }
 
 /// Verify both bitmap payloads and Cyrillic/proportional lookup, separate from
