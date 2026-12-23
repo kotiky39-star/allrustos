@@ -13,6 +13,8 @@
 
 extern crate alloc;
 
+pub mod ordered_create;
+
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -97,8 +99,6 @@ impl FatError {
 
 /// Результат операций драйвера.
 pub type Result<T> = core::result::Result<T, FatError>;
-
-pub mod volume_inventory;
 
 /// Блочное устройство с 512-байтовыми секторами.
 pub trait BlockDevice {
@@ -537,26 +537,8 @@ fn split_parent(path: &str) -> Result<(String, String)> {
 impl<D: BlockDevice> FatFs<D> {
     /// Монтирует том: ищет BPB в секторе 0 или в первом FAT-разделе MBR.
     pub fn mount(mut dev: D) -> Result<Self> {
-        let mut first = [0u8; SECTOR_SIZE];
-        dev.read_sector(0, &mut first)?;
-        Self::mount_after_first(dev, first).map(|(fs, _)| fs)
-    }
-
-    /// Capture layout only from the same LBA0 that the ordinary mount reads.
-    /// No secondary-sector reads, recovery, or write policy are added here.
-    pub fn mount_with_inventory(
-        mut dev: D, device_blocks: Option<u64>,
-    ) -> Result<(Self, volume_inventory::Inventory)> {
-        let mut first = [0u8; SECTOR_SIZE];
-        dev.read_sector(0, &mut first)?;
-        let (fs, root_blocks) = Self::mount_after_first(dev, first)?;
-        let inventory = volume_inventory::Inventory::from_boot_sector(
-            &first, fs.fat_type, fs.part_start, u64::from(root_blocks), device_blocks,
-        );
-        Ok((fs, inventory))
-    }
-
-    fn mount_after_first(mut dev: D, mut sector: [u8; SECTOR_SIZE]) -> Result<(Self, u32)> {
+        let mut sector = [0u8; SECTOR_SIZE];
+        dev.read_sector(0, &mut sector)?;
         let mut part_start = 0u64;
         if !looks_like_vbr(&sector) {
             if sector[510] != 0x55 || sector[511] != 0xAA {
@@ -667,7 +649,7 @@ impl<D: BlockDevice> FatFs<D> {
                 }
             }
         }
-        Ok((fs, total))
+        Ok(fs)
     }
 
     /// Тип файловой системы.

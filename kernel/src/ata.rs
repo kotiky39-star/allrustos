@@ -272,9 +272,6 @@ pub struct AtaDisk {
 }
 
 impl AtaDisk {
-    #[cfg(feature = "volume-inventory")]
-    pub fn reported_lbas(self) -> u64 { sectors(usize::from(self.index)) }
-
     fn params(&self) -> (&'static Bus, bool, bool) {
         let i = usize::from(self.index);
         (bus_of(i), i % 2 == 1, FLAGS[i].load(Ordering::Acquire) & 0x02 != 0)

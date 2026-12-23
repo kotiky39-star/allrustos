@@ -1,4 +1,4 @@
-Welcome to QAH - a small x86_64 operating system written in Rust from scratch.
+Welcome to COS - a small x86_64 operating system written in Rust from scratch.
 
 Everything here is hand-written: the UEFI loader, the kernel, the drivers
 (framebuffer console, PS/2 keyboard, ATA PIO, FAT16/FAT32), the scheduler,

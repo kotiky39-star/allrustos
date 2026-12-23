@@ -415,10 +415,6 @@ pub fn flush() -> bool {
     io_cmd(st, OP_FLUSH, 0, &mut []).is_ok()
 }
 
-/// Cached namespace LBA count; no new admin or I/O request.
-#[cfg(feature = "volume-inventory")]
-pub fn reported_lbas() -> u64 { NVME.lock().as_ref().map_or(0, |st| st.capacity) }
-
 /// Дескриптор диска.
 pub fn disk() -> Option<NvmeDisk> {
     READY.load(Ordering::Relaxed).then_some(NvmeDisk)

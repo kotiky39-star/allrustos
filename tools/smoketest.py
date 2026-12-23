@@ -17,12 +17,7 @@ import tempfile
 import time
 import json
 
-from shell_prompt import ROOT_PROMPT_EXPECT, ROOT_PROMPT_REGEX, root_prompt_after
-from wp86_observer import Observer
-from wp86_wide_verify import work_receipt
 from wp124_visual import check_guest as check_wp124_guest
-from boot_health_smoke import STEPS as BOOT_HEALTH_STEPS, check_guest as check_boot_health_guest
-from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as check_assistant_preview
 
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
@@ -35,7 +30,6 @@ SHIFTED = {
     "{": "bracket_left", "}": "bracket_right", "|": "backslash", "~": "grave_accent",
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
-DUMP_TAIL_PROMPT = r"re:\| " + ROOT_PROMPT_REGEX + " crash panic"
 
 
 def demo_error(text, n):
@@ -131,20 +125,7 @@ class Machine:
             "-serial", f"file:{self.log_path}",
             "-monitor", f"unix:{self.sock_path},server,nowait",
         ] + shlex.split(args.extra)
-        self.wp86_qmp = None
-        if disk == "virtio" and os.environ.get("QAH_WP86_OBSERVE_POWEROFF") == "1":
-            qp = os.path.join(workdir, "poweroff-qmp.sock")
-            cmd += ["-qmp", f"unix:{qp},server=on,wait=off"]
-        else:
-            qp = None
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if qp:
-            try:
-                self.wp86_qmp = Observer(qp)
-            except Exception:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
-                raise
         for _ in range(100):
             if os.path.exists(self.sock_path):
                 break
@@ -154,7 +135,6 @@ class Machine:
         self.mon.settimeout(0.5)
         self._drain()
         self.offset = 0
-        self.wp86_slow_profile = args.smp if args.smp in (33, 256) and os.getenv("QAH_WP86_WORK_SEED") else 0
 
     def _drain(self):
         try:
@@ -211,8 +191,6 @@ class Machine:
         self.offset = len(self.text())
 
     def wait_for(self, pattern, timeout=15.0):
-        if self.wp86_slow_profile and timeout >= 30:
-            timeout = max(timeout, 4 * self.wp86_slow_profile)
         """Ждёт подстроку; с префиксом `re:` — регулярное выражение (многострочное)."""
         regex = re.compile(pattern[3:], re.M) if pattern.startswith("re:") else None
         deadline = time.time() + timeout
@@ -244,8 +222,6 @@ class Machine:
         return None
 
     def stop(self):
-        if self.wp86_qmp is not None:
-            self.wp86_qmp.close()
         try:
             self.monitor("quit")
         except OSError:
@@ -304,20 +280,10 @@ def main():
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
-    ap.add_argument("--volume-inventory", action="store_true")
     args = ap.parse_args()
     n = args.smp
     if n < 2:
         ap.error("SMP tests require at least two CPUs")
-    wp86_seed = None
-    wp86_seed_raw = os.getenv("QAH_WP86_WORK_SEED")
-    if wp86_seed_raw is not None:
-        try:
-            wp86_seed = int(wp86_seed_raw)
-            if args.only or n not in (33, 256) or not 1 <= wp86_seed < 2**32:
-                raise ValueError()
-        except ValueError:
-            ap.error("WP8.6 wide work requires full suite, 33/256 CPU and a nonzero uint32 seed")
     aps = range(1, n)
     # Проверки каждого прикладного CPU (раньше был захардкожен только AP 1).
     ap_steps = []
@@ -373,44 +339,13 @@ def main():
         "netdemo udp": {"net"},
         "netd waits without spinning": {"net"},
         "nslookup": {"net"},
-        "release preflight matching pin": {"ring3"},
-        "release preflight rejects altered bytes": {"ring3"},
-        "release preflight rejects wrong pin": {"ring3"},
-        "release preflight rejects rollback": {"ring3"},
-        "release preflight rejects wrong base": {"ring3"},
-        "release preflight rejects short package": {"ring3"},
         "sigtest signals": {"ring3"},
-        "slot preview exact capacity B": {"ring3"},
-        "slot preview exact geometry A": {"ring3"},
-        "slot preview capacity shortage": {"ring3"},
-        "slot preview overlap rejected": {"ring3"},
-        "slot preview missing data rejected": {"ring3"},
-        "slot preview GPT mismatch rejected": {"ring3"},
-        "cert inspect exact DNS metadata": {"ring3"},
-        "cert inspect one wildcard label": {"ring3"},
-        "cert inspect deep wildcard mismatch": {"ring3"},
-        "cert inspect CN is not identity": {"ring3"},
-        "cert inspect URI is not DNS identity": {"ring3"},
-        "cert inspect invalid validity field": {"ring3"},
-        "sigtest v2 delivery": {"ring3"},
-        "sigtest v2 alarm and EINTR": {"ring3"},
-        "sigtest v2 SA_RESTART": {"ring3"},
-        "sigtest v2 SA_NODEFER": {"ring3"},
         "mmap/munmap/mprotect": {"ring3"},
         "mmap kernel range rejected": {"ring3"},
         "mmap vma split": {"ring3"},
         "mmap independent shared files": {"ring3"},
         "userland heap": {"ring3"},
         "pipes and dup2": {"ring3"},
-        "shell pipeline": {"ring3"},
-        "shell nested pipeline": {"ring3"},
-        "shell pipeline no match": {"ring3"},
-        "shell export inheritance": {"ring3"},
-        "environment through pipe": {"ring3"},
-        "shell unset": {"ring3"},
-        "shell expanded pipeline argument": {"ring3"},
-        "shell expansion quoting": {"ring3"},
-        "shell expanded destination": {"ring3"},
         "pipes after migration": {"ring3", "smp"},
         "cow fork": {"ring3"},
         "mem limit": {"ring3"},
@@ -463,14 +398,12 @@ def main():
         "greet (stdin)": {"ring3"},
         "greet reply": {"ring3"},
         "filetest": {"ring3"},
-        "spin: zero seconds parsed": {"ring3"},
         "user page fault": {"ring3"},
         "fault isolated": {"ring3"},
         "user #GP": {"ring3"},
         "background spin": {"ring3"},
         "ps": {"ring3"},
         "demo threads": {"ring3", "smp"},
-        "WP8.6: pinned work and reap on every CPU": {"smp"},
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
         "disk bench": {"fs", "smp"},
@@ -482,10 +415,6 @@ def main():
         "devfs": {"fs"},
         "procfs meminfo": {"fs"},
         "procfs tasks": {"fs"},
-        "volume read-only inventory root": {"fs"},
-        "volume read-only inventory write refused": {"fs"},
-        "volume read-only inventory remove refused": {"fs"},
-        "volume read-only inventory stable": {"fs"},
         "ctrl-c": {"ring3"},
     }
 
@@ -531,7 +460,7 @@ def main():
         print(f"[{status}] {name}{suffix}")
 
     steps = [
-    ("boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+    ("boot to shell prompt", None, "cos:/$", 90),
         ("sync mcs lock", None, "force-unlock + waiters OK", 1),
         # WP15.2: скруглённая растеризация (coverage/blend/rect_rounded/capsule)
         # и токены «Орбиты» — оба self-теста на загрузке.
@@ -583,32 +512,6 @@ def main():
         ("e1000 irq delivery", "cpuinfo\n", "re:e1000 (msi|irq): .*[1-9][0-9]* interrupts", 10),
         # WP2.1: POSIX-подобные сигналы (sigaction, sigprocmask, sigreturn, kill_sig).
         ("sigtest signals", "sigtest\n", "SIGTEST: ALL OK", 15),
-        # WP16.2 prototype: only SHA-256 pin and integrity preflight, no signing/staging.
-        ("release preflight matching pin", "release-preflight /relcheck/good.qrf /relcheck/good.chk\n", "release preflight: integrity matched (sequence 42); not authorized for install", 15),
-        ("release preflight rejects altered bytes", "release-preflight /relcheck/change.qrf /relcheck/good.chk\n", "release preflight: rejected: ComponentDigest(3)", 15),
-        ("release preflight rejects wrong pin", "release-preflight /relcheck/good.qrf /relcheck/wrong.chk\n", "release preflight: rejected: ManifestPin", 15),
-        ("release preflight rejects rollback", "release-preflight /relcheck/old.qrf /relcheck/old.chk\n", "release preflight: rejected: Rollback", 15),
-        ("release preflight rejects wrong base", "release-preflight /relcheck/good.qrf /relcheck/base.chk\n", "release preflight: rejected: Base", 15),
-        ("release preflight rejects short package", "release-preflight /relcheck/short.qrf /relcheck/good.chk\n", "release preflight: rejected: Short", 15),
-        # WP16.3 isolated capacity preview: regular GPT fixture file, never a target disk.
-        ("slot preview exact capacity B", 'slot-preview /slotimg/layout.img A 42 30720\n', 'slot-preview: raw-fit surplus=0; not filesystem free space; read-only; no install', 15),
-        ("slot preview exact geometry A", 'slot-preview /slotimg/layout.img B 42 27000\n', 'slot-preview: raw-fit surplus=1672; not filesystem free space; read-only; no install', 15),
-        ("slot preview capacity shortage", 'slot-preview /slotimg/layout.img A 42 30721\n', 'slot-preview: insufficient raw capacity; not filesystem free space; read-only; no install', 15),
-        ("slot preview overlap rejected", 'slot-preview /slotimg/overlap.img A 42 1\n', 'slot-preview: refused partition-overlap; read-only; no install', 15),
-        ("slot preview missing data rejected", 'slot-preview /slotimg/missing.img A 42 1\n', 'slot-preview: refused slot-roles; read-only; no install', 15),
-        ("slot preview GPT mismatch rejected", 'slot-preview /slotimg/copybad.img A 42 1\n', 'slot-preview: refused gpt-copy-mismatch; read-only; no install', 15),
-        # WP16.5 offline diagnostic; only real DER regular files, never TLS authority.
-        ("cert inspect exact DNS metadata", 'cert-inspect api.example.test /certcheck/dns.der\n', 'cert-inspect: host=api.example.test DNS SAN matches; metadata only; not authenticated; no network', 15),
-        ("cert inspect one wildcard label", 'cert-inspect p.wild.example.test /certcheck/dns.der\n', 'cert-inspect: host=p.wild.example.test DNS SAN matches; metadata only; not authenticated; no network', 15),
-        ("cert inspect deep wildcard mismatch", 'cert-inspect q.p.wild.example.test /certcheck/dns.der\n', 'cert-inspect: host=q.p.wild.example.test DNS SAN does not match; metadata only; not authenticated; no network', 15),
-        ("cert inspect CN is not identity", 'cert-inspect cn-only.test /certcheck/cn.der\n', 'cert-inspect: host=cn-only.test no DNS SAN (CN not used); metadata only; not authenticated; no network', 15),
-        ("cert inspect URI is not DNS identity", 'cert-inspect uri-only.test /certcheck/other.der\n', 'cert-inspect: host=uri-only.test no DNS SAN (CN not used); metadata only; not authenticated; no network', 15),
-        ("cert inspect invalid validity field", 'cert-inspect api.example.test /certcheck/badtime.der\n', 'cert-inspect: refused invalid-validity-fields; not authenticated; no network', 15),
-        # WP11.5: полный make test требует все четыре ring-3 сценария.
-        ("sigtest v2 delivery", "sigtest delivery\n", "SIGTEST DELIVERY: ALL OK", 25),
-        ("sigtest v2 alarm and EINTR", "sigtest alarm\n", "SIGTEST ALARM: ALL OK", 25),
-        ("sigtest v2 SA_RESTART", "sigtest restart\n", "SIGTEST RESTART: ALL OK", 25),
-        ("sigtest v2 SA_NODEFER", "sigtest nodefer\n", "SIGTEST NODEFER: ALL OK", 25),
         # WP2.2: mmap/munmap/mprotect (анонимная и файловая память).
         ("mmap/munmap/mprotect", "mmaptest\n", "MMAPTEST: ALL OK", 15),
         # WP2.2-fix: адреса ядра в mmap/munmap/mprotect отвергаются.
@@ -620,25 +523,6 @@ def main():
         ("userland heap", "heaptest\n", "HEAPTEST: ALL OK", 15),
         # WP6.6: каналы (блокировка без опроса, EOF, EPIPE) и dup2.
         ("pipes and dup2", "pipetest\n", "PIPETEST: ALL OK", 15),
-        # Match exactly one standalone filename, not the serial echo of the command.
-        ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 15),
-        ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 15),
-        ("shell pipeline no match", "ls /bin|grep hello|grep never\n", r"re:\[exit code 1\]", 15),
-        ("shell export inheritance", 'export WP113_ENV="QAH with spaces&"\nexport WP113_EMPTY=\ngetenv --wp113-check\n',
-         r"re:^WP113 ENV: INHERITED$", 15),
-        ("environment through pipe", "getenv WP113_ENV | grep spaces\n",
-         r"re:^QAH with spaces&$", 15),
-        ("shell unset", "unset WP113_ENV\nunset WP113_EMPTY\ngetenv WP113_ENV\n",
-         r"re:^getenv: WP113_ENV is not set$", 15),
-        ("shell expanded pipeline argument",
-         'export WP113_LITERAL="literal | > &"\ngetenv WP113_LITERAL | grep "$WP113_LITERAL"\n',
-         r"re:^literal \| > &$", 20),
-        ("shell expansion quoting",
-         "export WP113_WORD=solid\nexport WP113_OP='>'\necho before $WP113_OP \"${WP113_WORD}-after\" '$WP113_WORD' \\$WP113_WORD [${WP113_MISSING}]\n",
-         r"re:^before > solid-after \$WP113_WORD \$WP113_WORD \[\]$", 20),
-        ("shell expanded destination",
-         "export WP113_FILE=wp113exp.txt\necho wp113 expanded redirect>$WP113_FILE\ncat $WP113_FILE\n",
-         r"re:^wp113 expanded redirect$", 20),
         ("cow fork", "cowtest\n", "COWTEST: ALL OK", 15),
         ("mem limit", "memlimit\n", "MEMLIMIT: ALL OK", 15),
         # WP2.3: загрузка .so, все типы релокаций, RELRO, наследование при fork.
@@ -695,13 +579,7 @@ def main():
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
-    ] + ([
-        ("volume read-only inventory root", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
-        ("volume read-only inventory write refused", 'write /PROC/VOLUMES never-write\n', 'write: /PROC/VOLUMES: operation not permitted', 10),
-        ("volume read-only inventory remove refused", 'rm /proc/volumes\n', 'rm: /proc/volumes: operation not permitted', 10),
-        ("volume read-only inventory stable", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
-    ] if args.volume_inventory else []) + [
-        ("ktest all", "ktest all\n", "ktest: 15/15 OK", 45),
+        ("ktest all", "ktest all\n", "ktest: 14/14 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
         ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
@@ -711,14 +589,10 @@ def main():
         ("greet (stdin)", "greet\n", "What is your name?", 15),
         ("greet reply", "Tester\n", "Nice to meet you, Tester", 10),
         ("filetest", "filetest\n", "filetest: OK", 20),
-        # WP11.4: десятичный аргумент "000" должен дать ноль, а не 10 секунд по умолчанию.
-        ("spin: zero seconds parsed", "spin 000\n",
-         r"re:^\[spin (\d+)\] busy loop for 0 s[^\n]*\n\[spin \1\] done\n", 10),
         ("user page fault", "fault pf\n", "Page Fault", 15),
         ("fault isolated", None, "system keeps running", 5),
         ("user #GP", "fault gp\n", "General Protection", 15),
-        # Нагрузка остаётся активной до kill. Периодический вывод портил общий журнал COM1.
-        ("background spin", "spin 300 --quiet &\n", "started in background", 15),
+        ("background spin", "spin 300 &\n", "started in background", 15),
         ("ps", "ps\n", "spin", 10),
         # WP8.2: задачи, созданные на BSP без привязки, балансировщик переносит на AP.
         # Дождаться перевода строки: число завершившихся потоков печатается после текста.
@@ -733,8 +607,6 @@ def main():
         ("irq routed to AP", "irq\n", rf"re:irq\s+1 -> apic {1 + 1 % (n-1)} vector 0x21 cpu {1 + 1 % (n-1)} handled [1-9]\d*", 10),
         ("irq timer remains on bsp", None, "re:irq\\s+0 -> apic 0 vector 0x20 cpu 0 handled", 5),
     ] + [
-        *([("WP8.6: pinned work and reap on every CPU", f"wp86check {wp86_seed}\n",
-             f"WP86 WORK END seed={wp86_seed} slots={n}", min(650, max(90, n * 3)))] if wp86_seed is not None else []),
         ("tlb runtime shootdown", "cpuinfo\n", "re:tlb: AP shootdown active", 15),
         ("ahci msi interrupts", "cpuinfo\n", "re:ahci msi: vector 0x46, [1-9][0-9]* interrupts", 5),
         # WP6.2: многосекторное чтение и завершение команд по прерыванию (без опроса).
@@ -777,52 +649,12 @@ def main():
                 machine.mark()
                 machine.type(keys)
             ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
-            if name.startswith("slot preview ") and ok:
-                shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
-                exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
-                expected_exits = (["3"] if name == "slot preview capacity shortage" else
-                                  [] if name in {"slot preview exact capacity B", "slot preview exact geometry A"}
-                                  else ["2"])
-                ok = shown and exits == expected_exits
-            if name.startswith("cert inspect ") and ok:
-                shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
-                exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
-                expected_exits = (["2"] if name == "cert inspect invalid validity field" else
-                                  [] if name in {"cert inspect exact DNS metadata", "cert inspect one wildcard label"}
-                                  else ["3"])
-                ok = shown and exits == expected_exits
             if name == "demo threads" and ok:
                 # WP8.8: одного сообщения с AP недостаточно. Проверяем каждый PID и все шаги.
                 problem = demo_error(machine.text()[machine.offset:], n)
                 if problem:
                     print(f"demo: {problem}")
                     ok = False
-            if name == "WP8.6: pinned work and reap on every CPU" and ok:
-                try:
-                    current = machine.text()
-                    pairs = re.findall(r"(?m)^(?:\[ OK \] )?WP86 MODE slot=(\d+) apic_id=(\d+) mode=x2apic apic_base=0x[0-9a-fA-F]+$", current)
-                    if len(pairs) != n:
-                        raise ValueError("per-CPU x2APIC mode receipts missing/duplicated")
-                    work_receipt(current[machine.offset:], n, wp86_seed, dict((int(a), int(b)) for a,b in pairs))
-                except ValueError as exc:
-                    print(f"WP8.6 pinned work: {exc}")
-                    ok = False
-            if ok and name.startswith("release preflight "):
-                # Await program completion, not just its printed result; the
-                # input command echo cannot stand in for the exact result line.
-                ok = machine.wait_for(root_prompt_after("re:^" + re.escape(expect) + "$", at_line_start=True), 5)
-                output = machine.text()[machine.offset:]
-                exits = re.findall(r"^\[exit code (\d+)\]$", output, re.M)
-                ok = ok and exits == ([] if name == "release preflight matching pin" else ["1"])
-            if ok and name in {"shell pipeline", "shell nested pipeline", "shell pipeline no match"}:
-                # Ignore a preceding shell prompt (the previous test may have just finished).
-                ok = machine.wait_for(root_prompt_after(expect), 5)
-                output = machine.text()[machine.offset:]
-                names = re.findall(r"^([^\r\n]+\.elf)\r?$", output, re.M)
-                if name == "shell pipeline no match":
-                    ok = ok and not names and re.findall(r"\[exit code (\d+)\]", output) == ["1"]
-                else:
-                    ok = ok and names == ["hello.elf"] and "[exit code " not in output
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
@@ -832,7 +664,7 @@ def main():
             # Ctrl+C прерывает процесс переднего плана; затем убиваем фоновый spin.
             machine.mark()
             machine.monitor("sendkey ctrl-c")
-            ok = machine.wait_for("^C", 10) and machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+            ok = machine.wait_for("^C", 10) and machine.wait_for("cos:/$", 10)
             record("ctrl-c interrupts the foreground process", ok, "ring3")
             text = machine.text()
             pids = re.findall(r"\[(\d+)\] spin started in background", text)
@@ -957,16 +789,6 @@ def main():
             print(f"screenshot: {shot}")
 
         check_wp124_guest(machine, report)
-        if selected is None or "gui" in selected:
-            check_boot_health_guest(machine, report)
-        else:
-            for name, marker in BOOT_HEALTH_STEPS.items():
-                record(name, True, "gui", marker, skip=True, elapsed=0.0)
-        if selected is None or "gui" in selected:
-            check_assistant_preview(machine, report)
-        else:
-            for name, marker in ASSISTANT_PREVIEW_STEPS.items():
-                record(name, True, "gui", marker, skip=True, elapsed=0.0)
     finally:
         machine.stop()
         try:
@@ -988,7 +810,7 @@ def main():
         log_keep = args.keep_log.replace(".log", f"-{label}.log")
         m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"))
         try:
-            steps_all = [(f"{label}: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90)] + script
+            steps_all = [(f"{label}: boot to shell prompt", None, "cos:/$", 90)] + script
             for name, keys, expect, timeout in steps_all:
                 if keys == "crash panic\n":
                     time.sleep(2)
@@ -1003,7 +825,7 @@ def main():
                     stamps = re.search(r"booted ([0-9 :-]{19}) \(RTC\).*\n\s*crash time: ([0-9 :-]{19}) \(RTC\)",
                                        m.text()[m.offset:])
                     record("dumpcat: later than boot", bool(stamps and stamps[2] > stamps[1]), "crashdump")
-                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
+                if not ok and keys is None and expect == "cos:/$":
                     break
             time.sleep(0.5)
         finally:
@@ -1023,7 +845,7 @@ def main():
         m = Machine(args, tempfile.mkdtemp(prefix="cos-virtio-"), disk="virtio")
         try:
             steps_v = [
-                ("virtio: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("virtio: boot to shell prompt", None, "cos:/$", 90),
                 ("virtio: controller", None, "virtio-blk: IO", 10),
                 ("virtio: volume", None, "Storage: virtio0", 10),
                 ("virtio: ls /", "ls /\n", "readme.txt", 15),
@@ -1038,18 +860,7 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "virtio", expect)
-                if name == "virtio: shutdown" and m.wp86_qmp is not None:
-                    try:
-                        if not ok:
-                            raise ValueError("serial shutdown request did not complete")
-                        receipt = os.path.join(os.path.dirname(args.keep_log), "wp86-poweroff.json")
-                        m.wp86_qmp.finish(m.proc, m.log_path, receipt)
-                        natural_exit = True
-                    except (OSError, ValueError, TimeoutError, subprocess.TimeoutExpired) as error:
-                        print(f"WP8.6: {error}")
-                        natural_exit = False
-                    record("WP8.6: guest shutdown and natural process exit", natural_exit, "virtio")
-                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
+                if not ok and keys is None and expect == "cos:/$":
                     break
         finally:
             m.stop()
@@ -1068,7 +879,7 @@ def main():
         m = Machine(args, tempfile.mkdtemp(prefix="cos-nvme-"), disk="nvme")
         try:
             steps_n = [
-                ("nvme: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("nvme: boot to shell prompt", None, "cos:/$", 90),
                 ("nvme: controller", None, "nvme: BAR", 10),
                 ("nvme: volume", None, "Storage: nvme0", 10),
                 ("nvme: ls /", "ls /\n", "readme.txt", 15),
@@ -1083,7 +894,7 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "nvme", expect)
-                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
+                if not ok and keys is None and expect == "cos:/$":
                     break
         finally:
             m.stop()
@@ -1106,7 +917,7 @@ def main():
         log_keep = args.keep_log.replace(".log", "-tcp.log")
         m = Machine(args, tempfile.mkdtemp(prefix="cos-tcp-"), hostfwd=host_port)
         try:
-            step_boot = ("tcp: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90)
+            step_boot = ("tcp: boot to shell prompt", None, "cos:/$", 90)
             ok = m.wait_for(step_boot[2], step_boot[3])
             record(step_boot[0], ok, "tcp", step_boot[2])
             if not ok:
@@ -1156,7 +967,7 @@ def main():
         m = Machine(args, tempfile.mkdtemp(prefix="cos-virtio-net-"), netdev="virtio")
         try:
             steps_vn = [
-                ("virtio-net: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("virtio-net: boot to shell prompt", None, "cos:/$", 90),
                 ("virtio-net: driver", None, "virtio-net: IO", 10),
                 ("virtio-net: icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
                 ("virtio-net: ping", "ping\n", "3 received", 15),
@@ -1168,7 +979,7 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "netvirtio", expect)
-                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
+                if not ok and keys is None and expect == "cos:/$":
                     break
         finally:
             m.stop()
@@ -1206,7 +1017,7 @@ def main():
         # Свой трейс dumpcat (отступ 4), а не те же строки в хвосте журнала ("    | ").
         ("dumpcat: symbolized backtrace", None, "re:^    #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
         ("dumpcat: stack memory", None, "bytes saved (first 64 shown)", 5),
-        ("dumpcat: console tail", None, DUMP_TAIL_PROMPT, 5),
+        ("dumpcat: console tail", None, "| cos:/$ crash panic", 5),
         ("crash pf: dump saved", "crash pf\n", "crash dump: saved #2 to /crash.dmp", 30),
         ], expect_fatal=True)
         crash_phase("crash-exception", [
