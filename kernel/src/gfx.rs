@@ -10,6 +10,7 @@
 //! перерисовка окна не задевают другие слои, артефактов нет по построению.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::font::{GLYPH_HEIGHT, GLYPH_WIDTH};
 use crate::theme;
@@ -46,12 +47,23 @@ impl PixelFormat {
     }
 }
 
+/// Счётчик рисования уникален только внутри одного буфера. Instance
+/// идентифицирует сам Surface даже после освобождения его адреса.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SurfaceStamp {
+    pub(crate) instance: u64,
+    generation: u64,
+}
+
+static NEXT_SURFACE_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
 /// Прямоугольная offscreen-поверхность (stride == width).
 pub struct Surface {
     pixels: Vec<u32>,
     width: usize,
     height: usize,
     format: PixelFormat,
+    instance: u64,
     /// Счётчик записей: растёт при любой модификации поверхности.
     generation: u64,
     /// F2: bounding box всех записей с прошлого reset_dirty().
@@ -94,7 +106,10 @@ impl Surface {
             return None;
         }
         pixels.resize(len, 0);
-        Some(Surface { pixels, width, height, format, generation: 0, dirty: Rect::empty() })
+        // Только в момент создания; в draw/blit нет общей атомарной записи.
+        let instance = NEXT_SURFACE_INSTANCE
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).ok()?;
+        Some(Surface { pixels, width, height, format, instance, generation: 0, dirty: Rect::empty() })
     }
 
     pub fn width(&self) -> usize {
@@ -116,6 +131,10 @@ impl Surface {
     /// неизменившуюся поверхность.
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(crate) fn stamp(&self) -> SurfaceStamp {
+        SurfaceStamp { instance: self.instance, generation: self.generation }
     }
 
     /// F2: прочитать dirty БЕЗ сброса (snapshot не имеет права его терять).
@@ -1055,10 +1074,15 @@ pub fn shadow_self_test() -> Result<&'static str, &'static str> {
     if mask.get_pixel(0, 0) & 0xFF != 0 {
         return Err("mask corner not zero");
     }
-    // Проверка уровней: sm-маска (blur=1) строится и даёт меньший разлёт.
+    // Общие примитивы остаются доступны. На окна новый композитор
+    // их больше не наносит, а этот тест рисует лишь в памяти.
     let params_sm = shadow_params(ShadowLevel::Sm);
-    if shadow_pad(params_sm) + 1 >= pad {
-        return Err("sm pad not below md");
+    let params_md = shadow_params(ShadowLevel::Md);
+    let params_lg = shadow_params(ShadowLevel::Lg);
+    if !(shadow_pad(params_sm) + 1 < shadow_pad(params_md)
+        && shadow_pad(params_md) < shadow_pad(params_lg))
+    {
+        return Err("shadow levels order");
     }
     let sm = build_shadow_mask(fmt, 12, 12, 2, params_sm).ok_or("sm mask alloc")?;
     let _ = sm;
@@ -1072,6 +1096,22 @@ pub fn shadow_self_test() -> Result<&'static str, &'static str> {
     // 4. Смешивание: eff_alpha растёт с покрытием; alpha 0 не меняет пиксель.
     if alpha_blend(0x10_20_30, 0x00_00_00, 0) != 0x10_20_30 {
         return Err("blend 0");
+    }
+    // Clip и skip сохраняют внешние и исключённые пиксели на offscreen Surface.
+    let mut dst = Surface::new(mask.width(), mask.height(), fmt).ok_or("shadow test output")?;
+    let probe = if theme::shadow() == 0xFF_FF_FF { 0x00_00_00 } else { 0xFF_FF_FF };
+    let (dw, dh) = (dst.width(), dst.height());
+    dst.fill_rect(0, 0, dw, dh, probe);
+    let original = dst.get_pixel(cx, cy);
+    draw_shadow_on(
+        &mut dst, &mask, 0, 0, params,
+        Some((cx as i32, cy as i32, 1, 1)),
+        Some((cx as i32 - 1, cy as i32 - 1, 3, 3)),
+    );
+    if dst.get_pixel(cx, cy) != original || dst.get_pixel(cx + 1, cy) == original
+        || dst.get_pixel(0, 0) != original
+    {
+        return Err("shadow offscreen clip/skip");
     }
     Ok("Shadow self-test passed (blur const, mask falloff, blend)")
 }

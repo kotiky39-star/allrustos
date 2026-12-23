@@ -575,3 +575,6 @@ mod volume_inventory_host {
 }
 
 mod durable_close;
+
+#[path = "tests/create_only.rs"]
+mod create_only;

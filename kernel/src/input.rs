@@ -23,7 +23,7 @@
 //! Wheel-скролла нет: у консоли нет scrollback-буфера.
 
 use crate::desktop;
-use crate::mouse::{self, BTN_LEFT};
+use crate::mouse::{self, BTN_LEFT, BTN_RIGHT};
 use crate::scheduler;
 use crate::window::{self, HitRegion, WindowEvent};
 
@@ -33,6 +33,13 @@ struct Drag {
     id: window::WindowId,
     grab_dx: i32,
     grab_dy: i32,
+}
+
+struct DeskPinDrag {
+    path: alloc::string::String,
+    x: i32,
+    y: i32,
+    moved: bool,
 }
 
 /// Edge'ы кнопок: (pressed, released) как маски битов.
@@ -86,6 +93,11 @@ extern "C" fn inputd(_arg: u64) {
     // D4: двойной клик по заголовку = maximize/restore.
     let mut last_title_id: Option<window::WindowId> = None;
     let mut last_title_ms: u64 = 0;
+    let mut consumed_buttons: u8 = 0;
+    let mut shelf_buttons: u8 = 0;
+    // Путь именно от показанного значка, прочитанный при открытии меню.
+    let mut icon_pin_target: Option<alloc::string::String> = None;
+    let mut pin_drag: Option<DeskPinDrag> = None;
 
     loop {
         if scheduler::current_killed() {
@@ -114,6 +126,125 @@ extern "C" fn inputd(_arg: u64) {
             }
         }
 
+        // Перетаскивание использует путь значка из нарисованного снапшота,
+        // а не индекс в обновившемся списке. VFS и запись делает shelf worker.
+        if let Some(pd) = pin_drag.as_mut() {
+            if mx.abs_diff(pd.x).saturating_add(my.abs_diff(pd.y)) >= 8 {
+                pd.moved = true;
+                last_icon = None;
+            }
+            if released & BTN_LEFT != 0 {
+                if let Some(pd) = pin_drag.take()
+                    && pd.moved
+                    && desktop::shelf_accepts_drop(mx, my, screen_w, screen_h)
+                {
+                    desktop::shelf_pin_path(&pd.path);
+                }
+                // Получатель не видит release без своего press.
+                continue;
+            }
+            if ev.buttons & BTN_LEFT != 0 {
+                continue;
+            }
+            pin_drag = None;
+        }
+
+        // Новые слои получают верхний физический edge перед очередью клиента.
+        // Владелец перехвата получает и отпускание, даже если курсор вышел за край.
+        let mut consume = consumed_buttons != 0;
+        for (button, up) in [
+            (BTN_LEFT, desktop::ShelfPointer::LeftUp),
+            (BTN_RIGHT, desktop::ShelfPointer::RightUp),
+        ] {
+            if released & button != 0 && consumed_buttons & button != 0 {
+                if shelf_buttons & button != 0 {
+                    desktop::shelf_pointer(up, mx, my, screen_w, screen_h);
+                }
+                consumed_buttons &= !button;
+                shelf_buttons &= !button;
+                consume = true;
+            }
+        }
+
+        if !desktop::ctx_is_open() && drag.is_none() && resize.is_none() {
+            if crate::compositor::pulser_modal(screen_w, screen_h) && pressed & (BTN_LEFT | BTN_RIGHT) != 0 {
+                let action = if pressed & BTN_LEFT != 0 {
+                    crate::compositor::pulser_presented_hit(mx, my, screen_w, screen_h)
+                } else { None };
+                desktop::close_pulser();
+                window::bump();
+                consumed_buttons |= pressed & (BTN_LEFT | BTN_RIGHT);
+                consume = true;
+                let app = match action {
+                    Some(desktop::PulserAction::Settings) => Some(("/bin/settings.elf", "settings")),
+                    Some(desktop::PulserAction::Sysinfo) => Some(("/bin/sysinfo.elf", "sysinfo")),
+                    None => None,
+                };
+                if let Some((path, name)) = app {
+                    let _ = crate::process::spawn(path, &[alloc::string::String::from(name)], "/");
+                }
+            } else if desktop::is_launcher_open() && pressed & (BTN_LEFT | BTN_RIGHT) != 0 {
+                if pressed & BTN_RIGHT != 0 {
+                    if desktop::shelf_launcher_right_app(mx, my, screen_w, screen_h) {
+                        shelf_buttons |= BTN_RIGHT;
+                    } else {
+                        desktop::close_launcher();
+                    }
+                } else {
+                    if let Some(i) = desktop::launcher_hit(mx, my, screen_w, screen_h) {
+                        desktop::shelf_launcher_open_app(i);
+                    }
+                    desktop::close_launcher();
+                }
+                window::bump();
+                consumed_buttons |= pressed & (BTN_LEFT | BTN_RIGHT);
+                consume = true;
+            } else if !desktop::is_launcher_open() && !crate::compositor::pulser_modal(screen_w, screen_h) {
+                if pressed & BTN_LEFT != 0
+                    && crate::compositor::quick_settings_hit(mx, my, screen_w, screen_h)
+                {
+                    desktop::open_pulser();
+                    window::bump();
+                    consumed_buttons |= BTN_LEFT;
+                    consume = true;
+                } else {
+                    for (button, down) in [
+                        (BTN_LEFT, desktop::ShelfPointer::LeftDown),
+                        (BTN_RIGHT, desktop::ShelfPointer::RightDown),
+                    ] {
+                        if pressed & button != 0
+                            && desktop::shelf_pointer(down, mx, my, screen_w, screen_h)
+                        {
+                            consumed_buttons |= button;
+                            shelf_buttons |= button;
+                            consume = true;
+                        }
+                    }
+                    if !consume && desktop::shelf_pointer(desktop::ShelfPointer::Move, mx, my, screen_w, screen_h) {
+                        consume = true;
+                    }
+                    if !consume && pressed & BTN_LEFT != 0 && window::top_at(mx, my).is_none()
+                        && let Some((id, key)) = crate::compositor::imprint_hit(mx, my)
+                    {
+                        // Снятый/уже развёрнутый кадр поглощает нажатие. Точный
+                        // ключ и incarnation повторно проверяются под WINDOWS.
+                        let still_minimized = window::with_window(id, |w| w.state == window::WindowState::Minimized)
+                            .unwrap_or(false);
+                        if still_minimized {
+                            window::restore_imprint(key);
+                        }
+                        last_icon = None;
+                        last_title_id = None;
+                        consumed_buttons |= BTN_LEFT;
+                        consume = true;
+                    }
+                }
+            }
+        }
+        if consume {
+            continue;
+        }
+
         publish_userland_mouse(mx as i32, my as i32, ev.buttons as u8, pressed as u8);
         // F4: колесо — отдельный путь: пакет может иметь dx=dy=0 и те же
         // кнопки, поэтому дедуп в publish_userland_mouse его бы отбросил.
@@ -128,7 +259,17 @@ extern "C" fn inputd(_arg: u64) {
             {
                 if id == crate::deskicons::ICON_CTX {
                     let sel = crate::deskicons::selected();
-                    match k { 0 => crate::deskicons::open(sel), 1 => crate::deskicons::request_delete(sel), _ => {} }
+                    match k {
+                        0 => crate::deskicons::open(sel),
+                        1 => crate::deskicons::request_delete(sel),
+                        2 => {
+                            if let Some(path) = icon_pin_target.take() {
+                                desktop::shelf_pin_path(&path);
+                            }
+                        }
+                        _ => {}
+                    }
+                    icon_pin_target = None;
                     desktop::ctx_close();
                     continue;
                 }
@@ -147,10 +288,7 @@ extern "C" fn inputd(_arg: u64) {
                 }
                 match k {
                     0 => {
-                        let _ = window::with_window_mut(id, |w| {
-                            w.state = window::WindowState::Minimized;
-                            w.focused = false;
-                        });
+                        window::minimize(id);
                     }
                     1 => toggle_maximize(id, screen_w, screen_h),
                     2 => {
@@ -167,18 +305,24 @@ extern "C" fn inputd(_arg: u64) {
                     _ => {}
                 }
             }
+            icon_pin_target = None;
             desktop::ctx_close();
             continue;
         }
         // F3: ПКМ — контекстное меню окна под курсором (пусто — закрыть меню).
-        if pressed & mouse::BTN_RIGHT != 0 {
+        if pressed & BTN_RIGHT != 0 {
+            icon_pin_target = None;
             match window::top_at(mx, my) {
                 Some((id, _)) => {
                     window::raise_and_focus(id);
                     desktop::ctx_open(mx, my, id);
                 }
                 None => match crate::deskicons::hit(mx, my, screen_w) {
-                    Some(i) => { crate::deskicons::select(Some(i)); desktop::ctx_open(mx, my, crate::deskicons::ICON_CTX); }
+                    Some(i) => {
+                        icon_pin_target = crate::deskicons::painted_hit_path(mx, my, screen_w, screen_h);
+                        crate::deskicons::select(Some(i));
+                        desktop::ctx_open(mx, my, crate::deskicons::ICON_CTX);
+                    }
                     None => desktop::ctx_open(mx, my, desktop::DESKTOP_CTX),
                 },
             }
@@ -206,10 +350,7 @@ extern "C" fn inputd(_arg: u64) {
                     // C2b: свернуть. Фокус снимаем, чтобы он не остался на
                     // невидимом окне. with_window_mut сам повышает generation,
                     // поэтому окно исчезает с экрана в том же кадре.
-                    let _ = window::with_window_mut(id, |w| {
-                        w.state = window::WindowState::Minimized;
-                        w.focused = false;
-                    });
+                    window::minimize(id);
                 }
                 Some((id, HitRegion::Close)) => {
                     // C3b: закрыть окно. Окно консоли закрывать нельзя: это
@@ -252,69 +393,18 @@ extern "C" fn inputd(_arg: u64) {
                         last_icon = Some(i);
                         last_icon_ms = now_ms;
                         crate::deskicons::select(Some(i));
-                        if dbl { crate::deskicons::open(i); last_icon = None; }
+                        if dbl {
+                            crate::deskicons::open(i);
+                            last_icon = None;
+                        } else if let Some(path) = crate::deskicons::painted_hit_path(mx, my, screen_w, screen_h) {
+                            pin_drag = Some(DeskPinDrag { path, x: mx, y: my, moved: false });
+                        }
                         continue;
                     }
                     crate::deskicons::select(None);
-                    // D: выпадающее меню и кнопка меню.
-                    // WP15.5/15.6/15.7: Клик в нижней панели (острова, лаунчер, регулятор, пульт)
-                    let bar_top = screen_h.saturating_sub(desktop::TASKBAR_HEIGHT) as i32;
-                    let ly = my - bar_top;
-                    let core_x_end = desktop::CORE_X as i32 + 48;
-
-                    let reg_size = 56i32;
-                    let reg_margin = 16i32;
-                    let reg_x = (screen_w as i32).saturating_sub(reg_size + reg_margin);
-                    let reg_y = bar_top + (desktop::TASKBAR_HEIGHT as i32 - reg_size) / 2;
-                    let is_regulator_click = mx >= reg_x && mx < reg_x + reg_size && my >= reg_y && my < reg_y + reg_size;
-
-                    if desktop::is_pulser_open() {
-                        if let Some(idx) = desktop::pulser_hit(mx, my, screen_w, screen_h) {
-                            match idx {
-                                0 => { 
-                                    let _ = crate::process::spawn("/bin/settings.elf", &[alloc::string::String::from("preset"), alloc::string::String::from("3")], "/");
-                                }
-                                3 => { 
-                                    let _ = crate::process::spawn("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/");
-                                }
-                                _ => {}
-                            }
-                            desktop::close_pulser();
-                        } else if is_regulator_click {
-                            desktop::toggle_pulser();
-                        } else {
-                            desktop::close_pulser();
-                        }
-                    } else if is_regulator_click {
-                        desktop::toggle_pulser();
-                        desktop::close_launcher();
-                    } else if desktop::is_launcher_open() {
-                        if let Some(idx) = desktop::launcher_hit(mx, my, screen_h) {
-                            match idx {
-                                0 => { let _ = crate::process::spawn("/bin/notes.elf", &[alloc::string::String::from("notes")], "/"); }
-                                1 => { let _ = crate::process::spawn("/bin/paint.elf", &[alloc::string::String::from("paint")], "/"); }
-                                2 => { let _ = crate::process::spawn("/bin/files.elf", &[alloc::string::String::from("files")], "/"); }
-                                3 => { let _ = crate::process::spawn("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
-                                _ => {}
-                            }
-                            desktop::close_launcher();
-                        } else {
-                            desktop::close_launcher();
-                        }
-                    } else if ly >= desktop::ISLAND_Y as i32 && ly < (desktop::ISLAND_Y + desktop::ISLAND_H) as i32 &&
-                              mx >= desktop::CORE_X as i32 && mx < core_x_end {
-                        desktop::toggle_launcher();
-                    } else {
-                        let items = window::list();
-                        match desktop::taskbar_hit(mx, my, screen_w, screen_h, items.len()) {
-                            Some(k) => {
-                                if let Some((id, ..)) = items.get(k) {
-                                    window::raise_and_focus(*id);
-                                }
-                            }
-                            None => window::clear_focus(),
-                        }
-                    }
+                    // Все нарисованные кнопки уже обработаны до окон; нет
+                    // невидимой зоны прежнего левого острова.
+                    window::clear_focus();
                 }
             }
         }
@@ -351,6 +441,7 @@ extern "C" fn inputd(_arg: u64) {
 
 /// Запускает задачу `inputd` (после композитора: он владеет фреймбуфером).
 pub fn start() {
+    desktop::start_shelf();
     let _ = scheduler::spawn_kernel("inputd", inputd, 0);
 }
 
@@ -405,27 +496,8 @@ pub fn self_test() -> Result<&'static str, &'static str> {
         return Err("clamp oversize");
     }
 
-    // C2b: taskbar_hit — ЭКРАННЫЕ координаты -> индекс кнопки окна.
-    // Панель 48px внизу экрана 768 => верх панели 720, кнопка 0: y 728..760.
-    let (bx, by, bw, bh) = desktop::taskbar_button_rect(0);
-    let cx = (bx + bw / 2) as i32;
-    let cy = (768 - desktop::TASKBAR_HEIGHT + by + bh / 2) as i32;
-    if desktop::taskbar_hit(cx, cy, 1024, 768, 1) != Some(0) {
-        return Err("taskbar hit: button 0 center");
-    }
-    // Выше панели кнопок нет.
-    if desktop::taskbar_hit(cx, 700, 1024, 768, 1).is_some() {
-        return Err("taskbar hit: above bar");
-    }
-    // Нет окон — нет кнопок.
-    if desktop::taskbar_hit(cx, cy, 1024, 768, 0).is_some() {
-        return Err("taskbar hit: no windows");
-    }
-    // Кнопка 1 не ловится, пока окно одно.
-    let (bx1, ..) = desktop::taskbar_button_rect(1);
-    if desktop::taskbar_hit((bx1 + 4) as i32, cy, 1024, 768, 1).is_some() {
-        return Err("taskbar hit: index >= count");
-    }
+    // Та же геометрия, которой пользуется новый нарисованный слой.
+    desktop::shelf_layout_self_test()?;
 
     Ok("Input self-test passed (edges, clamp bounds, taskbar hit)")
 }

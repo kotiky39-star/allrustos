@@ -101,6 +101,10 @@ impl FatError {
 /// Результат операций драйвера.
 pub type Result<T> = core::result::Result<T, FatError>;
 
+mod create_new;
+pub use create_new::{CREATE_NEW_FILE_MAX_BYTES, CREATE_NEW_FILE_MAX_PATH_BYTES, CreateNewFileError};
+use create_new::EntryPublication;
+
 pub mod volume_inventory;
 
 /// Блочное устройство с 512-байтовыми секторами.
@@ -237,6 +241,18 @@ impl DirEntry {
     pub fn short_name_string(&self) -> String {
         short_name_to_string(&self.short_name, 0)
     }
+
+    fn matches_name(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name) || self.short_name_string().eq_ignore_ascii_case(name)
+    }
+}
+
+/// Уже проверенное имя для записи в конкретный каталог.
+struct PlannedEntryName {
+    name: String,
+    short: [u8; 11],
+    nt_flags: u8,
+    lfn_entries: Vec<[u8; DIR_ENTRY_SIZE]>,
 }
 
 /// Где хранится содержимое каталога.
@@ -480,6 +496,34 @@ fn short_basis(name: &str) -> ([u8; 8], usize, [u8; 3]) {
         elen += 1;
     }
     (b, blen, e)
+}
+
+/// Подбирает классическое короткое имя `BASIS~N.EXT` по политике вызывающего.
+fn choose_short_name(name: &str, mut available: impl FnMut(&[u8; 11]) -> bool) -> Option<[u8; 11]> {
+    let (base, blen, ext) = short_basis(name);
+    for n in 1u32..1_000_000 {
+        let mut digits = [0u8; 7];
+        let mut len = 0;
+        let mut v = n;
+        while v > 0 {
+            digits[len] = b'0' + (v % 10) as u8;
+            v /= 10;
+            len += 1;
+        }
+        let tail = len + 1;
+        let keep = blen.min(8 - tail);
+        let mut raw = [b' '; 11];
+        raw[..keep].copy_from_slice(&base[..keep]);
+        raw[keep] = b'~';
+        for i in 0..len {
+            raw[keep + 1 + i] = digits[len - 1 - i];
+        }
+        raw[8..11].copy_from_slice(&ext);
+        if available(&raw) {
+            return Some(raw);
+        }
+    }
+    None
 }
 
 /// Строит LFN-записи (в порядке расположения на диске: последняя часть первой).
@@ -1322,7 +1366,7 @@ impl<D: BlockDevice> FatFs<D> {
             let entries = self.read_dir(&current)?;
             let found = entries
                 .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(comp) || e.short_name_string().eq_ignore_ascii_case(comp))
+                .find(|e| e.matches_name(comp))
                 .ok_or(FatError::NotFound)?;
             stack.push(found);
         }
@@ -1367,21 +1411,32 @@ impl<D: BlockDevice> FatFs<D> {
     }
 
     /// Ищет `count` подряд идущих свободных слотов, при необходимости расширяя каталог.
-    fn find_free_slots(&mut self, loc: DirLoc, count: usize) -> Result<Vec<EntryPos>> {
+    fn find_free_slots(&mut self, loc: DirLoc, count: usize, reject_orphan_lfn: bool) -> Result<Vec<EntryPos>> {
         let mut run: Vec<EntryPos> = Vec::new();
+        let mut previous_is_lfn = false;
         for lba in self.dir_sectors(loc)? {
             let data = self.read_meta(lba)?;
             for slot in 0..ENTRIES_PER_SECTOR {
                 let off = slot * DIR_ENTRY_SIZE;
                 if data[off] == 0x00 || data[off] == DELETED {
+                    // Незавершённый LFN после ошибки прежней записи может
+                    // привязаться к новой короткой записи по совпадению checksum.
+                    if reject_orphan_lfn && run.is_empty() && previous_is_lfn {
+                        return Err(FatError::Corrupted);
+                    }
+                    previous_is_lfn = false;
                     run.push(EntryPos { lba, offset: off as u16 });
                     if run.len() == count {
                         return Ok(run);
                     }
                 } else {
+                    previous_is_lfn = reject_orphan_lfn && data[off + 11] & ATTR_LONG_NAME_MASK == ATTR_LONG_NAME;
                     run.clear();
                 }
             }
+        }
+        if reject_orphan_lfn && run.is_empty() && previous_is_lfn {
+            return Err(FatError::Corrupted);
         }
         let DirLoc::Chain(start) = loc else { return Err(FatError::DirectoryFull) };
         let mut last = *self.chain(start)?.last().ok_or(FatError::Corrupted)?;
@@ -1402,39 +1457,23 @@ impl<D: BlockDevice> FatFs<D> {
     }
 
     fn write_raw_entry(&mut self, pos: EntryPos, raw: &[u8; DIR_ENTRY_SIZE]) -> Result<()> {
+        self.write_raw_entry_with_submit(pos, raw, || {})
+    }
+
+    fn write_raw_entry_with_submit(
+        &mut self, pos: EntryPos, raw: &[u8; DIR_ENTRY_SIZE], before_submit: impl FnOnce(),
+    ) -> Result<()> {
         let mut data = self.read_meta(pos.lba)?;
         let off = pos.offset as usize;
         data[off..off + DIR_ENTRY_SIZE].copy_from_slice(raw);
+        before_submit();
         self.write_meta(pos.lba, &data)
     }
 
     /// Генерирует уникальное короткое имя `BASIS~N.EXT` для длинного имени.
     fn generate_short_name(&mut self, loc: DirLoc, name: &str) -> Result<[u8; 11]> {
         let existing: Vec<[u8; 11]> = self.read_dir_loc(loc)?.iter().map(|e| e.short_name).collect();
-        let (base, blen, ext) = short_basis(name);
-        for n in 1u32..1_000_000 {
-            let mut digits = [0u8; 7];
-            let mut len = 0;
-            let mut v = n;
-            while v > 0 {
-                digits[len] = b'0' + (v % 10) as u8;
-                v /= 10;
-                len += 1;
-            }
-            let tail = len + 1;
-            let keep = blen.min(8 - tail);
-            let mut raw = [b' '; 11];
-            raw[..keep].copy_from_slice(&base[..keep]);
-            raw[keep] = b'~';
-            for i in 0..len {
-                raw[keep + 1 + i] = digits[len - 1 - i];
-            }
-            raw[8..11].copy_from_slice(&ext);
-            if !existing.contains(&raw) {
-                return Ok(raw);
-            }
-        }
-        Err(FatError::AlreadyExists)
+        choose_short_name(name, |raw| !existing.contains(raw)).ok_or(FatError::AlreadyExists)
     }
 
     /// Создаёт пустой файл или каталог по абсолютному пути.
@@ -1447,10 +1486,7 @@ impl<D: BlockDevice> FatFs<D> {
         }
         let loc = self.dir_loc_of_cluster(if parent.is_root() { 0 } else { parent.first_cluster });
         let siblings = self.read_dir_loc(loc)?;
-        if siblings
-            .iter()
-            .any(|e| e.name.eq_ignore_ascii_case(&name) || e.short_name_string().eq_ignore_ascii_case(&name))
-        {
+        if siblings.iter().any(|e| e.matches_name(&name)) {
             return Err(FatError::AlreadyExists);
         }
 
@@ -1463,9 +1499,25 @@ impl<D: BlockDevice> FatFs<D> {
             }
         };
 
+        let planned = PlannedEntryName { name, short, nt_flags, lfn_entries };
+        self.insert_new_entry(
+            &parent, loc, planned, directory, false, &mut EntryPublication::NotSubmitted,
+        )
+    }
+
+    fn insert_new_entry(
+        &mut self,
+        parent: &DirEntry,
+        loc: DirLoc,
+        planned: PlannedEntryName,
+        directory: bool,
+        reject_orphan_lfn: bool,
+        publication: &mut EntryPublication,
+    ) -> Result<DirEntry> {
+        let PlannedEntryName { name, short, nt_flags, lfn_entries } = planned;
         let now = self.dev.timestamp();
         let first_cluster = if directory { self.alloc_cluster(None, true)? } else { 0 };
-        let slots = self.find_free_slots(loc, lfn_entries.len() + 1)?;
+        let slots = self.find_free_slots(loc, lfn_entries.len() + 1, reject_orphan_lfn && lfn_entries.is_empty())?;
         for (pos, raw) in slots.iter().zip(lfn_entries.iter()) {
             self.write_raw_entry(*pos, raw)?;
         }
@@ -1485,7 +1537,8 @@ impl<D: BlockDevice> FatFs<D> {
         put16(&mut raw, 26, first_cluster as u16);
         put32(&mut raw, 28, 0);
         let short_pos = *slots.last().ok_or(FatError::Corrupted)?;
-        self.write_raw_entry(short_pos, &raw)?;
+        self.write_raw_entry_with_submit(short_pos, &raw, || *publication = EntryPublication::Submitted)?;
+        *publication = EntryPublication::Acknowledged;
 
         if directory {
             let parent_cluster = if parent.is_root() { 0 } else { parent.first_cluster };

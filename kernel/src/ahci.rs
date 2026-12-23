@@ -10,9 +10,7 @@
 //! WP6.2: чтение — до [`MAX_SECTORS`] секторов одной командой (PRDT из
 //! кадров по 4 КиБ). Завершение команды ждётся прерыванием MSI (WP8.1): задача
 //! засыпает в очереди планировщика, обработчик будит её. Без MSI, при IF=0
-//! (загрузка, паника) или до запуска планировщика — ограниченный опрос.
-//! Ошибка TFES завершает ожидание даже с выставленным PxCI; слот и общие
-//! DMA-буферы нельзя использовать снова, пока устройство владеет ими.
+//! (загрузка, паника) или до запуска планировщика — прежний опрос `PxCI`.
 //! Замок контроллера — спящий `Mutex`: под ним задача может заснуть.
 //!
 //! Раскладка DMA-буферов (отдельные физические кадры 4 КиБ, все ниже 4 ГиБ,
@@ -28,11 +26,8 @@ use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTO
 
 use crate::arch::pci;
 use crate::memory::frame;
-use crate::sync::{Mutex, SpinLock};
+use crate::sync::Mutex;
 use crate::volatile::Mmio;
-
-mod command;
-use command::{Completion, DmaSlot, Sample};
 
 // ---- HBA (Generic Host Control) ----
 const HBA_GHC: u64 = 0x04;
@@ -49,7 +44,6 @@ const P_IE: u64 = 0x14;
 // PxIE: D2H Register FIS (завершение команды) и ошибка task file.
 const P_IE_DHRE: u32 = 1 << 0;
 const P_IE_TFEE: u32 = 1 << 30;
-const P_IS_TFES: u32 = 1 << 30;
 const P_CMD: u64 = 0x18;
 const P_TFD: u64 = 0x20;
 const P_SSTS: u64 = 0x28;
@@ -63,10 +57,6 @@ const P_CMD_CR: u32 = 1 << 15; // Command List Running
 
 const P_TFD_ERR: u32 = 1 << 0;
 const P_TFD_BSY: u32 = 1 << 7;
-const P_TFD_DRQ: u32 = 1 << 3;
-const COMMAND_TIMEOUT_MS: u64 = 30_000;
-const COMMAND_POLL_LIMIT: u32 = 10_000_000;
-const STOPS_REUSE_POLL_LIMIT: u32 = 1_000_000;
 
 const FIS_H2D: u8 = 0x27;
 const FIS_CMD_FLAG: u8 = 0x80;
@@ -84,12 +74,7 @@ pub struct AhciDisk {
 
 /// Сериализует обращения к HBA (выдаём по одной команде за раз). WP6.2: спящий
 /// мьютекс — держатель может ждать прерывания завершения.
-static IO: Mutex<DmaSlot> = Mutex::new("ahci-io", DmaSlot::new());
-/// Serialize IRQ snapshot/ACK with the new-command W1C/arm boundary. Never
-/// acquire SCHED or the sleeping I/O mutex here, and never sleep with it held.
-static IRQ_EDGE: SpinLock<()> = SpinLock::new("ahci-irq-edge", ());
-/// ISR must retain port TFES before W1C so that the waiter can observe it.
-static TFES_LATCH: AtomicU32 = AtomicU32::new(0);
+static IO: Mutex<()> = Mutex::new("ahci-io", ());
 /// Кадров данных в PRDT и байт в кадре.
 const PRD_MAX: usize = 16;
 const FRAME: usize = 4096;
@@ -250,103 +235,63 @@ fn can_sleep() -> bool {
     MSI_ON.load(Ordering::Acquire) && crate::arch::cpu::interrupts_enabled() && crate::scheduler::is_running()
 }
 
-fn slot_idle(p: &Mmio) -> bool {
-    p.read32(P_CI) & 1 == 0 && p.read32(P_TFD) & (P_TFD_BSY | P_TFD_DRQ) == 0
-}
-
-fn reusable(slot: &mut DmaSlot) -> bool {
-    slot.reusable(|previous_port| {
-        let p = port_mmio(previous_port);
-        if slot_idle(&p) { return true; }
-        // The crash path may have inherited a healthy in-flight slot after
-        // stopping a CPU. Give the controller a bounded polling grace period
-        // without touching its frames. Ordinary callers fail immediately.
-        if !crate::arch::cpu::interrupts_enabled() && sample(&p, previous_port) == Sample::Pending {
-            let _ = command::polled(STOPS_REUSE_POLL_LIMIT, || sample(&p, previous_port), core::hint::spin_loop);
-            return slot_idle(&p);
+/// Выполняет команду слота 0 и ждёт её завершения.
+fn run(port: u32) -> Result<()> {
+    let p = port_mmio(port);
+    if !wait_bits(&p, P_CI, 1, 0) || !wait_bits(&p, P_TFD, P_TFD_BSY, 0) {
+        return Err(FatError::Io);
+    }
+    p.write32(P_IS, 0xFFFF_FFFF);
+    p.write32(P_SERR, 0xFFFF_FFFF);
+    p.write32(P_CI, 1);
+    if can_sleep() {
+        // WP6.2: засыпаем до MSI; условие проверяется под замком планировщика,
+        // обработчик будит под тем же замком — завершение не теряется (INV-12).
+        while p.read32(P_CI) & 1 != 0 {
+            crate::scheduler::wait_on(wait_key(), || p.read32(P_CI) & 1 != 0);
         }
-        false
-    })
-}
-
-fn sample(p: &Mmio, port: u32) -> Sample {
-    let ci = p.read32(P_CI);
-    if p.read32(P_IS) & P_IS_TFES != 0
-        || TFES_LATCH.load(Ordering::Acquire) & (1 << port) != 0
-    {
-        return Sample::DeviceError;
+        IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
+        if p.read32(P_TFD) & P_TFD_ERR != 0 {
+            crate::log_warn!("ahci: port {} command failed: TFD {:#x}", port, p.read32(P_TFD));
+            return Err(FatError::Io);
+        }
+        return Ok(());
     }
-    if ci & 1 != 0 {
-        // TFD.ERR alone can be left over from an earlier command; before
-        // PxCI clears, only this submission's TFES is a terminal error.
-        return Sample::Pending;
-    }
-    let tfd = p.read32(P_TFD);
-    if tfd & P_TFD_ERR != 0 {
-        Sample::DeviceError
-    } else if tfd & (P_TFD_BSY | P_TFD_DRQ) != 0 {
-        Sample::Pending
-    } else {
-        Sample::Completed
-    }
-}
-
-/// Start slot 0 and return a confirmed completion or an explicit error.
-fn run(p: &Mmio, port: u32) -> Result<()> {
-    {
-        let _edge = IRQ_EDGE.lock();
-        p.write32(P_IS, u32::MAX);
-        p.write32(P_SERR, u32::MAX);
-        // Flush the old posted W1C before admitting a new event epoch.
-        let _ = p.read32(P_IS);
-        TFES_LATCH.fetch_and(!(1 << port), Ordering::AcqRel);
-        p.write32(P_CI, 1);
-    }
-    let sleeping = can_sleep();
-    let result = if sleeping {
-        let ticks = crate::time::ms_to_ticks(COMMAND_TIMEOUT_MS).max(1);
-        let deadline = crate::time::ticks().saturating_add(ticks);
-        command::scheduled(deadline, crate::time::ticks, || sample(p, port), |until, pending| {
-            crate::scheduler::wait_on_timeout(wait_key(), until, pending);
-        })
-    } else {
-        command::polled(COMMAND_POLL_LIMIT, || sample(p, port), core::hint::spin_loop)
-    };
-    let reason = match result {
-        Completion::Completed => {
-            if sleeping { IRQ_WAITS.fetch_add(1, Ordering::Relaxed); }
+    for _ in 0..10_000_000u32 {
+        if p.read32(P_CI) & 1 == 0 {
+            let tfd = p.read32(P_TFD);
+            if tfd & P_TFD_ERR != 0 {
+                crate::log_warn!(
+                    "ahci: port {} command failed: TFD {:#x} IS {:#x} SERR {:#x}",
+                    port,
+                    tfd,
+                    p.read32(P_IS),
+                    p.read32(P_SERR)
+                );
+                return Err(FatError::Io);
+            }
             return Ok(());
         }
-        Completion::DeviceError => "failed",
-        Completion::TimedOut => "timeout",
-    };
+        core::hint::spin_loop();
+    }
     crate::log_warn!(
-        "ahci: port {} command {}: CI {:#x} TFD {:#x} IS {:#x} SERR {:#x} latched TFES {}",
-        port, reason, p.read32(P_CI), p.read32(P_TFD), p.read32(P_IS), p.read32(P_SERR),
-        TFES_LATCH.load(Ordering::Acquire) & (1 << port) != 0
+        "ahci: port {} command timeout: CI {:#x} TFD {:#x} IS {:#x}",
+        port,
+        p.read32(P_CI),
+        p.read32(P_TFD),
+        p.read32(P_IS)
     );
     Err(FatError::Io)
 }
 
 /// Выдаёт команду на `sectors` секторов (0 — без данных): `write` — направление,
 /// `command` — ATA. Данные — в кадрах `reg.data` по порядку.
-fn issue(
-    slot: &mut DmaSlot, reg: &Dma, port: u32, lba: u64, sectors: usize,
-    command: u8, write: bool, prepare_data: impl FnOnce(),
-) -> Result<()> {
+fn issue(reg: &Dma, port: u32, lba: u64, sectors: usize, command: u8, write: bool) -> Result<()> {
     let bytes = sectors * SECTOR_SIZE;
     let entries = bytes.div_ceil(FRAME);
     if entries > PRD_MAX {
         return Err(FatError::Io);
     }
-    // No CT, header or payload changes until the previous device owner,
-    // from any port, stopped accessing the shared frames.
-    if !reusable(slot) { return Err(FatError::Io); }
-    let p = port_mmio(port);
-    if !wait_bits(&p, P_CI, 1, 0) || !wait_bits(&p, P_TFD, P_TFD_BSY | P_TFD_DRQ, 0) {
-        return Err(FatError::Io);
-    }
-    prepare_data();
     // SAFETY: все буферы — отображённые в HHDM физические кадры; таблица
     // команды (0x80 + 16 * PRD_MAX байт) помещается в свой кадр.
     unsafe {
@@ -363,20 +308,16 @@ fn issue(
         let hdr = &mut *(hhdm(reg.clb_phys) as *mut [u8; 32]);
         fill_cmd(hdr, reg.ct_phys, write, entries as u32);
     }
-    slot.issue(port);
-    run(&p, port)?;
-    // Completion confirms that DMA no longer owns the slot. Fault/timeout
-    // deliberately leaves ownership in DmaSlot for the next operation to test.
-    slot.completed();
-    Ok(())
+    run(port)
 }
 
 /// IDENTIFY DEVICE (DMA): возвращает ёмкость в секторах.
-fn identify(slot: &mut DmaSlot, reg: &Dma, port: u32) -> Result<u64> {
-    issue(slot, reg, port, 0, 1, CMD_IDENTIFY, false, || {
-        // SAFETY: буфер данных — отображённый физический кадр, слот уже свободен.
-        unsafe { core::ptr::write_bytes(hhdm(reg.data[0]) as *mut u8, 0, SECTOR_SIZE); }
-    })?;
+fn identify(reg: &Dma, port: u32) -> Result<u64> {
+    // SAFETY: буфер данных — отображённый физический кадр.
+    unsafe {
+        core::ptr::write_bytes(hhdm(reg.data[0]) as *mut u8, 0, SECTOR_SIZE);
+    }
+    issue(reg, port, 0, 1, CMD_IDENTIFY, false)?;
     // SAFETY: контроллер заполнил буфер данными IDENTIFY (512 Б).
     let buf: &[u16; 256] = unsafe { &*(hhdm(reg.data[0]) as *const [u16; 256]) };
     let secs28 = (u64::from(buf[61]) << 16) | u64::from(buf[60]);
@@ -405,7 +346,7 @@ pub fn init() -> usize {
         return 0;
     }
     ABAR.store(abar_phys as u32, Ordering::Relaxed);
-    let mut slot = IO.lock();
+    let _io = IO.lock();
     let reg = dma();
     // SAFETY: ABAR отображён в HHDM (окно MMIO).
     let hba = unsafe { Mmio::new(hba_base()) };
@@ -425,11 +366,10 @@ pub fn init() -> usize {
         if ssts & 0x0F != 3 {
             continue;
         }
-        if !reusable(&mut slot) { break; }
         if !port_start(port, reg) {
             continue;
         }
-        match identify(&mut slot, reg, port) {
+        match identify(reg, port) {
             Ok(n) => {
                 if active == 0 {
                     first = port;
@@ -456,19 +396,14 @@ pub fn init() -> usize {
     active as usize
 }
 
-/// WP3.3: release software locks for the stopped-CPU crash path. This
-/// cannot release ownership held by the AHCI controller; DmaSlot is retained.
+/// WP3.3: принудительно освобождает замок HBA (путь паники: его владелец мог
+/// погибнуть посреди команды; `run` всё равно дождётся снятия PxCI).
 ///
 /// # Safety
-/// All other CPUs stopped outside IRQ-off lock sections; the initiator's
-/// interrupted code will not resume. Only its IRQ_EDGE guard may be abandoned.
+/// Владелец замка больше не продолжит работу (остальные CPU остановлены).
 pub unsafe fn force_unlock_io() {
-    // SAFETY: only the initiator can still own the spinlock; neither old
-    // software owner resumes. DmaSlot remains unchanged until hardware idles.
-    unsafe {
-        IRQ_EDGE.force_unlock();
-        IO.force_unlock();
-    }
+    // SAFETY: инвариант функции.
+    unsafe { IO.force_unlock() };
 }
 
 /// WP3.3: FLUSH CACHE EXT — данные из кэша диска на носитель (дамп при
@@ -503,26 +438,20 @@ pub fn enable_msi() -> core::result::Result<(u16, u16), &'static str> {
     Ok((dev.vendor, dev.device))
 }
 
-/// WP8.1: retain TFES before ACK; release IRQ_EDGE before waking SCHED.
+/// WP8.1: обработчик MSI (без замков и печати): сбрасывает PxIS и IS.
 pub fn on_irq() {
-    {
-        let _edge = IRQ_EDGE.lock();
-        // SAFETY: ABAR отображён в HHDM (окно MMIO).
-        let hba = unsafe { Mmio::new(hba_base()) };
-        let pending = hba.read32(HBA_IS);
-        for port in 0..32u32 {
-            if pending & (1 << port) != 0 {
-                let p = port_mmio(port);
-                let is = p.read32(P_IS);
-                if is & P_IS_TFES != 0 {
-                    TFES_LATCH.fetch_or(1 << port, Ordering::Release);
-                }
-                p.write32(P_IS, is);
-            }
+    // SAFETY: ABAR отображён в HHDM (окно MMIO).
+    let hba = unsafe { Mmio::new(hba_base()) };
+    let pending = hba.read32(HBA_IS);
+    for port in 0..32u32 {
+        if pending & (1 << port) != 0 {
+            let p = port_mmio(port);
+            p.write32(P_IS, p.read32(P_IS));
         }
-        hba.write32(HBA_IS, pending);
     }
+    hba.write32(HBA_IS, pending);
     IRQS.fetch_add(1, Ordering::Relaxed);
+    // WP6.2: будим задачу, ждущую завершения команды.
     crate::scheduler::wake_on(wait_key());
 }
 
@@ -553,8 +482,8 @@ impl DurableBlockDevice for AhciDisk {
             return Err(FatError::Io);
         }
         let reg = dma();
-        let mut slot = IO.lock();
-        issue(&mut slot, reg, u32::from(self.port), 0, 0, CMD_FLUSH_CACHE_EXT, false, || {})
+        let _io = IO.lock();
+        issue(reg, u32::from(self.port), 0, 0, CMD_FLUSH_CACHE_EXT, false)
     }
 }
 
@@ -571,8 +500,8 @@ impl BlockDevice for AhciDisk {
         let reg = dma();
         for (i, chunk) in buf.chunks_mut(MAX_SECTORS * SECTOR_SIZE).enumerate() {
             let at = lba + (i * MAX_SECTORS) as u64;
-            let mut slot = IO.lock();
-            issue(&mut slot, reg, u32::from(self.port), at, chunk.len() / SECTOR_SIZE, CMD_READ_DMA_EXT, false, || {})?;
+            let _io = IO.lock();
+            issue(reg, u32::from(self.port), at, chunk.len() / SECTOR_SIZE, CMD_READ_DMA_EXT, false)?;
             for (j, part) in chunk.chunks_mut(FRAME).enumerate() {
                 // SAFETY: DMA-кадр j заполнен контроллером (part.len() <= 4 КиБ).
                 unsafe { core::ptr::copy_nonoverlapping(hhdm(reg.data[j]) as *const u8, part.as_mut_ptr(), part.len()) };
@@ -583,11 +512,12 @@ impl BlockDevice for AhciDisk {
 
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<()> {
         let reg = dma();
-        let mut slot = IO.lock();
-        issue(&mut slot, reg, u32::from(self.port), lba, 1, CMD_WRITE_DMA_EXT, true, || {
-            // SAFETY: DMA-буфер — отображённый кадр; предыдущая команда уже не владеет им.
-            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), hhdm(reg.data[0]) as *mut u8, SECTOR_SIZE); }
-        })
+        let _io = IO.lock();
+        // SAFETY: DMA-буфер — отображённый кадр.
+        unsafe {
+            core::ptr::copy_nonoverlapping(buf.as_ptr(), hhdm(reg.data[0]) as *mut u8, SECTOR_SIZE);
+        }
+        issue(reg, u32::from(self.port), lba, 1, CMD_WRITE_DMA_EXT, true)
     }
 
     fn timestamp(&self) -> FatTimestamp {

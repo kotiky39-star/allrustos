@@ -9,6 +9,7 @@
 // глобальный аллокатор ниже ([`heap`]).
 extern crate alloc;
 
+pub mod directory;
 pub mod io;
 pub mod text;
 
@@ -123,6 +124,15 @@ pub fn open(path: &str, flags: u64) -> i64 {
 /// Закрывает дескриптор.
 pub fn close(fd: u64) -> i64 {
     syscall1(SYS_CLOSE, fd)
+}
+
+/// Create a new small FAT file without replacing an existing name.
+/// Acceptance is not a storage barrier; on failure examine publication state.
+pub fn create_new_file(path: &str, data: &[u8]) -> Result<usize, abi::sys::create_new_file::Error> {
+    abi::sys::create_new_file::decode(syscall4(
+        SYS_CREATE_NEW_FILE, path.as_ptr() as u64, path.len() as u64,
+        data.as_ptr() as u64, data.len() as u64,
+    ))
 }
 
 /// Показывает уведомление-капсулу (WP15.8, SYS_NOTIFY). Текст до 32 Б, автоскрытие 4 с.
@@ -281,6 +291,12 @@ macro_rules! eprintln {
     ($($arg:tt)*) => { $crate::_eprint(format_args!("{}\n", format_args!($($arg)*))) };
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OperandError {
+    TooMany,
+    InvalidUtf8,
+}
+
 /// Аргументы командной строки (argv[0] — имя программы).
 #[derive(Clone, Copy)]
 pub struct Args {
@@ -300,6 +316,16 @@ impl Args {
     /// Количество аргументов.
     pub fn count(&self) -> usize {
         self.argc
+    }
+
+    /// Ноль или один аргумент после имени программы. Пустая строка
+    /// остаётся аргументом. Повреждённая строка не включает путь по умолчанию.
+    pub fn operand(&self) -> Result<Option<&'static str>, OperandError> {
+        match self.argc {
+            0 | 1 => Ok(None),
+            2 => self.get(1).map(Some).ok_or(OperandError::InvalidUtf8),
+            _ => Err(OperandError::TooMany),
+        }
     }
 
     /// Десятичный аргумент без знака, не подменяет ошибку значением.
@@ -397,6 +423,18 @@ pub fn clipboard_get(buf: &mut [u8]) -> i64 {
 pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
     syscall4(SYS_READDIR, path.as_ptr() as u64, path.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
+/// Чтение полного каталога. Ядро не отдаёт пользователю усечённый список.
+fn readdir_complete(path: &str, buf: &mut [u8]) -> i64 {
+    syscall4(SYS_READDIR, path.as_ptr() as u64, path.len() as u64,
+        buf.as_mut_ptr() as u64, READDIR_COMPLETE | buf.len() as u64)
+}
+
+/// Одна строка аргумента, без разбора пробелов и без интерпретации оболочкой.
+pub fn spawn_arg(path: &str, arg: &str) -> io::Result<u64> {
+    io::decode(syscall4(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64,
+        arg.as_ptr() as u64, SPAWN_ONE_ARG | arg.len() as u64))
+}
+
 /// Read an inherited shell variable as UTF-8 bytes (not NUL terminated).
 /// An empty slice queries its length; negative results are syscall errors.
 pub fn getenv(name: &str, out: &mut [u8]) -> i64 {
