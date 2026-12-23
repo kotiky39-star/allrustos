@@ -51,10 +51,8 @@ pub enum Target {
 pub struct View {
     pub cwd: String,
     pub entries: Vec<Entry>,
-    /// A valid row index, or entries.len() when there is no selection.
     pub selected: usize,
     pub top: usize,
-    stale: bool,
 }
 
 impl View {
@@ -87,7 +85,6 @@ impl View {
             entries,
             selected: 0,
             top: 0,
-            stale: false,
         })
     }
 
@@ -110,80 +107,37 @@ impl View {
     }
 
     pub fn refresh(&mut self, rows: usize) -> io::Result<()> {
-        let fresh = match read_dir(&self.cwd) {
-            Ok(fresh) => fresh,
-            Err(error) => {
-                self.stale = true;
-                return Err(error);
-            }
-        };
-        // Full READDIR component and type are identity; neither displayed
-        // abbreviation nor the old screen row authorizes an action.
-        let restored = self.entries.get(self.selected).and_then(|current| {
-            let mut matching = fresh.iter().enumerate().filter(|(_, row)| {
-                row.is_dir == current.is_dir && row.name.as_bytes() == current.name.as_bytes()
-            });
-            let (index, _) = matching.next()?;
-            matching.next().is_none().then_some(index)
-        });
-        self.selected = restored.unwrap_or(fresh.len());
+        let fresh = read_dir(&self.cwd)?;
+        let index = self
+            .entries
+            .get(self.selected)
+            .and_then(|current| fresh.iter().position(|e| e.name == current.name))
+            .unwrap_or(self.selected);
         self.entries = fresh;
-        self.stale = false;
-        self.reflow(rows);
+        self.select(index, rows);
         Ok(())
     }
 
-    pub fn is_stale(&self) -> bool {
-        self.stale
-    }
-
-    /// Keep a real selection visible without selecting a replacement row.
-    pub fn reflow(&mut self, rows: usize) {
-        let rows = rows.max(1);
-        self.top = self.top.min(self.entries.len().saturating_sub(rows));
-        if self.selected < self.entries.len() {
-            self.top = self
-                .top
-                .min(self.selected)
-                .max((self.selected + 1).saturating_sub(rows));
-        }
-    }
-
     pub fn select(&mut self, index: usize, rows: usize) {
-        if self.stale {
-            return;
-        }
+        let rows = rows.max(1);
         self.selected = index.min(self.entries.len().saturating_sub(1));
-        self.reflow(rows);
-    }
-
-    pub fn move_selection(&mut self, delta: isize, rows: usize) {
-        let index = if self.selected < self.entries.len() {
-            self.selected.saturating_add_signed(delta)
-        } else {
-            self.top
-        };
-        self.select(index, rows);
+        self.top = self
+            .top
+            .min(self.entries.len().saturating_sub(rows))
+            .min(self.selected)
+            .max((self.selected + 1).saturating_sub(rows));
     }
 
     pub fn scroll(&mut self, delta: i8, rows: usize) {
-        if self.stale {
-            return;
-        }
         let rows = rows.max(1);
         self.top = self
             .top
             .saturating_add_signed(-3 * isize::from(delta))
             .min(self.entries.len().saturating_sub(rows));
-        if self.selected < self.entries.len() {
-            self.selected = self.selected.clamp(self.top, self.top + rows - 1);
-        }
+        self.selected = self.selected.clamp(self.top, self.top + rows - 1);
     }
 
     pub fn target(&self) -> io::Result<Option<Target>> {
-        if self.stale {
-            return Ok(None);
-        }
         let Some(entry) = self.entries.get(self.selected) else {
             return Ok(None);
         };

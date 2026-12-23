@@ -19,11 +19,10 @@ fn value() -> bool {
 }
 
 fn main(args: Args) -> i32 {
-    if args.count() != 2 {
+    let Ok(Some(arg)) = args.operand() else {
         eprintln!("usage: getenv NAME");
         return 2;
-    }
-    let arg = args.get(1).unwrap_or("");
+    };
     match arg {
         "--wp113-child" | "--wp113-exec" => {
             if value() { 0 } else { 2 }

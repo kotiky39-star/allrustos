@@ -63,17 +63,39 @@ fn read_exact(mut bytes: &mut [u8], mut read: impl FnMut(&mut [u8]) -> i64) -> R
     Ok(())
 }
 
-/// Fill as much of the scratch buffer as possible, including short reads.
-/// Probe one extra byte to distinguish exact capacity from truncation.
+/// Читаем до EOF даже при коротких порциях. Отдельное чтение одного
+/// байта отличает файл ровно на границе буфера от усечённого.
 fn read_bounded(buf: &mut [u8], mut read: impl FnMut(&mut [u8]) -> i64) -> Result<usize> {
     let mut used = 0;
     while used < buf.len() {
         let n = count(read(&mut buf[used..]), buf.len() - used)?;
-        if n == 0 { return Ok(used); }
+        if n == 0 {
+            return Ok(used);
+        }
         used += n;
     }
-    let mut extra = [0u8; 1];
-    if count(read(&mut extra), extra.len())? == 0 { Ok(used) } else { Err(Error::Os(errno::EFBIG)) }
+    if count(read(&mut [0]), 1)? != 0 {
+        return Err(Error::Os(errno::EFBIG));
+    }
+    Ok(used)
+}
+
+/// Временный буфер заполняется по мере чтения. Его данные годны для
+/// замены документа только после успешного чтения и закрытия.
+pub fn read_file_into(path: &str, buf: &mut [u8]) -> Result<usize> {
+    let file = File::open(path, abi::sys::open_flags::O_RDONLY)?;
+    let used = read_bounded(buf, |chunk| crate::read(file.fd(), chunk))?;
+    file.close()?;
+    Ok(used)
+}
+
+/// Записывает все байты и проверяет закрытие. O_TRUNC не даёт атомарной
+/// замены: при ошибке на диске может остаться часть файла. Барьера здесь нет.
+pub fn write_file(path: &str, data: &[u8]) -> Result<()> {
+    use abi::sys::open_flags::{O_WRONLY, O_CREAT, O_TRUNC};
+    let mut file = File::open(path, O_WRONLY | O_CREAT | O_TRUNC)?;
+    file.write_all(data)?;
+    file.close()
 }
 
 /// Одно чтение. Ноль — EOF для непустого буфера; EINTR остаётся ошибкой.
@@ -125,12 +147,6 @@ impl File {
 
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
         read_exact(buf, |part| crate::read(self.fd(), part))
-    }
-
-    /// Read until EOF or detect an oversized file. The buffer may contain
-    /// partial data on error; callers must also check `close` before commit.
-    pub fn read_bounded(&mut self, buf: &mut [u8]) -> Result<usize> {
-        read_bounded(buf, |part| crate::read(self.fd(), part))
     }
 
     pub fn write_all(&mut self, data: &[u8]) -> Result<()> {
@@ -191,6 +207,51 @@ mod tests {
     }
 
     #[test]
+    fn bounded_read_needs_eof_even_at_exact_capacity() {
+        for size in [0, 1, 2047, 2048, 2049] {
+            let input: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut used = 0;
+            let mut buf = [0; 2048];
+            let result = read_bounded(&mut buf, |dest| {
+                assert!(!dest.is_empty());
+                let n = 7.min(dest.len()).min(input.len() - used);
+                dest[..n].copy_from_slice(&input[used..used + n]);
+                used += n;
+                n as i64
+            });
+            assert_eq!(used, size);
+            if size > buf.len() {
+                assert_eq!(result, Err(Error::Os(errno::EFBIG)));
+            } else {
+                assert_eq!(result, Ok(size));
+                assert_eq!(&buf[..size], &input);
+            }
+        }
+        assert_eq!(read_bounded(&mut [], |_| 0), Ok(0));
+        assert_eq!(read_bounded(&mut [], |_| 1), Err(Error::Os(errno::EFBIG)));
+    }
+
+    #[test]
+    fn bounded_read_rejects_bad_counts_and_errors_even_on_the_eof_probe() {
+        for capacity in [1, 2] {
+            for (rc, error) in [
+                (-errno::EINTR, Error::Os(errno::EINTR)),
+                (-errno::EIO, Error::Os(errno::EIO)),
+                (i64::MIN, Error::InvalidResult),
+                (2, Error::InvalidResult),
+            ] {
+                let mut responses = [1, rc].into_iter();
+                let mut buf = [0; 2];
+                assert_eq!(
+                    read_bounded(&mut buf[..capacity], |_| responses.next().unwrap()),
+                    Err(error)
+                );
+                assert!(responses.next().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn short_reads_and_eof_are_distinct() {
         let mut b = [0; 3];
         let mut source = b"abc".iter();
@@ -210,44 +271,4 @@ mod tests {
         assert_eq!(read_exact(&mut b, |_| 4), Err(Error::InvalidResult));
         assert_eq!(read_exact(&mut [], |_| unreachable!()), Ok(()));
     }
-
-    #[test]
-    fn bounded_read_observes_eof_or_overflow_after_short_reads() {
-        for size in [0, 1, 2047, 2048, 2049, 3000] {
-            let mut out = [0u8; 2048];
-            let mut at = 0;
-            let mut eof = false;
-            let got = read_bounded(&mut out, |dst| {
-                assert!(!dst.is_empty());
-                let n = (size - at).min(dst.len()).min(13);
-                for (i, b) in dst[..n].iter_mut().enumerate() { *b = ((at + i) % 251) as u8; }
-                at += n;
-                eof |= n == 0;
-                n as i64
-            });
-            if size <= out.len() {
-                assert_eq!(got, Ok(size));
-                assert!(eof);
-                assert!(out[..size].iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
-            } else {
-                assert_eq!(got, Err(Error::Os(errno::EFBIG)));
-                assert_eq!(at, 2049);
-                assert!(!eof);
-            }
-        }
-        assert_eq!(read_bounded(&mut [], |_| 0), Ok(0));
-        assert_eq!(read_bounded(&mut [], |_| 1), Err(Error::Os(errno::EFBIG)));
-    }
-
-    #[test]
-    fn bounded_read_rejects_bad_counts_and_errors_even_in_eof_probe() {
-        for (error, expected) in [(2, Error::InvalidResult), (i64::MIN, Error::InvalidResult), (-errno::EIO, Error::Os(errno::EIO))] {
-            let mut buf = [0u8; 1];
-            let mut calls = 0;
-            let got = read_bounded(&mut buf, |_| { calls += 1; if calls == 1 { 1 } else { error } });
-            assert_eq!(got, Err(expected));
-            assert_eq!(calls, 2);
-        }
-    }
-
 }

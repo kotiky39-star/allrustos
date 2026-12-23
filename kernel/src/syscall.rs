@@ -24,12 +24,9 @@ use crate::vfs::{self, Handle};
 use crate::window;
 use crate::{time, tty};
 
-mod user_files;
-
 /// Порция копирования между ядром и пользователем.
 const CHUNK: usize = 4096;
-/// Предел длины пути.
-const MAX_PATH: usize = MAX_PATH_BYTES;
+mod user_files;
 
 type SysResult = Result<u64, i64>;
 
@@ -86,7 +83,7 @@ fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {
 
 /// Строка UTF-8 из памяти пользователя (указатель + длина).
 fn user_string(ptr: u64, len: u64) -> Result<String, i64> {
-    if len as usize > MAX_PATH {
+    if len as usize > MAX_PATH_BYTES {
         return Err(errno::ENAMETOOLONG);
     }
     let bytes = copy_from_user(ptr, len as usize)?;
@@ -133,8 +130,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_GETPID => Ok(u64::from(scheduler::current_pid())),
         SYS_GETPPID => Ok(u64::from(scheduler::with_current(|t| t.parent))),
         SYS_SLEEP => {
-            time::sleep_ms(a1.min(86_400_000));
-            if scheduler::current_killed() { Err(errno::EINTR) } else { Ok(0) }
+            match time::sleep_native(a1.min(86_400_000)) {
+                scheduler::SleepOutcome::Elapsed => Ok(0),
+                scheduler::SleepOutcome::Interrupted => Err(errno::EINTR),
+            }
         }
         SYS_WAIT => sys_wait(a1 as i64, a2),
         SYS_UPTIME => Ok(time::uptime_ms()),

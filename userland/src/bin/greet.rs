@@ -8,7 +8,8 @@ entry!(main);
 
 fn main(_args: Args) -> i32 {
     print!("What is your name? ");
-    let mut buf = [0u8; 128];
+    // Вся каноническая строка tty, включая завершающий перевод строки.
+    let mut buf = [0u8; abi::sys::TTY_LINE_BYTES];
     let text = match userland::io::read_text_fd(abi::sys::STDIN, &mut buf) {
         Ok("") => {
             println!();

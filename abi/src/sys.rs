@@ -221,9 +221,33 @@ pub const EV_RESIZED: u64 = 3;
 pub const EV_CLOSED: u64 = 4;
 /// E2b: клавиша (bits 0..7 = ASCII, bit 8 = pressed, bits 16..23 = scancode).
 /// A1: bit 9 = Ctrl, bit 10 = Shift, bit 11 = Alt.
+/// WP12.2: для символов вне ASCII биты 32..52 содержат код Unicode,
+/// младший байт равен нулю. Формат всех прежних клавиш сохранён.
 pub const EV_KEY: u64 = 5;
+
+/// Текстовая часть события клавиатуры.
+pub const fn key_text_bits(ch: char) -> u64 {
+    if ch.is_ascii() { ch as u64 } else { (ch as u64) << 32 }
+}
+
+/// Печатный символ нажатой клавиши. Управляющие клавиши обрабатываются отдельно.
+pub fn key_text(event: u64) -> Option<char> {
+    if event >> 56 != EV_KEY || event & (1 << 8) == 0 { return None; }
+    let low = (event & 0xff) as u8;
+    let high = ((event >> 32) & 0xff_ffff) as u32;
+    let c = match (low, high) {
+        (0x20..=0x7e, 0) => low as char,
+        (0, 0x80..) => char::from_u32(high)?,
+        _ => return None,
+    };
+    (!c.is_control()).then_some(c)
+}
+
 /// F4: колесо мыши (bits 0..7 = дельта i8, вверх положительно).
 pub const EV_SCROLL: u64 = 6;
+
+/// Предел строки канонического tty с учётом перевода строки.
+pub const TTY_LINE_BYTES: usize = 1024;
 
 /// Стандартные дескрипторы.
 pub const STDIN: u64 = 0;

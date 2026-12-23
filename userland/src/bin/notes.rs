@@ -3,9 +3,11 @@
 #![no_main]
 use userland::{create_window, window_fill, window_text, window_resize, destroy_window,
     println, entry, Args, get_event, sleep_ms, error_text, clipboard_set, clipboard_get,
-    open, write, close, io, theme_color};
+    io, theme_color};
 use userland::text as utf8;
-use userland::open_flags::{O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC};
+#[path = "notes/input.rs"]
+mod input;
+use input::{Dialog, Mode};
 entry!(main);
 
 const REV: u32 = 0x8000_0000;
@@ -18,7 +20,6 @@ const WRITTEN_UNCONFIRMED: &[u8] = b"written; flush unconfirmed";
 /// F2: гьютер с нумерацией строк; текст правее разделителя.
 const GUT_W: usize = 24;
 const TEXT_X: usize = 36;
-const NAMEL: usize = 128;
 
 static mut BUF: [u8; CAP] = [0; CAP];
 static mut LEN: usize = 0;
@@ -29,9 +30,6 @@ static mut CUR_H: u32 = 300;
 static mut SEL_A: usize = 0;
 static mut SEL_B: usize = 0;
 static mut HAS_SEL: bool = false;
-static mut MODE: u8 = 0;
-static mut NAME: [u8; NAMEL] = [0; NAMEL];
-static mut NAME_LEN: usize = 0;
 static mut MSG: [u8; 64] = [0; 64];
 static mut MSG_LEN: usize = 0;
 static mut MX: i32 = 0;
@@ -130,17 +128,13 @@ fn total_rows() -> usize {
 fn byte_at_column(s: usize, e: usize, col: usize) -> usize {
     s + utf8::advance(&bytes()[s..e], col)
 }
-fn insert_at(p: usize, added: &[u8]) -> bool {
-    let n = len();
-    if p > n || added.len() > CAP - n { return false; }
-    // SAFETY: p <= n and n + added.len() <= CAP; copy() supports overlapping
-    // document ranges. Added bytes come from a key or the separate clipboard buffer.
-    unsafe {
-        core::ptr::copy(bp().add(p), bp().add(p + added.len()), n - p);
-        core::ptr::copy_nonoverlapping(added.as_ptr(), bp().add(p), added.len());
-    }
-    set_len(n + added.len());
-    true
+fn replace_range(range: (usize, usize), added: &[u8]) -> Option<usize> {
+    // SAFETY: один поток. На время правки BUF[CAP] не заимствован,
+    // входные байты принадлежат клавише или отдельному буферу вставки.
+    let buf = unsafe { core::slice::from_raw_parts_mut(bp(), CAP) };
+    let (size, end) = input::replace(buf, len(), range, added)?;
+    set_len(size);
+    Some(end)
 }
 fn delete_range(a: usize, b: usize) {
     let n = len(); if a >= b || b > n { return; }
@@ -167,82 +161,58 @@ fn msg_str() -> &'static str {
     unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(MSG) as *const u8,
         *core::ptr::addr_of!(MSG_LEN))).unwrap_or("") }
 }
-fn name_str() -> &'static str {
-    // SAFETY: NAME — статический буфер NAMEL (128) байт, NAME_LEN инкрементится в name_push
-    // только при n < NAMEL, поэтому срез целиком внутри статика.
-    unsafe { core::str::from_utf8(core::slice::from_raw_parts(core::ptr::addr_of!(NAME) as *const u8,
-        *core::ptr::addr_of!(NAME_LEN))).unwrap_or("") }
-}
-fn name_push(b: u8) {
-    // SAFETY: один поток; запись в NAME[n] выполняется только после проверки n < NAMEL.
-    unsafe { let n = *core::ptr::addr_of!(NAME_LEN);
-        if n < NAMEL { *(core::ptr::addr_of_mut!(NAME) as *mut u8).add(n) = b; *core::ptr::addr_of_mut!(NAME_LEN) = n + 1; } }
-}
-// SAFETY: один поток; NAME_LEN — Copy-статик, уменьшаем только при n > 0 (указатель не образуется).
-fn name_pop() { unsafe { let n = *core::ptr::addr_of!(NAME_LEN); if n > 0 { *core::ptr::addr_of_mut!(NAME_LEN) = n - 1; } } }
-// SAFETY: один поток; обнуление Copy-статика NAME_LEN через addr_of_mut!, ссылок нет.
-fn name_clear() { unsafe { *core::ptr::addr_of_mut!(NAME_LEN) = 0; } }
-fn build_path(out: &mut [u8]) -> usize {
-    let nm = name_str().as_bytes(); let mut n = 0;
-    if !nm.contains(&b'/') { for &b in b"/docs/" { if n < out.len() { out[n] = b; n += 1; } } }
-    for &b in nm { if n < out.len() { out[n] = b; n += 1; } }
-    n
-}
-fn do_save(smoke_save: bool) {
-    let mut path = [0u8; 200]; let pn = build_path(&mut path);
-    let p = core::str::from_utf8(&path[..pn]).unwrap_or("");
-    let fd = open(p, O_WRONLY | O_CREAT | O_TRUNC);
-    if fd < 0 {
-        set_msg(b"save failed");
-        if smoke_save { println!("notes: smoke save failed (open)"); }
-        return;
-    }
+fn do_save(p: &str, smoke_save: bool) {
     let n = len();
-    // SAFETY: bp() — начало статического BUF[CAP], n = len() и set_len никогда не пишет > CAP.
-    let slice = unsafe { core::slice::from_raw_parts(bp(), n) };
-    let written = write(fd as u64, slice);
-    let closed = close(fd as u64);
-    if written != n as i64 || closed != 0 {
+    if let Err(error) = io::write_file(p, bytes()) {
         set_msg(b"save failed");
-        if smoke_save { println!("notes: smoke save failed (write/close)"); }
+        if smoke_save { println!("notes: smoke save failed ({})", error); }
         return;
     }
     set_msg(WRITTEN_UNCONFIRMED);
     if smoke_save { println!("notes: smoke save complete ({} bytes)", n); }
 }
 fn load_file(p: &str) {
-    let mut file = match io::File::open(p, O_RDONLY) {
-        Ok(f) => f,
-        Err(_) => { set_msg(b"open failed"); return; }
-    };
+    // До проверки EOF и close активный документ и выделение не меняем.
     let mut incoming = [0u8; CAP];
-    let loaded = file.read_bounded(&mut incoming);
-    let closed = file.close();
-    let n = match loaded {
+    let n = match io::read_file_into(p, &mut incoming) {
         Ok(n) => n,
-        Err(io::Error::Os(userland::errno::EFBIG)) => { set_msg(b"file too large"); return; }
-        Err(_) => { set_msg(b"read failed"); return; }
+        Err(io::Error::Os(userland::errno::EFBIG)) => {
+            set_msg(b"file too large");
+            return;
+        }
+        Err(_) => {
+            set_msg(b"open failed");
+            return;
+        }
     };
-    if closed.is_err() { set_msg(b"close failed"); return; }
-    // SAFETY: n <= CAP checked by read_bounded, `incoming` is separate stack
-    // memory, and the single Notes thread owns the document buffer.
-    unsafe { core::ptr::copy_nonoverlapping(incoming.as_ptr(), bp(), n); }
-    set_len(n);
-    set_pos(0); set_top(0); clear_sel(); set_drag(false); set_anchor(0);
+    if replace_range((0, len()), &incoming[..n]).is_none() {
+        set_msg(b"open failed");
+        return;
+    }
+    set_pos(0); set_top(0); clear_sel(); set_drag(false);
     set_msg(b"opened");
 }
-fn do_open() {
-    let mut path = [0u8; 200]; let pn = build_path(&mut path);
-    let p = core::str::from_utf8(&path[..pn]).unwrap_or("");
-    load_file(p);
+fn copy_sel_or_all() -> bool {
+    let (a, b) = if has_sel() { sel() } else { (0, len()) };
+    clipboard_set(&bytes()[a..b]) == 0
 }
-fn copy_sel_or_all() {
-    let n = len();
-    let (a, b) = if has_sel() { sel() } else { (0, n) };
-    // SAFETY: (a,b) — это sel() либо (0, len()); в обоих случаях 0 <= a < b <= len() <= CAP,
-    // поэтому bp().add(a) и длина b - a не выходят за пределы статического BUF[CAP].
-    if b > a { let s = unsafe { core::slice::from_raw_parts(bp().add(a), b - a) }; clipboard_set(s); }
-    else { clipboard_set(b""); }
+
+fn paste() {
+    let mut tmp = [0u8; CAP + 1];
+    let n = clipboard_get(&mut tmp);
+    match input::paste_text(&tmp, n) {
+        Ok([]) => {}
+        Ok(data) => {
+            let range = if has_sel() { sel() } else { (pos(), pos()) };
+            if let Some(end) = replace_range(range, data) {
+                set_pos(end);
+                clear_sel();
+            } else {
+                set_msg(b"document full");
+            }
+        }
+        Err(msg) => set_msg(msg),
+    }
 }
 /// B10: индекс в буфере под точкой (локальные координаты окна).
 fn index_at(x: i32, y: i32) -> usize {
@@ -256,7 +226,7 @@ fn index_at(x: i32, y: i32) -> usize {
     let col = if x < TEXT_X as i32 { 0 } else { ((x - TEXT_X as i32) as usize) / 8 };
     byte_at_column(s, e, col)
 }
-fn redraw(win: u64, follow: bool) {
+fn redraw(win: u64, follow: bool, dialog: &Option<Dialog>) {
     let (w, h) = (cw(), chh());
     let bg = theme_color(0);
     let text = theme_color(4);
@@ -309,8 +279,6 @@ fn redraw(win: u64, follow: bool) {
         }
         y += LINE_H;
     }
-    // SAFETY: один поток; MODE — u8-статик, чтение через addr_of! без создания ссылки.
-    let mode = unsafe { *core::ptr::addr_of!(MODE) };
     // C4: scrollbar справа (целочисленная математика, без FPU).
     if total > rows {
         let sb_w = 6usize;
@@ -328,12 +296,12 @@ fn redraw(win: u64, follow: bool) {
         }
     }
     let by = h.saturating_sub(20);
-    if mode == 1 {
-        window_text(win, PAD_X as u32, by as u32, b"save as:", dim);
-        window_text(win, (PAD_X + 72) as u32, by as u32, name_str().as_bytes(), text);
-    } else if mode == 2 {
-        window_text(win, PAD_X as u32, by as u32, b"open:", dim);
-        window_text(win, (PAD_X + 48) as u32, by as u32, name_str().as_bytes(), text);
+    if let Some(dialog) = dialog {
+        let prompt: &[u8] = if dialog.mode == Mode::Save { b"save as: " } else { b"open: " };
+        let x = PAD_X + prompt.len() * 8;
+        window_text(win, PAD_X as u32, by as u32, prompt, dim);
+        let suffix = dialog.visible(w.saturating_sub(x) / 8);
+        window_text(win, x as u32, by as u32, suffix.as_bytes(), text);
     } else {
         draw_status_line(win, w, by, cr, caret_col, dim);
     }
@@ -364,13 +332,18 @@ fn draw_status_line(win: u64, w: usize, by: usize, cr: usize, caret_col: usize, 
 }
 
 fn main(args: Args) -> i32 {
+    let Ok(operand) = args.operand() else {
+        println!("usage: notes [file]");
+        return 2;
+    };
     println!("notes: creating window...");
     let id = create_window("notes", 200, 100, 400, 300);
     if id < 0 { println!("notes: {}", error_text(id)); return 1; }
     let win = id as u64;
-    let smoke_save = args.get(1) == Some("--smoke-save");
-    if let Some(p) = args.get(1).filter(|_| !smoke_save) { load_file(p); }
-    redraw(win, true);
+    let mut dialog = None;
+    let smoke_save = operand == Some("--smoke-save");
+    if let Some(p) = operand.filter(|_| !smoke_save) { load_file(p); }
+    redraw(win, true, &dialog);
     println!("notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits");
     loop {
         let ev = get_event(win);
@@ -384,7 +357,7 @@ fn main(args: Args) -> i32 {
             if w > 0 && h > 0 && window_resize(win, w, h) == 0 {
                 // SAFETY: один поток; w/h подтверждены window_resize, запись в Copy-статики.
                 unsafe { *core::ptr::addr_of_mut!(CUR_W) = w; *core::ptr::addr_of_mut!(CUR_H) = h; }
-                redraw(win, true);
+                redraw(win, true, &dialog);
             }
             continue;
         }
@@ -399,7 +372,7 @@ fn main(args: Args) -> i32 {
                 let idx = index_at(x, y);
                 set_sel(anchor(), idx);
                 set_pos(idx);
-                redraw(win, true);
+                redraw(win, true, &dialog);
             }
             continue;
         }
@@ -411,7 +384,7 @@ fn main(args: Args) -> i32 {
                     let (x, y) = unsafe { (*core::ptr::addr_of!(MX), *core::ptr::addr_of!(MY)) };
                     let idx = index_at(x, y);
                     set_anchor(idx); set_pos(idx); clear_sel(); set_drag(true);
-                    redraw(win, true);
+                    redraw(win, true, &dialog);
                 }
             } else { set_drag(false); }
             continue;
@@ -421,7 +394,7 @@ fn main(args: Args) -> i32 {
             let max = total_rows().saturating_sub(vis_rows()) as i32;
             let t = topv() as i32;
             set_top((t - i32::from(d) * 3).clamp(0, max) as usize);
-            redraw(win, false);
+            redraw(win, false, &dialog);
             continue;
         }
         if kind == 5 && (ev >> 8) & 1 != 0 {
@@ -429,53 +402,44 @@ fn main(args: Args) -> i32 {
             let sc = (((ev >> 16) & 0xFF) as u8) & 0x7F;
             let ctrl = (ev >> 9) & 1 != 0;
             let shift = (ev >> 10) & 1 != 0;
-            // SAFETY: один поток; MODE — u8-статик, чтение через addr_of! без образования ссылки.
-            let mode = unsafe { *core::ptr::addr_of!(MODE) };
-            if mode != 0 {
-                // SAFETY: один поток; MODE = 0 (обычный режим) — единственное значение besides 1/2.
-                if c == 27 { unsafe { *core::ptr::addr_of_mut!(MODE) = 0; } redraw(win, true); continue; }
-                if c == 13 {
-                    if mode == 1 { do_save(smoke_save); } else { do_open(); }
-                    // SAFETY: один поток; выход из диалога — MODE = 0, других читателей нет.
-                    unsafe { *core::ptr::addr_of_mut!(MODE) = 0; }
-                    redraw(win, true); continue;
-                }
-                if c == 8 { name_pop(); redraw(win, true); continue; }
-                if (0x20..0x7F).contains(&c) { name_push(c); redraw(win, true); continue; }
+            let text = abi::sys::key_text(ev);
+            if let Some(field) = &mut dialog {
+                if c == 27 {
+                    dialog = None;
+                } else if c == 13 {
+                    match field.path() {
+                        Some(path) if field.mode == Mode::Save => do_save(&path, smoke_save),
+                        Some(path) => load_file(&path),
+                        None => set_msg(b"invalid file name"),
+                    }
+                    dialog = None;
+                } else if c == 8 {
+                    field.backspace();
+                } else if let Some(ch) = text {
+                    field.push(ch);
+                } else { continue; }
+                redraw(win, true, &dialog);
                 continue;
             }
             if c == 27 { break; }
             if ctrl && (c == 3 || c == 22 || c == 24) {
                 if c == 22 {
-                    let mut tmp = [0u8; CAP];
-                    let r = clipboard_get(&mut tmp);
-                    if r > 0 {
-                        delete_sel_if_any();
-                        let mut p = pos();
-                        for (raw, scalar) in utf8::scalars(&tmp[..(r as usize).min(CAP)]) {
-                            if scalar.is_some_and(|c| c == '\n' || c == '\t' || !c.is_control()) {
-                                if !insert_at(p, raw) { break; }
-                                p += raw.len();
-                            }
-                        }
-                        set_pos(p);
-                    }
-                } else {
-                    copy_sel_or_all();
-                    if c == 24 && !delete_sel_if_any() { set_len(0); set_pos(0); }
+                    paste();
+                } else if !copy_sel_or_all() {
+                    set_msg(b"clipboard failed");
+                } else if c == 24 && !delete_sel_if_any() {
+                    set_len(0);
+                    set_pos(0);
                 }
-                redraw(win, true); continue;
+                redraw(win, true, &dialog); continue;
             }
-            if ctrl && c == 1 { set_sel(0, len()); set_pos(len()); redraw(win, true); continue; }
-            if ctrl && c == 19 {
-                // SAFETY: один поток; MODE = 1 — переход в диалог «save as», конкурентов нет.
-                unsafe { *core::ptr::addr_of_mut!(MODE) = 1; }
-                name_clear(); redraw(win, true);
-                if smoke_save { println!("notes: smoke save dialog ready"); }
+            if ctrl && c == 1 { set_sel(0, len()); set_pos(len()); redraw(win, true, &dialog); continue; }
+            if ctrl && (c == 19 || c == 15) {
+                dialog = Some(Dialog::new(if c == 19 { Mode::Save } else { Mode::Open }));
+                redraw(win, true, &dialog);
+                if smoke_save && c == 19 { println!("notes: smoke save dialog ready"); }
                 continue;
             }
-            // SAFETY: один поток; MODE = 2 — переход в диалог «open», других владельцев нет.
-            if ctrl && c == 15 { unsafe { *core::ptr::addr_of_mut!(MODE) = 2; } name_clear(); redraw(win, true); continue; }
             let n = len();
             let mut p = pos();
             let mut dirty = true;
@@ -486,12 +450,14 @@ fn main(args: Args) -> i32 {
                     delete_range(before, p);
                     p = before;
                 }
-            } else if c == 13 {
-                delete_sel_if_any(); p = pos();
-                if insert_at(p, b"\n") { p += 1; }
-            } else if (0x20..0x7F).contains(&c) {
-                delete_sel_if_any(); p = pos();
-                if insert_at(p, &[c]) { p += 1; }
+            } else if let Some(ch) = if c == 13 { Some('\n') } else { text } {
+                let range = if has_sel() { sel() } else { (p, p) };
+                if let Some(end) = replace_range(range, ch.encode_utf8(&mut [0; 4]).as_bytes()) {
+                    p = end;
+                    clear_sel();
+                } else {
+                    set_msg(b"document full");
+                }
             } else if c == 0 {
                 // SAFETY: один поток; SEL_A читается только при has_sel(), адрес через addr_of!.
                 let a = if has_sel() { unsafe { *core::ptr::addr_of!(SEL_A) } } else { p };
@@ -522,7 +488,7 @@ fn main(args: Args) -> i32 {
                 }
             } else { dirty = false; }
             set_pos(p.min(len()));
-            if dirty { redraw(win, true); }
+            if dirty { redraw(win, true, &dialog); }
         }
     }
     destroy_window(win);

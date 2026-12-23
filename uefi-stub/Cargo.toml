@@ -11,6 +11,10 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[features]
+# Диагностическое наблюдение, не выбор устройства.
+wp163-boot-origin = []
+
 [dependencies]
 abi = { path = "../abi" }
 

@@ -19,13 +19,12 @@ use core::sync::atomic::Ordering;
 use abi::sys::errno;
 
 use crate::arch::{cpu, percpu};
-use crate::keyboard::{self, Key};
+use crate::keyboard::{self, Key, line::{ShellLine, common_prefix}};
 use crate::scheduler::{self, Pid, TaskKind};
 use crate::shell_jobs::{Jobs, StartError, State as JobState};
 use crate::{acpi, console, desktop, interrupts, memory, process, rtc, time, tty, vfs};
 
 const HISTORY_MAX: usize = 32;
-const MAX_LINE: usize = 200;
 
 /// Встроенные команды и их описание (для help и автодополнения).
 const COMMANDS: &[(&str, &str)] = &[
@@ -56,12 +55,16 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mouse", "mouse <50..400>: pointer sensitivity in percent"),
     ("theme", "theme <dark|light>: switch Orbita theme (diagnostic)"),
     ("accent", "accent <aurora|ochre|indigo|magenta>: switch Orbita accent"),
-    ("notes", "open notes window (text editor demo)"),
+    ("notes", "notes [file]: open a text editor window"),
     ("ps", "list tasks and processes"),
     ("jobs", "list shell background jobs; jobs -c clears completed"),
     ("kill", "kill <pid...>: terminate processes"),
     ("run", "run <program> [args]: start an ELF program"),
     ("sleep", "sleep <ms>: pause the shell"),
+    #[cfg(feature="wp87-witness")]
+    ("pmsleepcheck", "pmsleepcheck <slot> <ticket>: measure SYS_SLEEP"),
+    #[cfg(feature="wp87-witness")]
+    ("idleirqcheck", "idleirqcheck <slot> <ticket>: inspect idle AP"),
     ("cpuinfo", "CPU, APIC, timer and interrupt counters"),
     ("colors", "ANSI color test"),
     ("wp86check", "verify a real pinned task on every online CPU"),
@@ -118,13 +121,6 @@ fn parse_number(s: &str) -> Option<u64> {
         u64::from_str_radix(hex, 16).ok()
     } else {
         s.parse().ok()
-    }
-}
-
-/// Выводит курсор на `n` позиций влево (CSI 0 D означало бы 1 — не шлём).
-fn cursor_left(n: usize) {
-    if n > 0 {
-        crate::print!("\x1b[{}D", n);
     }
 }
 
@@ -262,105 +258,42 @@ impl Shell {
     // Редактор строки.
     // ------------------------------------------------------------------
 
-    fn replace_line(buf: &mut Vec<u8>, cursor: &mut usize, new: &[u8]) {
-        cursor_left(*cursor);
-        crate::print!("\x1b[K");
-        console::write_bytes(new);
-        buf.clear();
-        buf.extend_from_slice(new);
-        *cursor = buf.len();
-    }
-
     /// Читает строку; None — ввод отменён Ctrl+C.
     fn read_line(&mut self) -> Option<String> {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut cursor = 0usize;
+        let mut line = ShellLine::default();
         let mut hist = self.history.len();
-        let mut draft: Vec<u8> = Vec::new();
+        let mut draft = String::new();
         loop {
-            let event = keyboard::read_key();
-            match event.key {
+            match keyboard::read_key().key {
                 Key::Enter => {
                     crate::print!("\n");
                     break;
                 }
-                Key::Char(3) => {
+                Key::Char('\x03') => {
                     crate::print!("^C\n");
                     return None;
                 }
-                Key::Char(12) => {
+                Key::Char('\x0c') => {
                     console::clear();
                     self.prompt();
-                    console::write_bytes(&buf);
-                    cursor_left(buf.len() - cursor);
-                }
-                Key::Char(1) | Key::Home => {
-                    cursor_left(cursor);
-                    cursor = 0;
-                }
-                Key::Char(5) | Key::End => {
-                    if buf.len() > cursor {
-                        crate::print!("\x1b[{}C", buf.len() - cursor);
-                    }
-                    cursor = buf.len();
-                }
-                Key::Char(0x15) => {
-                    let tail = buf.split_off(cursor);
-                    cursor_left(cursor);
-                    crate::print!("\x1b[K");
-                    console::write_bytes(&tail);
-                    cursor_left(tail.len());
-                    buf = tail;
-                    cursor = 0;
-                }
-                Key::Char(c) if (0x20..0x7F).contains(&c) => {
-                    if buf.len() < MAX_LINE {
-                        buf.insert(cursor, c);
-                        console::write_bytes(&buf[cursor..]);
-                        cursor += 1;
-                        cursor_left(buf.len() - cursor);
-                    }
-                }
-                Key::Backspace if cursor > 0 => {
-                    cursor -= 1;
-                    buf.remove(cursor);
-                    crate::print!("\x08");
-                    console::write_bytes(&buf[cursor..]);
-                    crate::print!(" ");
-                    cursor_left(buf.len() - cursor + 1);
-                }
-                Key::Delete if cursor < buf.len() => {
-                    buf.remove(cursor);
-                    console::write_bytes(&buf[cursor..]);
-                    crate::print!(" ");
-                    cursor_left(buf.len() - cursor + 1);
-                }
-                Key::Left if cursor > 0 => {
-                    cursor -= 1;
-                    crate::print!("\x1b[D");
-                }
-                Key::Right if cursor < buf.len() => {
-                    cursor += 1;
-                    crate::print!("\x1b[C");
+                    line.redraw(console::print_fmt);
                 }
                 Key::Up if hist > 0 => {
                     if hist == self.history.len() {
-                        draft = buf.clone();
+                        draft = String::from(line.text());
                     }
                     hist -= 1;
-                    let line = self.history[hist].clone();
-                    Self::replace_line(&mut buf, &mut cursor, line.as_bytes());
+                    line.replace(&self.history[hist], console::print_fmt);
                 }
                 Key::Down if hist < self.history.len() => {
                     hist += 1;
-                    let line = if hist == self.history.len() { draft.clone() } else { self.history[hist].clone().into_bytes() };
-                    Self::replace_line(&mut buf, &mut cursor, &line);
+                    line.replace(self.history.get(hist).unwrap_or(&draft), console::print_fmt);
                 }
-                Key::Tab => self.complete(&mut buf, &mut cursor),
-                _ => {}
+                Key::Tab => self.complete(&mut line),
+                key => line.edit(key, console::print_fmt),
             }
         }
-        let line = String::from_utf8(buf).ok()?;
+        let line = line.finish();
         let trimmed = line.trim();
         if !trimmed.is_empty() && self.history.last().map(|s| s.as_str()) != Some(trimmed) {
             if self.history.len() == HISTORY_MAX {
@@ -372,14 +305,15 @@ impl Shell {
     }
 
     /// Автодополнение слова под курсором.
-    fn complete(&mut self, buf: &mut Vec<u8>, cursor: &mut usize) {
-        let start = buf[..*cursor].iter().rposition(|&b| b == b' ').map(|p| p + 1).unwrap_or(0);
-        let word = String::from_utf8_lossy(&buf[start..*cursor]).into_owned();
-        let first_word = !buf[..start].iter().any(|&b| b != b' ');
+    fn complete(&mut self, line: &mut ShellLine) {
+        let prefix = line.before();
+        let start = prefix.rfind(' ').map_or(0, |p| p + 1);
+        let word = &prefix[start..];
+        let first_word = prefix[..start].trim().is_empty();
         let mut candidates: Vec<String> = Vec::new();
         let (dir_part, name_part) = match word.rfind('/') {
             Some(p) => (String::from(&word[..=p]), String::from(&word[p + 1..])),
-            None => (String::new(), word.clone()),
+            None => (String::new(), String::from(word)),
         };
         if first_word && dir_part.is_empty() {
             for (name, _) in COMMANDS {
@@ -407,22 +341,15 @@ impl Shell {
         if candidates.is_empty() {
             return;
         }
-        let mut common = candidates[0].clone();
-        for c in &candidates[1..] {
-            let len = common.bytes().zip(c.bytes()).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
-            common.truncate(len);
+        let mut common = candidates[0].as_str();
+        for candidate in &candidates[1..] {
+            common = common_prefix(common, candidate);
         }
         if candidates.len() > 1 {
-            common = String::from(common.trim_end_matches([' ', '/']));
+            common = common.trim_end_matches([' ', '/']);
         }
         if common.len() > name_part.len() {
-            let suffix = &common.as_bytes()[name_part.len()..];
-            for (i, &b) in suffix.iter().enumerate() {
-                buf.insert(*cursor + i, b);
-            }
-            console::write_bytes(&buf[*cursor..]);
-            *cursor += suffix.len();
-            cursor_left(buf.len() - *cursor);
+            line.insert(&common[name_part.len()..], console::print_fmt);
         } else if candidates.len() > 1 {
             crate::print!("\n");
             for c in &candidates {
@@ -430,8 +357,7 @@ impl Shell {
             }
             crate::print!("\n");
             self.prompt();
-            console::write_bytes(buf);
-            cursor_left(buf.len() - *cursor);
+            line.redraw(console::print_fmt);
         }
     }
 
@@ -635,7 +561,7 @@ impl Shell {
                 outln!(self, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} (RTC)", t.year, t.month, t.day, t.hour, t.minute, t.second);
             }
             "meminfo" | "free" => self.cmd_meminfo(),
-            "notes" => self.cmd_notes(),
+            "notes" => self.cmd_notes(args),
             "sysinfo" => self.cmd_sysinfo(),
             "screenshot" => self.cmd_screenshot(args),
             "mouse" => self.cmd_mouse(args),
@@ -648,6 +574,17 @@ impl Shell {
                 Some(ms) => time::sleep_ms(ms),
                 None => errln!("usage: sleep <milliseconds>"),
             },
+            #[cfg(feature="wp87-witness")]
+            "pmsleepcheck"|"idleirqcheck" => {
+                let result = match args {
+                    [slot,ticket] => match (slot.parse::<u32>(),ticket.parse::<u32>()) {
+                        (Ok(s), Ok(t)) => crate::time::audit::run(s,t,cmd=="idleirqcheck"),
+                        _ => Err("invalid argument"),
+                    },
+                    _ => Err("expected slot and ticket"),
+                };
+                if let Err(why)=result {crate::serial_println!("wp87: UNOBSERVED {}",why);}
+            }
             "cpuinfo" => self.cmd_cpuinfo(),
             "colors" => self.cmd_colors(),
             "wp86check" => self.cmd_wp86check(args),
@@ -714,7 +651,7 @@ impl Shell {
             .unwrap_or_default();
         outln!(self, "{}Programs in /bin (ring 3):{} {}", bold, reset, programs.join(" "));
         outln!(self, "Run a program by name; append '&' to run it in the background.");
-        outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+L clears.");
+        outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+L clears. Alt+Shift: EN/RU.");
         outln!(self, "Redirect built-in output with '> file' or '>> file'.");
         outln!(self, "Use $NAME for an exported value. Single quotes and backslash preserve literals.");
     }
@@ -938,8 +875,11 @@ impl Shell {
     }
 
     /// C3c: открыть окно notes (записная книжка, принимает ввод с клавиатуры).
-    fn cmd_notes(&mut self) {
-        self.run_program("notes", &[], true);
+    fn cmd_notes(&mut self, args: &[&str]) {
+        if args.len() > 1 {
+            return errln!("usage: notes [file]");
+        }
+        self.run_program("notes", args, true);
     }
 
     /// C3a: снимок системы в отдельном окне (read-only, без своей задачи).
@@ -1208,15 +1148,20 @@ impl Shell {
             let ids: Vec<String> = a.cpus.as_slice().iter().map(|id| alloc::format!("{}", id)).collect();
             outln!(self, "MADT APIC IDs: {}{}", ids.join(", "), if a.cpus.truncated { " (truncated)" } else { "" });
         }
-        outln!(
-            self,
-            "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
-            interrupts::apic::id(),
-            cpus,
-            crate::smp::online_cpus(),
-            interrupts::timer_source(),
-            time::HZ
-        );
+        if time::tickless() {
+            outln!(self, "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: TSC-deadline, tickless",
+                    interrupts::apic::id(), cpus, crate::smp::online_cpus());
+        } else {
+            outln!(
+                self,
+                "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
+                interrupts::apic::id(),
+                cpus,
+                crate::smp::online_cpus(),
+                interrupts::timer_source(),
+                time::HZ
+            );
+        }
         let pc = percpu::current();
         outln!(
             self,
