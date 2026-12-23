@@ -1,7 +1,7 @@
 //! Композитор: единственный владелец фреймбуфера после хэндовера.
 //!
 //! Архитектура C1b:
-//!   * `backbuffer`/`wallpaper`/`frame`/патч курсора — **локальные** переменные
+//!   * `backbuffer`/`wallpaper`/`taskbar`/патч курсора — **локальные** переменные
 //!     задачи: их больше никто не трогает, поэтому static-замки не нужны и
 //!     класс deadlock с вложенными SpinLock исчезает.
 //!   * Единственное разделяемое состояние — реестр окон [`crate::window`].
@@ -23,137 +23,72 @@
 
 use alloc::vec::Vec;
 
-use crate::console::{self, status_row};
+use crate::console;
 use crate::desktop;
 use crate::framebuffer::Framebuffer;
-use crate::gfx::{self, PixelFormat, Surface, SurfaceStamp};
+use crate::gfx::{self, PixelFormat, ShadowLevel, ShadowParams, Surface};
 use crate::mouse;
 use crate::theme;
-use crate::theme::adaptive::{Cache as InkCache, Rect as InkRect, Revision as InkRevision};
 use crate::window;
-
-#[path = "compositor/imprints.rs"]
-mod imprints;
-
-pub(crate) fn imprint_hit(x: i32, y: i32) -> Option<(window::WindowId, window::ImprintKey)> {
-    imprints::hit(x, y)
-}
-
-const QUICK_SIZE: usize = 24;
-const QUICK_COMPACT_H: usize = 16;
-
-#[derive(Clone, Copy)]
-struct QuickSettings {
-    screen: (usize, usize),
-    area: gfx::Rect,
-}
-
-// Как у отпечатков: координаты ввода принадлежат предъявленному кадру,
-// а не рассчитанной на этот момент (но ещё не показанной) раскладке.
-#[derive(Clone, Copy)]
-struct PresentedControls {
-    quick: Option<QuickSettings>,
-    pulser: Option<desktop::PulserLayout>,
-}
-
-static CONTROLS_PRESENTED: crate::sync::SpinLock<PresentedControls> =
-    crate::sync::SpinLock::new("quick_settings_presented", PresentedControls { quick: None, pulser: None });
-
-fn caption_covers_quick(area: gfx::Rect, win: &WinSnap) -> bool {
-    let (gx, gy, gw, by) = window::caption_group(win.w);
-    // Включаем всю капсулу и 24px цели; y+group_h охватывает нижнее
-    // кольцо кнопки. Проверяем и clipped origin paint, и оригинальный hit.
-    let gh = (by - gy + window::BTN + 1).max(28);
-    [(win.x, win.y), (win.x.max(0), win.y.max(0))].into_iter().any(|(x, y)| {
-        let qx = area.x as i64;
-        let qy = area.y as i64;
-        let cx = i64::from(x) + gx as i64;
-        let cy = i64::from(y) + gy as i64;
-        qx < cx + gw as i64 && cx < qx + area.w as i64
-            && qy < cy + gh as i64 && cy < qy + area.h as i64
-    })
-}
-
-fn window_occludes_status(area: gfx::Rect, win: &WinSnap) -> bool {
-    let overlaps = |x: i32, y: i32, h: usize| {
-        let qx = area.x as i64;
-        let qy = area.y as i64;
-        let (x, y) = (i64::from(x), i64::from(y));
-        qx < x + win.w as i64 && x < qx + area.w as i64
-            && qy < y + h as i64 && y < qy + area.h as i64
-    };
-    // Учитываем тело окна и фактическую (clipped) позицию отрисовки его шапки.
-    overlaps(win.x, win.y, win.h) || overlaps(win.x.max(0), win.y.max(0), window::TITLE_H)
-}
-
-fn quick_settings_layout(w: usize, h: usize, windows: &[WinSnap]) -> Option<QuickSettings> {
-    if w < 200 || h < 150 { return None; }
-    let right = w / 2 + status_row::WIDTH / 2 + 8;
-    let left = w / 2 - status_row::WIDTH / 2 - 8 - QUICK_SIZE;
-    let find_near = |y, under_windows| {
-        for offset in 0..=96 {
-            for x in [Some(right + offset), left.checked_sub(offset)].into_iter().flatten() {
-                if x < 4 || x + QUICK_SIZE > w - 4 { continue; }
-                let area = gfx::Rect { x, y, w: QUICK_SIZE, h: QUICK_COMPACT_H };
-                if !desktop::PulserLayout::fits_below(area, w, h) { return None; }
-                let covered = windows.iter().any(|win| {
-                    if under_windows { window_occludes_status(area, win) }
-                    else { caption_covers_quick(area, win) }
-                });
-                if !covered { return Some(QuickSettings { screen: (w, h), area }); }
-            }
-        }
-        None
-    };
-    // Сначала ближайший свободный сосед часов в верхней полосе. Если
-    // она закрыта целиком, редкий fallback ищет по тем же смещениям ниже,
-    // сохраняя капсулы окон и отдельное место под модальный Пульт.
-    find_near(0, true).or_else(|| find_near(56, false)).or_else(|| find_near(96, false))
-}
-
-pub(crate) fn pulser_modal(w: usize, h: usize) -> bool {
-    let shown = CONTROLS_PRESENTED.lock();
-    desktop::is_pulser_open() || shown.pulser.is_some_and(|p| p.screen == (w, h))
-}
-
-pub(crate) fn pulser_presented_hit(x: i32, y: i32, w: usize, h: usize) -> Option<desktop::PulserAction> {
-    let shown = CONTROLS_PRESENTED.lock().pulser?;
-    if shown.screen != (w, h) || desktop::pulser_epoch() != Some(shown.epoch) { return None; }
-    shown.hit(x, y)
-}
-
-/// Единственная область верхней видимой кнопки «Пульт».
-pub(crate) fn quick_settings_hit(x: i32, y: i32, w: usize, h: usize) -> bool {
-    let shown = CONTROLS_PRESENTED.lock().quick;
-    let Some(target) = shown.filter(|s| s.screen == (w, h)) else { return false };
-    let (Ok(x0), Ok(y0)) = (usize::try_from(x), usize::try_from(y)) else { return false };
-    let r = target.area;
-    if !(r.x <= x0 && x0 < r.x + r.w && r.y <= y0 && y0 < r.y + r.h) {
-        return false;
-    }
-    // Между кадрами новое окно могло уже подойти к прежней кнопке Пульта.
-    // Не забираем ни одну уже существующую цель заголовка.
-    !matches!(window::top_at(x, y), Some((_, window::HitRegion::Minimize
-        | window::HitRegion::Maximize | window::HitRegion::Close)))
-}
-
-fn draw_quick_settings(surface: &mut Surface, rect: Option<QuickSettings>, open: bool, ink: &mut InkCache<4>, rev: InkRevision) {
-    let Some(gfx::Rect { x, y, w, h }) = rect.map(|r| r.area) else { return };
-    let fill = desktop::neutral_caption(if open { theme::raised() } else { theme::surface() });
-    gfx::rect_rounded_fill(surface, x, y, w, h, 5, fill);
-    // Three 16px sliders, sampled through this exact silhouette after the fill.
-    const SLIDERS: [u16; 16] = [
-        0, 0x1800, 0x7ffe, 0x1800,
-        0, 0, 0x0180, 0x7ffe,
-        0x0180, 0, 0, 0x0300,
-        0x7ffe, 0x0300, 0, 0,
-    ];
-    let clip = InkRect::new(x as i32, y as i32, w, h);
-    let _ = ink.icon16(surface, (x + (w - 16) / 2) as i32, (y + (h - 16) / 2) as i32, &SLIDERS, clip, rev);
-}
 
 const CURSOR_W: usize = 12;
 const CURSOR_H: usize = 19;
+
+// =============================================================================
+// WP15.3: тени окон (DESIGN.md §4.5)
+//
+// Маска — размытая альфа-подложка скруглённого прямоугольника, считается ОДИН
+// раз и кэшируется по (ширина, высота, радиус, уровень, тема). Композитор
+// владеет кэшем как локальной переменной задачи — замки не нужны.
+// =============================================================================
+
+/// Отступ маски вокруг фигуры: 3 прохода blur по `blur` отсчётов в каждую
+/// сторону дают суммарный разлёт 3*blur (DESIGN.md §4.5) + 1 px запас.
+fn shadow_pad(params: ShadowParams) -> usize {
+    params.blur * 3 + 1
+}
+
+/// Максимальный отступ маски для расширения зон перекрытия (`overlaps`).
+/// Покрывает lg-тень, самую большую; тени остальных уровней меньше.
+const SHADOW_MARK_PAD: usize = 3 * 8 + 1; // lg: blur=8
+
+/// Кэшированная маска тени.
+struct ShadowMask {
+    w: usize,
+    h: usize,
+    r: usize,
+    level: ShadowLevel,
+    light: bool,
+    pad: usize,
+    surface: Surface,
+}
+
+/// Найти или построить маску для окна w×h радиуса r уровня level.
+/// Возвращает индекс в кэше; при OOM — None (кадр строится без тени).
+/// Маска строится только при совпадении всех ключей, включая уровень темы:
+/// смена темы очищает кэш вместе с обоями (см. main.rs).
+fn shadow_mask(
+    cache: &mut Vec<ShadowMask>,
+    fmt: PixelFormat,
+    w: usize,
+    h: usize,
+    r: usize,
+    level: ShadowLevel,
+) -> Option<usize> {
+    let params = gfx::shadow_params(level);
+    let pad = shadow_pad(params);
+    let light = theme::is_light();
+    if let Some(i) = cache
+        .iter()
+        .position(|m| m.w == w && m.h == h && m.r == r && m.level == level && m.light == light)
+    {
+        return Some(i);
+    }
+    let surface = gfx::build_shadow_mask(fmt, w, h, r, params)?;
+    let idx = cache.len();
+    cache.push(ShadowMask { w, h, r, level, light, pad, surface });
+    Some(idx)
+}
 
 /// Стрелка курсора: 0 — прозрачно, 2 — контур, 3 — заливка.
 #[rustfmt::skip]
@@ -242,17 +177,15 @@ struct WinSnap {
     focused: bool,
     /// true iff w.state == WindowState::Normal (WindowState не Copy).
     normal: bool,
-    chrome_hot: Option<window::HitRegion>,
-    /// В снимке — запрошенный растр; в кэше — фактически скопированный.
-    surface_stamp: SurfaceStamp,
+    /// Поколение поверхности окна: растёт на каждой записи в неё.
+    surf_gen: u64,
+    /// F2: dirty-прямоугольник поверхности (peek, без сброса).
+    dirty: gfx::Rect,
 }
 
 /// Снимок видимых окон в порядке возрастания z. Замок берётся и отпускается
 /// на каждое окно; тяжёлых копирований нет (в отличие от blit).
-fn snapshot_windows(mx: i32, my: i32) -> Vec<WinSnap> {
-    let caption = window::top_at(mx, my).filter(|(_, area)| {
-        matches!(area, window::HitRegion::Minimize | window::HitRegion::Maximize | window::HitRegion::Close)
-    });
+fn snapshot_windows() -> Vec<WinSnap> {
     window::visible_zordered()
         .into_iter()
         .filter_map(|id| {
@@ -264,8 +197,8 @@ fn snapshot_windows(mx: i32, my: i32) -> Vec<WinSnap> {
                 h: w.h,
                 focused: w.focused,
                 normal: w.state == window::WindowState::Normal,
-                chrome_hot: caption.filter(|(target, _)| *target == id).map(|(_, area)| area),
-                surface_stamp: w.surface.stamp(),
+                surf_gen: w.surface.generation(),
+                dirty: w.surface.peek_dirty(),
             })
         })
         .collect()
@@ -286,54 +219,121 @@ fn same_layout(prev: &[WinSnap], cur: &[WinSnap]) -> bool {
         })
 }
 
-/// Окна непрозрачны, без внешнего halo; окклюзия по их реальным границам.
+/// Перекрываются ли прямоугольники двух окон (экраннные координаты).
+/// Для WP15.3 прямоугольники расширены на отступ тени: пересборка обязана
+/// задевать и область под маской, иначе тень верхнего окна останется
+/// «висящей» поверх изменённого нижнего (или будет съедена его blit'ом).
 fn overlaps(a: &WinSnap, b: &WinSnap) -> bool {
-    let (ax, ay, bx, by) = (a.x as i64, a.y as i64, b.x as i64, b.y as i64);
-    ax < bx + b.w as i64 && bx < ax + a.w as i64
-        && ay < by + b.h as i64 && by < ay + a.h as i64
+    let pad = SHADOW_MARK_PAD as i32;
+    a.x - pad < b.x + b.w as i32 + pad
+        && b.x - pad < a.x + a.w as i32 + pad
+        && a.y - pad < b.y + b.h as i32 + pad
+        && b.y - pad < a.y + a.h as i32 + pad
 }
 
-/// Одно окно копируется под прежним замком WINDOWS. Приложение могло
-/// заменить backing между snapshot и blit: запоминаем только то, что
-/// действительно скопировали, и сбрасываем только damage этого буфера.
-fn blit_window(bb: &mut Surface, s: &mut WinSnap, full_rebuild: bool) -> bool {
-    window::with_window_mut(s.id, |w| {
-        if w.state == window::WindowState::Minimized
-            || (s.x, s.y, s.w, s.h, s.focused, s.normal)
-                != (w.x, w.y, w.w, w.h, w.focused, w.state == window::WindowState::Normal)
-        {
-            // Снимок z/перекрытий теперь не подходит; следующая композиция
-            // восстановит сцену из обоев, вместо фиксации устаревшей геометрии.
-            return false;
+/// Уровень тени окна: активное — lg, неактивное — md (DESIGN.md §4.5:
+/// shadow-lg «активное окно, лаунчер, меню…», shadow-md «неактивные окна»).
+/// Развёрнутое (maximized) окно тени не имеет: оно занимает экран целиком,
+/// тень не видна, а маска размером с экран стоила бы дорого.
+fn window_shadow(s: &WinSnap) -> Option<gfx::ShadowLevel> {
+    if !s.normal {
+        return None;
+    }
+    Some(if s.focused { gfx::ShadowLevel::Lg } else { gfx::ShadowLevel::Md })
+}
+
+/// WP15.3: нарисовать тень окна на backbuffer. При полной пересборке —
+/// непосредственно ПЕРЕД blit'ом окна: слой тени под телом корректен (тело
+/// непрозрачно и перекрывает собственную тень). Маска берётся из кэша
+/// (строится один раз на (w, h, r, level, light)); тень уровня lg — у
+/// активного окна, md — у неактивных. При OOM кадр строится без тени.
+///
+/// `clip` — при частичной пересборке: область, затёртая dirty-blit'ом
+/// нижележащих окон. Тень восстанавливается ТОЛЬКО в ней, иначе повторное
+/// наложение всей маски затемнило бы нетронутые участки вдвое.
+fn draw_window_shadow(
+    bb: &mut Surface,
+    shadows: &mut Vec<ShadowMask>,
+    s: &WinSnap,
+    clip: Option<(i32, i32, usize, usize)>,
+) {
+    let Some(level) = window_shadow(s) else {
+        return;
+    };
+    let params = gfx::shadow_params(level);
+    let fmt = bb.format();
+    let Some(idx) = shadow_mask(shadows, fmt, s.w, s.h, theme::radius::LG, level) else {
+        return;
+    };
+    let m = &shadows[idx];
+    let pad = m.pad as i32;
+    // Зона возможной тени окна: маска (с разлётом) вокруг тела.
+    let zone_x = s.x - pad;
+    let zone_y = s.y - pad;
+    let (zone_w, zone_h) = (m.surface.width() as i32, m.surface.height() as i32);
+    if let Some((cx, cy, cw, ch)) = clip {
+        // Ранний выход: clip не пересекает зону — тень перерисовывать нечего.
+        if cx >= zone_x + zone_w || cx + cw as i32 <= zone_x || cy >= zone_y + zone_h || cy + ch as i32 <= zone_y {
+            return;
         }
-        let stamp = w.surface.stamp();
-        let live_dirty = w.surface.peek_dirty();
-        let width = w.w.min(w.surface.width());
-        let height = w.h.min(w.surface.height());
-        let r = if full_rebuild || stamp.instance != s.surface_stamp.instance || live_dirty.is_empty() {
-            gfx::Rect { x: 0, y: 0, w: width, h: height }
+    }
+    // Маска позиционируется так, чтобы фигура (окно) попала точно в окно,
+    // а разлёт тени остался снаружи; под телом окна тень не рисуем (skip).
+    gfx::draw_shadow_on(
+        bb,
+        &m.surface,
+        s.x - pad,
+        s.y - pad,
+        params,
+        Some((s.x, s.y, s.w, s.h)),
+        clip,
+    );
+}
+
+/// Blit окна. F2-fix2: раннего return больше нет — вызывающий (rebuild) сам
+/// решает, кого blit'ить. Пустой dirty при частичной пересборке означает
+/// «помечен как окклюдер»: восстанавливаем полным blit_all, иначе нижнее окно
+/// проступит сквозь нас. Заголовок и грип рисуем при любом blit, dirty
+/// сбрасываем в обеих ветках.
+fn blit_window(bb: &mut Surface, s: &WinSnap, full_rebuild: bool) {
+    let _ = window::with_window_mut(s.id, |w| {
+        if full_rebuild || s.dirty.is_empty() {
+            bb.blit_all(&w.surface, w.x, w.y);
         } else {
-            // Старый больший backing не должен торчать из окна после restore.
-            gfx::Rect {
-                x: live_dirty.x, y: live_dirty.y,
-                w: live_dirty.w.min(width.saturating_sub(live_dirty.x)),
-                h: live_dirty.h.min(height.saturating_sub(live_dirty.y)),
-            }
-        };
-        if !r.is_empty() {
-            bb.blit_from(&w.surface, w.x + r.x as i32, w.y + r.y as i32, r.x, r.y, r.w, r.h);
+            let sx = s.dirty.x;
+            let sy = s.dirty.y;
+            bb.blit_from(&w.surface, w.x + sx as i32, w.y + sy as i32, sx, sy, s.dirty.w, s.dirty.h);
         }
-        desktop::draw_titlebar(
-            bb, w.x, w.y, w.w, &w.title, w.focused,
-            w.state == window::WindowState::Maximized,
+        // C1d-2a: заголовок поверх поверхности — всегда.
+        desktop::draw_titlebar(bb, w.x, w.y, w.w, &w.title, w.focused);
+        // Окно «Орбиты»: скруглённая рамка 1 px вокруг всего окна (DESIGN.md §5.1).
+        // Активное — `accent` 45% поверх `border`, неактивное — `border`. Тень
+        // окна уже нарисована через `draw_window_shadow` (WP15.3).
+        let frame = if w.focused { theme::active_border() } else { theme::border() };
+        gfx::rect_rounded_outline(
+            bb,
+            w.x.max(0) as usize,
+            w.y.max(0) as usize,
+            w.w,
+            w.h,
+            theme::radius::LG,
+            frame,
         );
         w.surface.reset_dirty();
-        s.surface_stamp = stamp;
-        true
-    }).unwrap_or(false)
+    });
 }
 
-/// Пересобрать чистую сцену: обои с иконками и отпечатками -> окна по z.
+/// Прямоугольник, который реально затёрт blit'ом окна (полный или dirty).
+/// Нужен частичной пересборке: восстановление тени в затёртой области.
+fn blit_rect(s: &WinSnap, full: bool) -> (i32, i32, usize, usize) {
+    if full || s.dirty.is_empty() {
+        (s.x, s.y, s.w, s.h)
+    } else {
+        (s.x + s.dirty.x as i32, s.y + s.dirty.y as i32, s.dirty.w, s.dirty.h)
+    }
+}
+
+/// Пересобрать backbuffer: обои -> видимые окна по z -> панель задач.
 ///
 /// F1: если раскладка кадра не изменилась ([`same_layout`]), обои НЕ
 /// перерисовываются, а окна blit'ятся начиная с первого изменившегося и ВСЕ
@@ -344,15 +344,21 @@ fn blit_window(bb: &mut Surface, s: &mut WinSnap, full_rebuild: bool) -> bool {
 /// поэтому полное окно консоли ~2.3 МиБ под замком роняло пакеты PS/2.
 /// При рисовании в одном окне теперь blit'ится только оно.
 ///
+/// WP15.3: тени рисуются ТОЛЬКО при полной пересборке, сразу перед blit'ом
+/// окна. При частичной раскладка не менялась — тень в backbuffer уже лежит,
+/// повторное смешивание затемнило бы её вдвое (а dirty-blit окна поверх неё
+/// корректен: тело окна непрозрачно и перекрывает собственную тень).
+/// Развёрнутые окна тени не имеют — [`window_shadow`] возвращает None.
 fn rebuild(
     bb: &mut Surface,
     wallpaper: &Surface,
-    cur: &mut [WinSnap],
+    taskbar: &Surface,
+    screen_h: usize,
+    cur: &[WinSnap],
     cache: &mut Vec<WinSnap>,
-    force_full: bool,
-) -> bool {
-    let mut coherent = true;
-    if !force_full && same_layout(cache, cur) {
+    shadows: &mut Vec<ShadowMask>,
+) {
+    if same_layout(cache, cur) {
         // Частичная пересборка с окклюзией (F2-fix3):
         //  * mark — изменившиеся окна И все верхние, перекрывающие их;
         //  * force — верхнее помеченное окно, перекрывающее помеченное нижнее,
@@ -365,7 +371,7 @@ fn rebuild(
         let mut force: Vec<bool> = Vec::new();
         force.resize(n, false);
         for i in 0..n {
-            if cur[i].surface_stamp != cache[i].surface_stamp || cur[i].chrome_hot != cache[i].chrome_hot {
+            if cur[i].surf_gen != cache[i].surf_gen {
                 mark[i] = true;
             }
         }
@@ -394,128 +400,49 @@ fn rebuild(
             if !mark[i] {
                 continue;
             }
-            let replaced = cur[i].surface_stamp.instance != cache[i].surface_stamp.instance;
-            coherent &= blit_window(bb, &mut cur[i], force[i] || replaced);
+            blit_window(bb, &cur[i], force[i]);
+            // WP15.3: blit нижнего окна затёр часть теней вышележащих
+            // (в зоне разлёта вокруг их тел). Восстанавливаем тень каждого
+            // помеченного верхнего окна ровно в затёртой области (clip):
+            // повторное наложение всей маски затемнило бы нетронутое вдвое.
+            // Окна, чьи тени мог затронуть blit, гарантированно помечены:
+            // overlaps() расширен на отступ тени (SHADOW_MARK_PAD).
+            let rect = blit_rect(&cur[i], force[i]);
+            for j in (i + 1)..n {
+                if mark[j] {
+                    draw_window_shadow(bb, shadows, &cur[j], Some(rect));
+                }
+            }
         }
     } else {
         // Полная: раскладка изменилась (окно создано/закрыто/сдвинуто/
         // сменился фокус или z) — под окнами могли открыться обои.
         bb.blit_all(wallpaper, 0, 0);
-        for s in cur.iter_mut() {
-            coherent &= blit_window(bb, s, true);
+        for s in cur {
+            // WP15.3: тень окна под его телом (см. draw_window_shadow).
+            draw_window_shadow(bb, shadows, s, None);
+            blit_window(bb, s, true);
         }
     }
-    if coherent {
-        *cache = cur.to_vec();
-    }
-    coherent
-}
+    *cache = cur.to_vec();
 
-/// Запоминаем загрязнённую область каждого слоя отдельно: верхняя строка и
-/// нижняя полка не заставляют каждый раз копировать прямоугольник во весь экран.
-fn paint_layer(frame: &mut Surface, rect: &mut gfx::Rect, draw: impl FnOnce(&mut Surface)) {
-    frame.reset_dirty();
-    draw(frame);
-    *rect = frame.peek_dirty();
-}
-
-fn copy_damage(dst: &mut Surface, src: &Surface, r: gfx::Rect) {
-    if !r.is_empty() {
-        dst.blit_from(src, r.x as i32, r.y as i32, r.x, r.y, r.w, r.h);
+    // Глобальная строка состояния поверх окон (C1d-1): не ездит при drag.
+    console::with_status_surface(|s| bb.blit_all(s, 0, 0));
+    let ty = screen_h - desktop::TASKBAR_HEIGHT;
+    bb.blit_all(taskbar, 0, ty as i32);
+    // C5c: контур будущего размера поверх всего (курсор рисуется отдельно).
+    if let Some((x, y, rw, rh)) = window::resize_hint() {
+        gfx::rect_outline(bb, x.max(0) as usize, y.max(0) as usize, rw, rh, theme::accent());
     }
-}
-
-struct OutputLayers {
-    previous: [gfx::Rect; 8],
-    status_previous: gfx::Rect,
-    status_ink: InkCache<8>,
-    status_scene_revision: u64,
-    shelf_ink: InkCache<64>,
-    upper_ink: InkCache<4>,
-    shelf_scene_revision: u64,
-}
-
-impl OutputLayers {
-    const fn new() -> Self {
-        Self {
-            previous: [gfx::Rect::empty(); 8],
-            status_previous: gfx::Rect::empty(),
-            status_ink: InkCache::new(),
-            status_scene_revision: 0,
-            shelf_ink: InkCache::new(),
-            upper_ink: InkCache::new(),
-            shelf_scene_revision: 0,
-        }
-    }
-}
-
-fn compose_output(
-    clean: &mut Surface,
-    frame: &mut Surface,
-    layers: &mut OutputLayers,
-    wallpaper_revision: u64,
-    wallpaper_changed: bool,
-    controls: PresentedControls,
-    windows: &[WinSnap],
-) {
-    // Предыдущие меню, метки и полка жили только в frame. Сейчас под ними
-    // восстанавливаются настоящие пиксели сцены, включая окна, а не обои наугад.
-    let damage = clean.peek_dirty();
-    let shelf_top = clean.height().saturating_sub(desktop::SHELF_OVERLAY_HEIGHT);
-    if !damage.is_empty() && damage.y.saturating_add(damage.h) > shelf_top {
-        layers.shelf_scene_revision = layers.shelf_scene_revision.wrapping_add(1);
-    }
-    if !damage.is_empty() && damage.y < status_row::HEIGHT {
-        layers.status_scene_revision = layers.status_scene_revision.wrapping_add(1);
-    }
-    if wallpaper_changed {
-        layers.shelf_ink.clear();
-        layers.upper_ink.clear();
-        layers.status_ink.clear();
-    }
-    let old = &mut layers.previous;
-    for rect in *old {
-        copy_damage(frame, clean, rect);
-    }
-    copy_damage(frame, clean, layers.status_previous);
-    copy_damage(frame, clean, damage);
-    clean.reset_dirty();
-
-    let status_revision = InkRevision::new(wallpaper_revision, theme::generation(), layers.status_scene_revision);
-    let status_ink = &mut layers.status_ink;
-    paint_layer(frame, &mut layers.status_previous, |f| {
-        if let Some(clock) = console::status_snapshot()
-            && let Some(area) = clock.bounds(f.width(), f.height())
-            && !windows.iter().any(|win| window_occludes_status(area, win))
-        {
-            // Окно поверх часов: убираем целое время, а не оставляем
-            // обрывки глифов. При освобождении области центр неизменен.
-            clock.draw(area, f, status_ink, status_revision);
-        }
-    });
-    let upper_ink = &mut layers.upper_ink;
-    let open = controls.pulser.is_some();
-    let upper_revision = InkRevision::new(wallpaper_revision, theme::generation(), u64::from(open));
-    paint_layer(frame, &mut old[0], |f| draw_quick_settings(f, controls.quick, open, upper_ink, upper_revision));
-    let shelf_ink = &mut layers.shelf_ink;
-    let shelf_revision = InkRevision::new(wallpaper_revision, theme::generation(), layers.shelf_scene_revision);
-    paint_layer(frame, &mut old[1], |f| desktop::draw_shelf_cached(f, shelf_ink, shelf_revision));
-    paint_layer(frame, &mut old[2], |f| {
-        // Это временный контур намерения при resize, не обводка окна.
-        if let Some((x, y, w, h)) = window::resize_hint() {
-            gfx::rect_outline(f, x.max(0) as usize, y.max(0) as usize, w, h, theme::accent());
-        }
-    });
-    paint_layer(frame, &mut old[3], desktop::draw_launcher);
-    paint_layer(frame, &mut old[4], |f| {
-        if let Some(pulser) = controls.pulser { desktop::draw_pulser(f, pulser); }
-    });
-    paint_layer(frame, &mut old[5], desktop::draw_notifications);
-    paint_layer(frame, &mut old[6], desktop::draw_shelf_menu);
-    paint_layer(frame, &mut old[7], |f| {
-        let (w, h) = (f.width(), f.height());
-        desktop::draw_ctx(f, w, h);
-    });
+    // WP15.6: Лаунчер «Ядро» поверх всего.
+    desktop::draw_launcher(bb);
+    // WP15.7: Пульт / Панель быстрых настроек поверх всего.
+    desktop::draw_pulser(bb);
+    // WP15.8: Уведомления-капсулы поверх всего.
+    desktop::draw_notifications(bb);
+    // F3: контекстное меню правого клика — поверх всех слоёв.
+    let ctx_w = bb.width();
+    desktop::draw_ctx(bb, ctx_w, screen_h);
 }
 
 /// Сохраняет фон под курсором и рисует спрайт (overlay во фреймбуфер).
@@ -588,19 +515,14 @@ extern "C" fn compositor_main(_arg: u64) {
         crate::println!("\x1b[33m[warn]\x1b[0m compositor: out of memory for wallpaper");
         return;
     };
-    let Some(mut frame) = Surface::new(w, h, fmt) else {
-        crate::println!("\x1b[33m[warn]\x1b[0m compositor: out of memory for output");
+    let Some(mut taskbar) = Surface::new(w, desktop::TASKBAR_HEIGHT, fmt) else {
+        crate::println!("\x1b[33m[warn]\x1b[0m compositor: out of memory for taskbar");
         return;
     };
 
     desktop::draw_wallpaper(&mut wallpaper);
     crate::deskicons::draw(&mut wallpaper);
-    let mut deck = imprints::paint(&mut wallpaper);
-    let mut backdrop_changed = true;
-    // Пустой валидный кадр не равен недостроенному. После гонки с закрытием
-    // последнего окна нужно очистить прежний растр, даже при cur.is_empty().
-    let mut scene_invalidated = false;
-    let mut output_layers = OutputLayers::new();
+    desktop::draw_taskbar(&mut taskbar);
 
     let mut patch = Patch::new();
 
@@ -612,12 +534,15 @@ extern "C" fn compositor_main(_arg: u64) {
     let mut last_icons_gen = crate::deskicons::generation();
     // F1: раскладка прошлого кадра (для частичной пересборки).
     let mut cache: Vec<WinSnap> = Vec::new();
+    // WP15.3: кэш размытых теневых масок (см. ShadowMask). Живёт в задаче
+    // композитора; при смене темы сбрасывается вместе с кэшем раскладки.
+    let mut shadows: Vec<ShadowMask> = Vec::new();
     let mut last_clock = 0u64;
     let mut prev_cursor: Option<(i32, i32)> = None;
     let mut last_hint = None;
     let mut prev_resize_cursor = false;
     // C3: прошлая сигнатура hover — триггер пересборки при наведении.
-    let mut last_hover_sig = (u64::MAX, u64::MAX, None);
+    let mut last_hover_sig = u64::MAX;
 
     loop {
         if crate::scheduler::current_killed() {
@@ -626,13 +551,7 @@ extern "C" fn compositor_main(_arg: u64) {
         let (mx, my) = mouse::position();
         let cursor_moved = prev_cursor != Some((mx, my));
         prev_cursor = Some((mx, my));
-        let caption_hover = match window::top_at(mx, my) {
-            Some((id, window::HitRegion::Minimize)) => (u64::from(id) << 2) | 1,
-            Some((id, window::HitRegion::Maximize)) => (u64::from(id) << 2) | 2,
-            Some((id, window::HitRegion::Close)) => (u64::from(id) << 2) | 3,
-            _ => 0,
-        };
-        let hsig = (desktop::hover_signature(mx, my, w, h), caption_hover, pulser_presented_hit(mx, my, w, h));
+        let hsig = desktop::hover_signature(mx, my, w, h);
         if hsig != last_hover_sig {
             last_hover_sig = hsig;
             window::bump();
@@ -640,15 +559,19 @@ extern "C" fn compositor_main(_arg: u64) {
 
         let wgen = window::generation();
         let tgen = theme::generation();
-        let igen = crate::deskicons::generation();
-        let live_deck = imprints::visible_keys(w, h);
-        if tgen != last_theme_gen || igen != last_icons_gen || live_deck != imprints::deck_keys(&deck) {
+        if tgen != last_theme_gen {
             last_theme_gen = tgen;
+            desktop::draw_wallpaper(&mut wallpaper);
+            crate::deskicons::draw(&mut wallpaper);
+            cache.clear();
+            shadows.clear();
+        }
+        let igen = crate::deskicons::generation();
+        if igen != last_icons_gen {
             last_icons_gen = igen;
             desktop::draw_wallpaper(&mut wallpaper);
             crate::deskicons::draw(&mut wallpaper);
-            deck = imprints::paint(&mut wallpaper);
-            backdrop_changed = true;
+            cache.clear();
         }
         let now = crate::time::uptime_ms();
         let clock_ticked = now.saturating_sub(last_clock) >= 1000;
@@ -667,12 +590,11 @@ extern "C" fn compositor_main(_arg: u64) {
         let shape_changed = resize_cursor != prev_resize_cursor;
         prev_resize_cursor = resize_cursor;
 
-        let wgen_changed = wgen != last_wgen;
+                let wgen_changed = wgen != last_wgen;
         let mut rebuilt = false;
-        if wgen_changed || clock_ticked || hint_changed || backdrop_changed || scene_invalidated {
-            let mut cur = snapshot_windows(mx, my);
-            let force_full = backdrop_changed || scene_invalidated;
-            let same = !force_full && same_layout(&cache, &cur);
+        if wgen_changed || clock_ticked || hint_changed {
+            let cur = snapshot_windows();
+            let same = same_layout(&cache, &cur);
             let due = now
                 .saturating_sub(LAST_REBUILD_MS.load(core::sync::atomic::Ordering::Relaxed))
                 >= REBUILD_MIN_MS;
@@ -680,48 +602,23 @@ extern "C" fn compositor_main(_arg: u64) {
             // IRQ), поэтому ограничена REBUILD_MIN_MS. Частичная дешёвая —
             // её не ограничиваем: иначе рисование в окне lag'ало бы на 30 мс.
             if same || due {
-                LAST_REBUILD_MS.store(now, core::sync::atomic::Ordering::Relaxed);
-                scene_invalidated = !rebuild(&mut backbuffer, &wallpaper, &mut cur, &mut cache, force_full);
-                if !scene_invalidated {
-                    // Сдвигаем часы только при предъявленном тике. Частый
-                    // blink консоли не должен сбрасывать их секундный период.
-                    if clock_ticked {
-                        last_clock = now;
-                    }
-                    let quick = quick_settings_layout(w, h, &cur);
-                    let offered = desktop::pulser_epoch();
-                    let pulser = quick.and_then(|q| {
-                        desktop::PulserLayout::anchored(q.area, w, h, offered?)
-                    });
-                    let controls = PresentedControls { quick, pulser };
-                    compose_output(
-                        &mut backbuffer, &mut frame, &mut output_layers,
-                        wallpaper.generation(), backdrop_changed, controls, &cur,
-                    );
-                    fb.blit_surface_all(&frame, 0, 0);
-                    // Интерактивные цели относятся к только что показанным
-                    // пикселям, а не к уже подготовленному будущему кадру.
-                    {
-                        let mut shown = CONTROLS_PRESENTED.lock();
-                        *shown = controls;
-                        if controls.pulser.is_none() && let Some(epoch) = offered {
-                            // Невидимый Пульт больше не забирает следующий
-                            // Close. Более новый запрос не закрываем.
-                            desktop::retire_pulser(epoch);
-                        }
-                    }
-                    imprints::publish(deck);
-                    desktop::publish_shelf();
-                    crate::deskicons::publish_drawn();
-                    backdrop_changed = false;
-                    last_wgen = wgen;
-                    last_hint = hint;
-                    rebuilt = true;
-                    // Полный blit затёр старый курсор (в backbuffer его нет).
-                    patch.valid = false;
+                // C2b: на панели кнопки окон (focus/minimized), поэтому
+                // перерисовываем её при любой пересборке кадра.
+                desktop::draw_taskbar(&mut taskbar);
+                // last_clock сдвигаем ТОЛЬКО при тике: иначе blink консоли
+                // (каждые 500 мс, wgen растёт) не даст дойти до 1000, и часы
+                // замрут.
+                if clock_ticked {
+                    last_clock = now;
                 }
-                // Неполный backbuffer не показываем; явная инвалидность
-                // запросит одну полную пересборку в штатном бюджете 30мс.
+                LAST_REBUILD_MS.store(now, core::sync::atomic::Ordering::Relaxed);
+                rebuild(&mut backbuffer, &wallpaper, &taskbar, h, &cur, &mut cache, &mut shadows);
+                fb.blit_surface_all(&backbuffer, 0, 0);
+                last_wgen = wgen;
+                last_hint = hint;
+                rebuilt = true;
+                // Полный blit затёр старый курсор (в backbuffer его нет).
+                patch.valid = false;
             }
         }
 

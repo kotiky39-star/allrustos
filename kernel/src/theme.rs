@@ -17,9 +17,6 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-#[path = "adaptive_contrast.rs"]
-pub mod adaptive;
-
 // =============================================================================
 // Токены тем (docs/DESIGN.md §4.1)
 // =============================================================================
@@ -326,6 +323,16 @@ pub fn shadow() -> u32 { RT_SHADOW.load(Ordering::Relaxed) }
 pub fn accent() -> u32 { RT_ACCENT.load(Ordering::Relaxed) }
 pub fn accent_hover() -> u32 { RT_ACCENT_HOVER.load(Ordering::Relaxed) }
 
+/// Активная обводка окна: `accent` 45 % поверх `border` (DESIGN.md §5.1).
+pub fn active_border() -> u32 {
+    let accent = accent();
+    let border = border();
+    let a = ACTIVE_BORDER_ALPHA;
+    let r = (a * ((accent >> 16) & 0xFF) + (255 - a) * ((border >> 16) & 0xFF)) / 255;
+    let g = (a * ((accent >> 8) & 0xFF) + (255 - a) * ((border >> 8) & 0xFF)) / 255;
+    let b = (a * (accent & 0xFF) + (255 - a) * (border & 0xFF)) / 255;
+    (r << 16) | (g << 8) | b
+}
 /// Текст на залитой акцентом поверхности.
 pub fn on_accent() -> u32 { RT_ON_ACCENT.load(Ordering::Relaxed) }
 pub fn cursor_color(i: usize) -> u32 { CURSOR_PALETTE[i.min(3)] }

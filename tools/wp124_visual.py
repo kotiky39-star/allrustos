@@ -71,7 +71,7 @@ def palette_ready(frame, light):
     return True
 
 
-def presented_frame(machine, light, palette=palette_ready):
+def presented_frame(machine, light):
     # Строка «theme applied» подтверждает изменение палитры, не предъявление
     # GOP-кадра. Монитор может ещё вернуть предыдущую тему. Не ждать совпадения
     # с эталоном: первый кадр с новой палитрой проверяется сразу и без повторов.
@@ -80,7 +80,7 @@ def presented_frame(machine, light, palette=palette_ready):
     while time.monotonic() < deadline:
         frame = capture(machine, 1024, 768)
         probes += 1
-        if palette(frame, light):
+        if palette_ready(frame, light):
             print(f"visual: palette presented after {probes} capture(s)")
             return frame
     raise ValueError(f"palette not presented after {probes} captures")
@@ -100,7 +100,7 @@ def check_frame(baseline, frame, *, light):
     return passed, rows
 
 
-def check_guest(machine, report, *, palette=palette_ready, compare=check_frame, baseline_check=None):
+def check_guest(machine, report):
     """Perform the stock shell action and capture newly presented GOP RGB in each phase."""
     evidence = Path(tempfile.mkdtemp(prefix="wp124-visual-", dir="build")).resolve()
 
@@ -110,7 +110,7 @@ def check_guest(machine, report, *, palette=palette_ready, compare=check_frame, 
         machine.type(f"theme {theme}\n")
         if not machine.wait_for(f"theme {theme} applied, palette generation ", 10):
             raise ValueError(f"{phase}: no fresh theme acknowledgement")
-        frame = presented_frame(machine, light, palette)
+        frame = presented_frame(machine, light)
         (evidence / f"{phase}.ppm").write_bytes(f"P6\n{WIDTH} {HEIGHT}\n255\n".encode() + frame)
         return frame
 
@@ -122,16 +122,14 @@ def check_guest(machine, report, *, palette=palette_ready, compare=check_frame, 
         if not machine.wait_for("accent aurora applied, palette generation ", 10):
             raise ValueError("no fresh accent acknowledgement")
         baseline = grab("dark", False)
-        if baseline_check is not None:
-            baseline_check(baseline)
         report(f"WP12.4 {phase}", True, str(evidence))
         phase = "light contrast"
         light = grab("light", True)
-        ok, rows = compare(baseline, light, light=True)
+        ok, rows = check_frame(baseline, light, light=True)
         report(f"WP12.4 {phase}", ok, "; ".join(rows))
         phase = "dark restored"
         restored = grab("restored", False)
-        ok, rows = compare(baseline, restored, light=False)
+        ok, rows = check_frame(baseline, restored, light=False)
         report(f"WP12.4 {phase}", ok, "; ".join(rows))
     except (OSError, ValueError) as exc:
         report(f"WP12.4 {phase}", False, str(exc))

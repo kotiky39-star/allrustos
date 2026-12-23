@@ -22,9 +22,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::sys::errno::{EAGAIN, EINVAL, ENOMEM, ESRCH};
-#[cfg(feature = "wp116-boot-elf-pair")]
-use abi::sys::errno::{EBUSY, ECHILD};
+use abi::sys::errno::{EAGAIN, EBUSY, ECHILD, EINVAL, ENOMEM, ESRCH};
 
 use crate::arch::idt::{self, TrapFrame};
 use crate::arch::{cpu, gdt, percpu};
@@ -178,13 +176,11 @@ pub struct TaskInfo {
     pub home_cpu: u32,
 }
 
-#[cfg(feature = "wp116-boot-elf-pair")]
 mod gui_reaper;
 #[cfg(feature = "wp116-statusd-restart")]
 mod live_status;
 #[cfg(feature = "wp116-statusd-restart")]
 mod status_role;
-#[cfg(feature = "wp116-boot-elf-pair")]
 use gui_reaper::{Birth, GuiReaper, Refusal};
 
 struct Scheduler {
@@ -192,7 +188,6 @@ struct Scheduler {
     idle_count: usize,
     next_pid: Pid,
     foreground: Pid,
-    #[cfg(feature = "wp116-boot-elf-pair")]
     gui_reaper: GuiReaper,
     #[cfg(feature = "wp116-statusd-restart")]
     status_lane: status_role::Gate<live_status::Peers>,
@@ -504,9 +499,7 @@ pub fn init() {
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
     *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1,
-        idle_count: 1, foreground: 0,
-        #[cfg(feature = "wp116-boot-elf-pair")]
-        gui_reaper: GuiReaper::default(),
+        idle_count: 1, foreground: 0, gui_reaper: GuiReaper::default(),
         #[cfg(feature = "wp116-statusd-restart")]
         status_lane: status_role::Gate::new(crate::time::HZ),
     });
@@ -575,28 +568,26 @@ pub fn is_running() -> bool {
     SCHED.lock().is_some()
 }
 
-fn insert_task(task: Task, foreground: bool, #[cfg(feature = "wp116-boot-elf-pair")] birth: Birth) -> Result<Pid, i64> {
-    insert_task_inner(task, foreground, #[cfg(feature = "wp116-boot-elf-pair")] birth,
+fn insert_task(task: Task, foreground: bool, birth: Birth) -> Result<Pid, i64> {
+    insert_task_inner(task, foreground, birth,
         #[cfg(feature = "wp116-statusd-restart")]
         None)
 }
 
-fn insert_task_inner(mut task: Task, foreground: bool, #[cfg(feature = "wp116-boot-elf-pair")] birth: Birth,
+fn insert_task_inner(mut task: Task, foreground: bool, birth: Birth,
     #[cfg(feature = "wp116-statusd-restart")] status: Option<live_status::Launch>,
 ) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
-    #[cfg(feature = "wp116-boot-elf-pair")]
-    {
-        task.parent = sched.gui_reaper.resolve(birth, task.parent, |pid| {
-            let owner = sched.tasks.get(&pid)?;
-            (!owner.is_idle && !owner.killed && !matches!(owner.state, TaskState::Zombie(_)))
-                .then_some(owner.kind)
-        }).map_err(|why| match why {
-            Refusal::AlreadyRegistered => EBUSY,
-            Refusal::NoShellForInit | Refusal::NoInit => ECHILD,
-        })?;
-    }
+    // Resolve the desktop owner under the same lock used for ready and exit.
+    task.parent = sched.gui_reaper.resolve(birth, task.parent, |pid| {
+        let owner = sched.tasks.get(&pid)?;
+        (!owner.is_idle && !owner.killed && !matches!(owner.state, TaskState::Zombie(_)))
+            .then_some(owner.kind)
+    }).map_err(|why| match why {
+        Refusal::AlreadyRegistered => EBUSY,
+        Refusal::NoShellForInit | Refusal::NoInit => ECHILD,
+    })?;
     if sched.tasks.len() - sched.idle_count >= MAX_NONIDLE_TASKS {
         return Err(EAGAIN);
     }
@@ -626,7 +617,6 @@ fn insert_task_inner(mut task: Task, foreground: bool, #[cfg(feature = "wp116-bo
         }
     }
     sched.tasks.insert(pid, Box::new(task));
-    #[cfg(feature = "wp116-boot-elf-pair")]
     sched.gui_reaper.publish(birth, pid);
     #[cfg(feature = "wp116-statusd-restart")]
     if birth == Birth::Init { sched.status_lane.register(pid, crate::time::ticks()); }
@@ -695,7 +685,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
-    }, false, #[cfg(feature = "wp116-boot-elf-pair")] Birth::Inherit)
+    }, false, Birth::Inherit)
 }
 
 /// Параметры нового пользовательского процесса.
@@ -721,23 +711,21 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
 /// When opening the terminal for a pipeline's first task, publish the
 /// foreground PID before the ready task can reach ring 3 on another CPU.
 pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Result<Pid, i64> {
-    spawn_user_inner(spec, foreground, #[cfg(feature = "wp116-boot-elf-pair")] Birth::Inherit)
+    spawn_user_inner(spec, foreground, Birth::Inherit)
 }
 
 /// Register the boot-only ring-3 init before making it runnable.
-#[cfg(feature = "wp116-boot-elf-pair")]
 pub(crate) fn spawn_gui_init(spec: UserTaskSpec) -> Result<Pid, i64> {
     spawn_user_inner(spec, false, Birth::Init)
 }
 
 /// Kernel GUI caller; ordinary SYS_SPAWN never chooses this role.
-#[cfg(feature = "wp116-boot-elf-pair")]
 pub(crate) fn spawn_desktop(spec: UserTaskSpec) -> Result<Pid, i64> {
     spawn_user_inner(spec, false, Birth::Desktop)
 }
 
-fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, #[cfg(feature = "wp116-boot-elf-pair")] birth: Birth) -> Result<Pid, i64> {
-    insert_task(make_user_task(spec)?, foreground, #[cfg(feature = "wp116-boot-elf-pair")] birth)
+fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, birth: Birth) -> Result<Pid, i64> {
+    insert_task(make_user_task(spec)?, foreground, birth)
 }
 
 fn make_user_task(spec: UserTaskSpec) -> Result<Task, i64> {
@@ -1249,11 +1237,9 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
         sched.status_lane.reaped(parent, pid, crate::time::ticks());
         return Reap::Done(pid, code, task);
     }
-    #[cfg(feature = "wp116-boot-elf-pair")]
-    let waiting_init = sched.gui_reaper.wait_when_empty(parent, filter, block);
-    #[cfg(not(feature = "wp116-boot-elf-pair"))]
-    let waiting_init = false;
-    if !sched.tasks.values().any(|t| matches(t)) && !waiting_init {
+    if !sched.tasks.values().any(|t| matches(t))
+        && !sched.gui_reaper.wait_when_empty(parent, filter, block)
+    {
         return Reap::NoChildren;
     }
     if block {
@@ -1282,7 +1268,6 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
             task.state = TaskState::Zombie(code);
             task.parent
         };
-        #[cfg(feature = "wp116-boot-elf-pair")]
         let new_parent = sched.gui_reaper.retire(current, parent, new_parent);
         for task in sched.tasks.values_mut() {
             if task.parent == current && task.pid != current && !task.is_idle {
