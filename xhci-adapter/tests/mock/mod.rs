@@ -463,7 +463,9 @@ impl Platform for MemoryPlatform {
         let mut s = self.0.w();
         assert!(s.owned && s.mapped && s.pinned && !s.detached);
         assert_eq!(s.sts & 0x800, 0);
-        let previous = s.log.last().copied();
+        // A fresh time sample can fall between Publish and its doorbell;
+        // it does not operate on this register bus or any DMA region.
+        let previous = s.log.iter().rev().copied().find(|e| *e != Event::Clock);
         s.log.push(Event::W32(a, v));
         s.mutated = true;
         match (a, v) {

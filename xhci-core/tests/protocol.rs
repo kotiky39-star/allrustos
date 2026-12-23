@@ -31,6 +31,7 @@ enum Access {
     RegWrite(u32,u32),
     EventRead(u16),
     WideWrite(u32,u64),
+    FinalPublish,
 }
 
 #[derive(Clone, Copy)]
@@ -246,7 +247,14 @@ impl Interface for Model {
         self.buf[index(r)][p..p+4].copy_from_slice(&value.to_le_bytes());
     }
 
-    fn release_to_device(&mut self) {self.bus.push(Bus::Publish);}
+    fn release_to_device(&mut self) {
+        // The independently pinned QA oracle distinguishes final release
+        // (after control ownership) from the earlier status-to-cycle fence.
+        if matches!(self.bus.last(),Some(Bus::Data(Dma::Commands,12,_))) {
+            self.spend_inside(Access::FinalPublish);
+        }
+        self.bus.push(Bus::Publish);
+    }
     fn acquire_from_device(&mut self) {self.bus.push(Bus::Acquire);}
     fn now_us(&mut self)->u64 {self.time}
     fn relax(&mut self) {
@@ -627,3 +635,61 @@ fn distinct_high_completion_pointer_with_equal_low_half_is_rejected() {
 
 #[path = "total_budget/mod.rs"]
 mod total_budget_cases;
+
+fn final_publish_issue_case(elapsed: i64, expect: Option<Error>) {
+    let (mut m,mut c)=running();
+    let before=m.time;
+    let ticks=m.hw_ticks;
+    let register_count=m.reg_trace().len();
+    m.in_callback=Some((Access::FinalPublish,elapsed));
+    let observed=c.noop(&mut m,budget()).map(|r|r.command_trb);
+    assert_eq!(m.in_callback,None);
+    assert_eq!(m.time,before.checked_add_signed(elapsed).unwrap());
+    assert_eq!(m.hw_ticks,ticks);
+    if let Some(error)=expect {
+        assert_eq!(observed,Err(error));
+        assert_eq!(m.command_count,0,"no new doorbell after invalid final release");
+        assert_eq!(m.reg_trace().len(),register_count);
+        assert!(c.has_programmed_dma());
+        assert_eq!(c.phase(),Phase::Failed);
+        assert_eq!(c.noop(&mut m,budget()),Err(Error::WrongPhase));
+        c.observe_halt(&mut m,budget()).unwrap();
+        assert_eq!(c.phase(),Phase::ObservedHalted);
+    } else {
+        assert_eq!(observed,Ok(BASE));
+        assert_eq!(m.command_count,1);
+        assert_eq!(c.phase(),Phase::Running);
+    }
+}
+
+#[test]
+fn final_publish_just_before_the_exclusive_edge_still_rings_once() {
+    final_publish_issue_case(19,None);
+}
+
+#[test]
+fn final_publish_exact_deadline_never_rings() {
+    final_publish_issue_case(20,Some(Error::Timeout(Stage::NoOp)));
+}
+
+#[test]
+fn final_publish_after_deadline_never_rings() {
+    final_publish_issue_case(21,Some(Error::Timeout(Stage::NoOp)));
+}
+
+#[test]
+fn final_publish_clock_regression_never_rings() {
+    final_publish_issue_case(-1,Some(Error::ClockWentBack(Stage::NoOp)));
+}
+
+#[test]
+fn slow_doorbell_that_started_in_time_is_not_cancelled_or_counted_as_success() {
+    let (mut m,mut c)=running();
+    m.in_callback=Some((Access::RegWrite(0x2000,0),20));
+    assert_eq!(c.noop(&mut m,budget()),Err(Error::Timeout(Stage::NoOp)));
+    assert_eq!(m.in_callback,None);
+    assert_eq!(m.command_count,1);
+    assert_eq!(m.reg_trace().last(),Some(&Bus::W32(0x2000,0)));
+    assert_eq!(c.phase(),Phase::Failed);
+    assert!(c.has_programmed_dma());
+}

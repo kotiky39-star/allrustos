@@ -333,6 +333,10 @@ impl Controller {
         let ptr = self.cmd.submit_noop(port, self.plan.physical(Dma::Commands));
         wait.check(port)?;
         port.release_to_device();
+        // The final release itself can consume the remaining deadline. Take
+        // a fresh in-window sample before issuing another device operation.
+        // This cannot cancel a doorbell callback once it has been issued.
+        wait.check(port)?;
         port.write_reg32(self.regs.db, 0);
         let mut pending = 0u32;
 
