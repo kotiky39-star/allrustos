@@ -31,7 +31,8 @@ fn update() {
     let now = rtc::now();
     let scroll_mark = if crate::console::view_offset() > 0 { " [SCROLL]" } else { "" };
     let left = format!(
-        "COS  |  {} tasks  |  mem {} / {} MiB  |  fg pid {}{}",
+        "COS [{}]  |  {} tasks  |  mem {} / {} MiB  |  fg pid {}{}",
+        crate::keyboard::layout(),
         scheduler::task_count(),
         used_mib,
         total_mib,

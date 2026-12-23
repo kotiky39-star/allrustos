@@ -9,13 +9,24 @@
 
 use alloc::vec::Vec;
 
-use abi::boot::{BootInfo, efi_memory_type};
+use abi::boot::BootInfo;
+#[cfg(not(feature = "wp131-live-vfs"))]
+use abi::boot::efi_memory_type;
 
-use super::{PAGE_SIZE, memory_map, phys_to_virt};
+use super::{PAGE_SIZE, phys_to_virt};
+#[cfg(not(feature = "wp131-live-vfs"))]
+use super::memory_map;
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::SpinLock;
 
 const LOW_RESERVED: u64 = 0x10_0000;
+#[cfg(feature = "wp131-live-vfs")]
+#[path = "frame/live_owner.rs"]
+mod live_owner;
+#[cfg(feature = "wp131-live-vfs")]
+#[allow(unused_imports)] // no runtime caller before independent Live phase review
+pub(crate) use live_owner::{FinalCr3Frames, LiveFrameError, init_live_allocator, reserve_final_cr3_frames, try_release_live_frame};
+
 
 struct FrameAllocator {
     bitmap: *mut u64,
@@ -24,6 +35,8 @@ struct FrameAllocator {
     usable_frames: u64,
     free_frames: u64,
     next_word: usize,
+    #[cfg(feature = "wp131-live-vfs")]
+    ownership: live_owner::State,
 }
 
 // SAFETY: битовая карта — память ядра в HHDM; доступ сериализован замком FRAMES.
@@ -47,6 +60,9 @@ pub fn init_refcounts() {
 
 /// Устанавливает начальный счётчик ссылок для фрейма (обычно 1).
 pub fn set_ref(phys: u64, n: u32) {
+    #[cfg(feature = "wp131-live-vfs")]
+    let _owner = live_owner::lock_ref_owner(phys)
+        .unwrap_or_else(|e| panic!("Live refuses a new frame reference at {:#x}: {:?}",phys,e));
     let frame = phys / PAGE_SIZE;
     let counts = REF_COUNTS.lock();
     if (frame as usize) < counts.len() {
@@ -56,6 +72,9 @@ pub fn set_ref(phys: u64, n: u32) {
 
 /// Увеличивает счётчик ссылок (при общем владении: fork COW, MAP_SHARED).
 pub fn ref_inc(phys: u64) {
+    #[cfg(feature = "wp131-live-vfs")]
+    let _owner = live_owner::lock_ref_owner(phys)
+        .unwrap_or_else(|e| panic!("Live refuses a new frame reference at {:#x}: {:?}",phys,e));
     let frame = phys / PAGE_SIZE;
     let counts = REF_COUNTS.lock();
     if (frame as usize) < counts.len() {
@@ -65,6 +84,8 @@ pub fn ref_inc(phys: u64) {
 
 /// Уменьшает счётчик; возвращает true, если фрейм более не используется (можно освобождать).
 pub fn ref_dec(phys: u64) -> bool {
+    #[cfg(feature = "wp131-live-vfs")]
+    let Ok(_owner) = live_owner::lock_ref_owner(phys) else { return false; };
     let frame = phys / PAGE_SIZE;
     let counts = REF_COUNTS.lock();
     if (frame as usize) >= counts.len() {
@@ -132,6 +153,8 @@ impl FrameAllocator {
         for step in 0..self.words {
             let index = (self.next_word + step) % self.words;
             let value = *self.word(index);
+            #[cfg(feature = "wp131-live-vfs")]
+            let value = value | !self.ownership.ordinary_word(index);
             if value != u64::MAX {
                 let bit = (!value).trailing_zeros() as u64;
                 let frame = index as u64 * 64 + bit;
@@ -149,6 +172,7 @@ impl FrameAllocator {
 
     /// WP6.3: первый run из `count` подряд свободных фреймов (для DMA-очереди,
     /// которой нужен непрерывный физический регион).
+    #[cfg(not(feature = "wp131-live-vfs"))]
     fn alloc_run(&mut self, count: u64) -> Option<u64> {
         if count == 0 || self.free_frames < count {
             return None;
@@ -173,13 +197,47 @@ impl FrameAllocator {
         }
         None
     }
+    #[cfg(feature = "wp131-live-vfs")]
+    fn find_live_run(&self,count:u64,mut permit:impl FnMut(u64)->bool)->Option<u64> {
+        if count==0 || self.free_frames<count {return None;}
+        let (mut run,mut first)=(0,0);
+        for frame in 0..self.total_frames {
+            if !self.ownership.ordinary_frame(frame) || self.is_used(frame) || !permit(frame) {
+                run=0;
+                continue;
+            }
+            if run==0 {first=frame;}
+            run += 1;
+            if run==count {return Some(first);}
+        }
+        None
+    }
+
+    #[cfg(feature = "wp131-live-vfs")]
+    fn alloc_run(&mut self,count:u64)->Option<u64> {
+        let first=self.find_live_run(count, |_| true)?;
+        for f in first..first+count { self.set_used(f); }
+        Some(first*PAGE_SIZE)
+    }
+}
+
+#[cfg(not(feature = "wp131-live-vfs"))]
+fn allocatable(ty: u32) -> bool {
+    efi_memory_type::is_usable_after_exit(ty)
+}
+
+#[cfg(feature = "wp131-live-vfs")]
+pub fn init(_boot_info: &BootInfo) {
+    // The ordinary BootInfo route is never an implicit authority in Live.
+    panic!("Live allocator needs a verified handoff and early fault/NMI phase");
 }
 
 /// Строит битовую карту по карте памяти UEFI.
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn init(boot_info: &BootInfo) {
     let mut highest_end = 0u64;
     for d in memory_map(boot_info) {
-        if efi_memory_type::is_usable_after_exit(d.ty) {
+        if allocatable(d.ty) {
             highest_end = highest_end.max(d.physical_start + d.number_of_pages * PAGE_SIZE);
         }
     }
@@ -211,7 +269,7 @@ pub fn init(boot_info: &BootInfo) {
         next_word: 0,
     };
     for d in memory_map(boot_info) {
-        if !efi_memory_type::is_usable_after_exit(d.ty) {
+        if !allocatable(d.ty) {
             continue;
         }
         let first = d.physical_start / PAGE_SIZE;
@@ -253,6 +311,14 @@ pub fn alloc_zeroed() -> Option<u64> {
 }
 
 /// Освобождает фрейм.
+#[cfg(feature = "wp131-live-vfs")]
+pub fn free(phys:u64) {
+    live_owner::try_release_live_frame(phys)
+        .unwrap_or_else(|e| panic!("Live refuses a frame release at {:#x}: {:?}",phys,e));
+}
+
+/// Освобождает фрейм.
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn free(phys: u64) {
     let mut guard = FRAMES.lock();
     let Some(allocator) = guard.as_mut() else { return };

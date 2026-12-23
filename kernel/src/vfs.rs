@@ -16,16 +16,21 @@ use alloc::vec::Vec;
 use abi::sys::errno;
 use abi::sys::open_flags::{O_ACCMODE, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 use abi::sys::seek::{SEEK_CUR, SEEK_END, SEEK_SET};
-use fat::{BlockDevice, DirEntry, FatError, FatFs, FatTimestamp, Result as FatResult, VolumeStats};
+use fat::{BlockDevice, DurableBlockDevice, DirEntry, FatError, FatFs, FatTimestamp, Result as FatResult, VolumeStats};
 
+#[cfg(not(feature = "wp131-live-vfs"))]
 use crate::ata::{self, AtaDisk};
+#[cfg(not(feature = "wp131-live-vfs"))]
 use crate::ahci::{self, AhciDisk};
+#[cfg(not(feature = "wp131-live-vfs"))]
 use crate::nvme::{self, NvmeDisk};
 use crate::sync::{Mutex, Once};
+#[cfg(not(feature = "wp131-live-vfs"))]
 use crate::virtio::{self, VirtioDisk};
 
 /// Блочное устройство под томом: ATA PIO, AHCI SATA, virtio-blk или NVMe.
 #[derive(Clone, Copy)]
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub enum Disk {
     Ata(AtaDisk),
     Ahci(AhciDisk),
@@ -33,9 +38,9 @@ pub enum Disk {
     Nvme(NvmeDisk),
 }
 
+#[cfg(not(feature = "wp131-live-vfs"))]
 impl BlockDevice for Disk {
     fn read_sector(&mut self, lba: u64, buf: &mut [u8; 512]) -> FatResult<()> {
-        if !crate::hardware_shell::devices_allowed() { return Err(FatError::Io); }
         match self {
             Disk::Ata(d) => d.read_sector(lba, buf),
             Disk::Ahci(d) => d.read_sector(lba, buf),
@@ -44,7 +49,6 @@ impl BlockDevice for Disk {
         }
     }
     fn write_sector(&mut self, lba: u64, buf: &[u8; 512]) -> FatResult<()> {
-        if !crate::hardware_shell::devices_allowed() { return Err(FatError::Io); }
         match self {
             Disk::Ata(d) => d.write_sector(lba, buf),
             Disk::Ahci(d) => d.write_sector(lba, buf),
@@ -53,7 +57,6 @@ impl BlockDevice for Disk {
         }
     }
     fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> FatResult<()> {
-        if !crate::hardware_shell::devices_allowed() { return Err(FatError::Io); }
         match self {
             Disk::Ata(d) => d.read_sectors(lba, buf),
             Disk::Ahci(d) => d.read_sectors(lba, buf),
@@ -71,12 +74,71 @@ impl BlockDevice for Disk {
     }
 }
 
+#[cfg(not(feature = "wp131-live-vfs"))]
+impl DurableBlockDevice for Disk {
+    fn flush_persistent(&mut self) -> FatResult<()> {
+        match self {
+            Disk::Ata(d) => d.flush_persistent(),
+            Disk::Ahci(d) => d.flush_persistent(),
+            Disk::Virtio(d) => d.flush_persistent(),
+            Disk::Nvme(d) => d.flush_persistent(),
+        }
+    }
+}
+
+#[cfg(feature = "volume-inventory")]
+#[cfg(not(feature = "wp131-live-vfs"))]
+impl Disk {
+    fn reported_lbas(self) -> Option<u64> {
+        let n = match self {
+            Disk::Ata(d) => d.reported_lbas(),
+            Disk::Ahci(_) => ahci::reported_lbas(),
+            Disk::Virtio(_) => virtio::reported_lbas(),
+            Disk::Nvme(_) => nvme::reported_lbas(),
+        };
+        (n != 0).then_some(n)
+    }
+}
+
 /// Смонтированный том.
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub type Volume = FatFs<Disk>;
 
+#[cfg(feature = "wp131-live-vfs")]
+mod live_ram;
+#[cfg(feature = "wp131-live-vfs")]
+pub type Volume = FatFs<live_ram::RamDisk<'static>>;
+
 static VOLUME: Mutex<Option<Volume>> = Mutex::new("vfs", None);
+
+#[cfg(feature = "wp131-live-vfs")]
+pub(crate) fn init_live(payload: &'static mut [u8]) -> FatResult<()> {
+    let mut slot = VOLUME.lock();
+    if slot.is_some() {
+        return Err(FatError::Io);
+    }
+    let mut fs = live_ram::mount_live_ram(payload)?;
+    if fs.is_dirty()? {
+        // The first stage expects a freshly packed clean image. No fallback.
+        return Err(FatError::Corrupted);
+    }
+    fs.set_clean(false)?;
+    *slot = Some(fs);
+    Ok(())
+}
+
+#[cfg(feature = "wp131-live-vfs")]
+pub fn sync() -> Result<(), i64> {
+    // This profile has only volatile RAM and never calls sync_durable().
+    with_volume(|fs| fs.sync().map_err(errno_of))
+}
 /// WP3.3: копия дескриптора диска для записи дампа при панике — без замка тома.
+#[cfg(not(feature = "wp131-live-vfs"))]
 static RAW_DISK: Once<Disk> = Once::new();
+// Published once after the ordinary root mount succeeds. Reading it never
+// acquires VOLUME, scans another device, or issues a read/write/flush command.
+#[cfg(feature = "volume-inventory")]
+static VOLUMES_TEXT: Once<String> = Once::new();
 
 /// Предел открытых дескрипторов на задачу.
 pub const MAX_FDS: usize = 24;
@@ -97,8 +159,8 @@ pub fn errno_of(e: FatError) -> i64 {
 
 /// Находит диск (AHCI, затем virtio-blk, NVMe, иначе ATA PIO) и монтирует том.
 /// Возвращает (описание диска, текст тома).
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn init() -> Result<(String, String), &'static str> {
-    if !crate::hardware_shell::devices_allowed() { return Err("disabled in diskless hardware profile"); }
     // WP1.3: если есть AHCI-контроллер — используем его; WP6.3: затем virtio-blk;
     // WP6.4: затем NVMe; иначе ATA PIO.
     let disk: Disk = if ahci::init() > 0 {
@@ -133,7 +195,10 @@ pub fn init() -> Result<(String, String), &'static str> {
         Disk::Ata(_) => String::from("ata0"),
     };
     RAW_DISK.call_once(|| disk);
+    #[cfg(not(feature = "volume-inventory"))]
     let mut fs = FatFs::mount(disk).map_err(|e| e.as_str())?;
+    #[cfg(feature = "volume-inventory")]
+    let (mut fs, inventory) = FatFs::mount_with_inventory(disk, disk.reported_lbas()).map_err(|e| e.as_str())?;
     // WP6.7: том, закрытый не чисто (паника, сброс питания), проверяем до работы.
     if fs.is_dirty().map_err(|e| e.as_str())? {
         crate::log_warn!("volume dirty: checking FAT");
@@ -153,16 +218,19 @@ pub fn init() -> Result<(String, String), &'static str> {
         u64::from(stats.total_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
     );
     *VOLUME.lock() = Some(fs);
+    #[cfg(feature = "volume-inventory")]
+    VOLUMES_TEXT.call_once(|| inventory.report(&label));
     Ok((label, text))
 }
 
 /// WP3.3: блочное устройство тома для сырой записи (путь паники; без замков).
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn raw_disk() -> Option<Disk> {
-    if !crate::hardware_shell::devices_allowed() { return None; }
     RAW_DISK.get().copied()
 }
 
 /// WP3.3: LBA секторов данных файла (см. `FatFs::file_sectors`).
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn file_sectors(cwd: &str, path: &str) -> Result<Vec<u64>, i64> {
     let abs = resolve(cwd, path);
     with_volume(|fs| {
@@ -173,6 +241,7 @@ pub fn file_sectors(cwd: &str, path: &str) -> Result<Vec<u64>, i64> {
 
 /// WP6.2: замер чтения диска: `total` байт многосекторными запросами по
 /// 64 КиБ и 64 КиБ по одному сектору. Возвращает (мс много-, мс односекторного).
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn disk_bench(total: usize) -> Result<(u64, u64), i64> {
     with_volume(|fs| {
         let dev = fs.device();
@@ -193,7 +262,6 @@ pub fn disk_bench(total: usize) -> Result<(u64, u64), i64> {
 
 /// Выполняет `f` над томом.
 pub fn with_volume<R>(f: impl FnOnce(&mut Volume) -> Result<R, i64>) -> Result<R, i64> {
-    if !crate::hardware_shell::devices_allowed() { return Err(errno::EPERM); }
     let mut guard = VOLUME.lock();
     match guard.as_mut() {
         Some(fs) => f(fs),
@@ -240,6 +308,8 @@ pub enum Pseudo {
     Zero,
     Meminfo,
     Tasks,
+    #[cfg(feature = "volume-inventory")]
+    Volumes,
 }
 
 impl Pseudo {
@@ -250,6 +320,8 @@ impl Pseudo {
             Pseudo::Zero => "zero",
             Pseudo::Meminfo => "meminfo",
             Pseudo::Tasks => "tasks",
+            #[cfg(feature = "volume-inventory")]
+            Pseudo::Volumes => "volumes",
         }
     }
 
@@ -259,18 +331,28 @@ impl Pseudo {
         match self {
             Pseudo::Meminfo => Some(proc_meminfo()),
             Pseudo::Tasks => Some(proc_tasks()),
+            #[cfg(feature = "volume-inventory")]
+            Pseudo::Volumes => Some(String::from(proc_volumes())),
             Pseudo::Null | Pseudo::Zero => None,
         }
     }
 
     /// Размер для `stat`/`open`: у `/proc` он равен длине снимка, у `/dev` — ноль.
     fn size(self) -> u32 {
+        #[cfg(feature = "volume-inventory")]
+        if self == Pseudo::Volumes {
+            return proc_volumes().len() as u32;
+        }
         self.content().map_or(0, |c| c.len()) as u32
     }
 }
 
 /// Псевдофайл по абсолютному пути.
 fn pseudo_of(abs: &str) -> Option<Pseudo> {
+    #[cfg(feature = "volume-inventory")]
+    if is_volumes_path(abs) {
+        return Some(Pseudo::Volumes);
+    }
     Some(match abs {
         "/dev/null" => Pseudo::Null,
         "/dev/zero" => Pseudo::Zero,
@@ -278,6 +360,18 @@ fn pseudo_of(abs: &str) -> Option<Pseudo> {
         "/proc/tasks" => Pseudo::Tasks,
         _ => return None,
     })
+}
+
+#[cfg(feature = "volume-inventory")]
+fn is_volumes_path(abs: &str) -> bool {
+    // Match FAT case folding too, so no alternate spelling can fall through
+    // and mutate a shadow regular file at this reserved pseudo-path.
+    abs.eq_ignore_ascii_case("/proc/volumes")
+}
+
+#[cfg(feature = "volume-inventory")]
+fn proc_volumes() -> &'static str {
+    VOLUMES_TEXT.get().map_or("Volumes: root mount unavailable; no devices scanned\n", String::as_str)
 }
 
 /// Запись каталога для псевдофайла или псевдокаталога.
@@ -438,6 +532,10 @@ impl FileTable {
 pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
     let abs = resolve(cwd, path);
     if let Some(p) = pseudo_of(&abs) {
+        #[cfg(feature = "volume-inventory")]
+        if p == Pseudo::Volumes && flags != O_RDONLY {
+            return Err(errno::EPERM);
+        }
         let entry = pseudo_entry(p.name(), false, p.size());
         return Ok(OpenFile { entry, pos: 0, flags, pseudo: Some(p) });
     }
@@ -473,6 +571,14 @@ pub fn read(of: &mut OpenFile, buf: &mut [u8]) -> Result<usize, i64> {
                 buf.fill(0);
                 buf.len()
             }
+            #[cfg(feature = "volume-inventory")]
+            Pseudo::Volumes => {
+                let content = proc_volumes().as_bytes();
+                let start = usize::try_from(of.pos).unwrap_or(usize::MAX).min(content.len());
+                let n = buf.len().min(content.len() - start);
+                buf[..n].copy_from_slice(&content[start..start + n]);
+                n
+            }
             Pseudo::Meminfo | Pseudo::Tasks => {
                 let content = p.content().unwrap_or_default();
                 let start = (of.pos as usize).min(content.len());
@@ -507,6 +613,8 @@ pub fn write(of: &mut OpenFile, data: &[u8]) -> Result<usize, i64> {
         return match p {
             Pseudo::Null | Pseudo::Zero => Ok(data.len()),
             Pseudo::Meminfo | Pseudo::Tasks => Err(errno::EPERM),
+            #[cfg(feature = "volume-inventory")]
+            Pseudo::Volumes => Err(errno::EPERM),
         };
     }
     let n = with_volume(|fs| {
@@ -564,6 +672,8 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
         return Ok(alloc::vec![
             pseudo_entry("meminfo", false, Pseudo::Meminfo.size()),
             pseudo_entry("tasks", false, Pseudo::Tasks.size()),
+            #[cfg(feature = "volume-inventory")]
+            pseudo_entry("volumes", false, Pseudo::Volumes.size()),
         ]);
     }
     with_volume(|fs| {
@@ -583,6 +693,8 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
 /// Удаляет файл или пустой каталог.
 pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
     let abs = resolve(cwd, path);
+    #[cfg(feature = "volume-inventory")]
+    if is_volumes_path(&abs) { return Err(errno::EPERM); }
     with_volume(|fs| {
         let entry = fs.lookup(&abs).map_err(errno_of)?;
         if mapped::busy(&entry) {
@@ -595,6 +707,8 @@ pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
 /// Создаёт каталог.
 pub fn mkdir(cwd: &str, path: &str) -> Result<(), i64> {
     let abs = resolve(cwd, path);
+    #[cfg(feature = "volume-inventory")]
+    if is_volumes_path(&abs) { return Err(errno::EPERM); }
     with_volume(|fs| fs.create(&abs, true).map(|_| ()).map_err(errno_of))
 }
 
@@ -607,6 +721,8 @@ pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
             Pseudo::Null => Ok(Vec::new()),
             Pseudo::Zero => Err(errno::EINVAL),
             Pseudo::Meminfo | Pseudo::Tasks => Ok(p.content().unwrap_or_default().into_bytes()),
+            #[cfg(feature = "volume-inventory")]
+            Pseudo::Volumes => Ok(proc_volumes().as_bytes().to_vec()),
         };
     }
     with_volume(|fs| {
@@ -639,9 +755,14 @@ pub fn volume_info() -> Result<(VolumeStats, String, (u64, u64), (u64, u64)), i6
     })
 }
 
-/// WP6.1: сбрасывает отложенные записи на диск (перед выключением).
+/// Явная команда sync: кэш FAT и ожидающий завершения барьер носителя,
+/// под одним замком тома. Это не commit протокола сохранения файла.
+#[cfg(not(feature = "wp131-live-vfs"))]
 pub fn sync() -> Result<(), i64> {
-    with_volume(|fs| fs.sync().map_err(errno_of))
+    with_volume(|fs| fs.sync_durable().map_err(|e| match e {
+        FatError::Unsupported => errno::ENOSYS,
+        other => errno_of(other),
+    }))
 }
 
 /// WP6.7: проверка тома; возвращает (освобождено кластеров, перекрёстных ссылок).

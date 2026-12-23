@@ -205,7 +205,6 @@ fn read_mac(m: &Mmio) -> [u8; 6] {
 
 /// Находит контроллер и поднимает кольца. `false` — E1000 не найден/не поднялся.
 pub fn init() -> bool {
-    if !crate::hardware_shell::devices_allowed() { return false; }
     let Some(dev) = pci::find(0x02, 0x00) else { return false };
     if dev.vendor != 0x8086 {
         return false;
@@ -351,7 +350,6 @@ pub fn irq_line() -> Option<u8> {
 /// WP7.4: обработчик прерывания (без замков и печати): читает ICR (сбрасывает
 /// причины), считает прерывания и будит `netd`.
 pub fn on_irq() {
-    if !crate::hardware_shell::devices_allowed() { return; }
     let base = BASE.load(Ordering::Relaxed);
     if base == 0 {
         return;
@@ -382,7 +380,6 @@ pub fn stats() -> (u64, u64, u64) {
 
 /// Отправляет Ethernet-кадр (без CRC — его добавляет контроллер).
 pub fn transmit(frame: &[u8]) -> bool {
-    if !crate::hardware_shell::devices_allowed() { return false; }
     if frame.len() > BUF_SIZE {
         return false;
     }

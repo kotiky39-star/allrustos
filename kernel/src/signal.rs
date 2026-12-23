@@ -30,22 +30,23 @@ pub const SIG_IGN: u64 = 1;
 /// Предел вложенности обработчиков.
 const MAX_NESTED: usize = 8;
 
-/// Действие для сигнала. Флаги `sigaction` (SA_*) пока не поддерживаются —
-/// ненулевые отвергаются в [`set_action`] (WP11.5), а не игнорируются молча.
+/// Действие для сигнала. Неподдерживаемые флаги отклоняются в [`set_action`].
 #[derive(Clone, Copy)]
 pub struct SigAction {
     pub handler: u64,
     pub mask: u64,
+    flags: u64,
 }
 
 impl SigAction {
-    pub const DEFAULT: SigAction = SigAction { handler: SIG_DFL, mask: 0 };
+    pub const DEFAULT: SigAction = SigAction { handler: SIG_DFL, mask: 0, flags: 0 };
 }
 
 /// Сохранённый кадр обработчика.
 pub struct SigCtx {
     frame: TrapFrame,
     blocked: u64,
+    restart_pipe_read: bool,
 }
 
 #[inline]
@@ -67,10 +68,12 @@ pub fn send(pid: Pid, sig: u32) -> Option<()> {
     scheduler::request_signal(pid, sig).map(|_| ())
 }
 
-/// Сигнал игнорируется при доставке: `SIG_IGN`, а также `SIGCHLD`/`SIGCONT`
-/// (их обработчики не вызываются — см. ограничения WP2.1).
+/// WP11.5: явный обработчик SIGCHLD/SIGCONT имеет приоритет над
+/// игнорированием по умолчанию.
 fn ignored(sig: u32, action: &SigAction) -> bool {
-    sig != SIGKILL && (action.handler == SIG_IGN || sig == SIGCHLD || sig == SIGCONT)
+    sig != SIGKILL
+        && (action.handler == SIG_IGN
+            || (action.handler == SIG_DFL && matches!(sig, SIGCHLD | SIGCONT)))
 }
 
 /// WP6.6: ожидающие сигналы, доставка которых что-то сделает. Только они
@@ -107,10 +110,10 @@ pub fn raise_current(sig: u32) {
 
 /// Устанавливает обработчик. `SIGKILL`/`SIGSTOP` перехватить нельзя.
 pub fn set_action(sig: u32, handler: u64, mask: u64, flags: u64) -> Result<(), i64> {
-    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL || sig == SIGSTOP || flags != 0 {
+    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL || sig == SIGSTOP || flags & !(SA_NODEFER | SA_RESTART) != 0 {
         return Err(errno::EINVAL);
     }
-    scheduler::with_current(|t| t.actions[idx(sig)] = SigAction { handler, mask });
+    scheduler::with_current(|t| t.actions[idx(sig)] = SigAction { handler, mask, flags });
     Ok(())
 }
 
@@ -132,7 +135,7 @@ pub fn set_mask(how: u64, mask: u64) -> Result<(), i64> {
 }
 
 /// Возврат из обработчика: восстанавливает прерванный кадр и маску.
-pub fn sigreturn(frame: &mut TrapFrame) -> Result<(), i64> {
+pub fn sigreturn(frame: &mut TrapFrame) -> Result<bool, i64> {
     let ctx = scheduler::with_current(|t| {
         let ctx = t.sig_frames.pop();
         if let Some(c) = &ctx {
@@ -143,7 +146,7 @@ pub fn sigreturn(frame: &mut TrapFrame) -> Result<(), i64> {
     match ctx {
         Some(c) => {
             *frame = c.frame;
-            Ok(())
+            Ok(c.restart_pipe_read)
         }
         None => Err(errno::EINVAL),
     }
@@ -166,11 +169,13 @@ pub fn reset_for_exec() {
         t.pending = 0;
         t.blocked = 0;
         t.sig_frames.clear();
+        t.restart_pipe_read = false;
     });
 }
 
 enum Decision {
     None,
+    Skip,
     Exit(i32),
     Handle { sig: u32, handler: u64 },
 }
@@ -180,6 +185,9 @@ pub fn deliver(frame: &mut TrapFrame) {
     if !frame.from_user() {
         return;
     }
+    // Только текущий возврат в ring 3 может передать read ожидающему
+    // обработчику. Если обработчика нет, пользователь получает обычный EINTR.
+    let restart_pipe_read = scheduler::with_current(|t| core::mem::take(&mut t.restart_pipe_read));
     loop {
         let decision = scheduler::with_current(|t| {
             if t.pending & bit(SIGKILL) != 0 {
@@ -191,29 +199,41 @@ pub fn deliver(frame: &mut TrapFrame) {
                 return Decision::None;
             }
             let sig = pending.trailing_zeros() + 1;
-            t.pending &= !bit(sig);
             let action = t.actions[idx(sig)];
             if ignored(sig, &action) {
-                return Decision::None;
+                t.pending &= !bit(sig);
+                return Decision::Skip;
             }
             if action.handler == SIG_DFL {
                 return Decision::Exit(128 + sig as i32);
             }
             if t.sig_frames.len() >= MAX_NESTED {
-                return Decision::Exit(128 + sig as i32);
+                // Не теряем сигнал: sigreturn освободит место для вложения.
+                return Decision::None;
             }
-            t.sig_frames.push(SigCtx { frame: *frame, blocked: t.blocked });
-            t.blocked |= bit(sig) | action.mask;
+            t.pending &= !bit(sig);
+            t.sig_frames.push(SigCtx {
+                frame: *frame,
+                blocked: t.blocked,
+                restart_pipe_read: restart_pipe_read && action.flags & SA_RESTART != 0,
+            });
+            t.blocked |= action.mask;
+            if action.flags & SA_NODEFER == 0 {
+                t.blocked |= bit(sig);
+            }
             Decision::Handle { sig, handler: action.handler }
         });
         match decision {
             Decision::None => return,
+            Decision::Skip => continue,
             Decision::Exit(code) => crate::process::exit_current(code),
             Decision::Handle { sig, handler } => {
                 frame.rip = handler;
                 frame.rdi = u64::from(sig);
-                // Красная зона/выравнивание под обработчик.
-                frame.rsp = (frame.rsp.saturating_sub(128)) & !0xF;
+                // Сохраняем 128 байт красной зоны прерванного кода; на входе
+                // extern "C" SysV AMD64 ожидает RSP + 8, выровненный на 16.
+                // Обработчик обязан завершаться sigreturn(), а не ret.
+                frame.rsp = ((frame.rsp.saturating_sub(128)) & !0xF).saturating_sub(8);
                 return;
             }
         }

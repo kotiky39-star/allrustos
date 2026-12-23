@@ -26,10 +26,12 @@ static TESTS: &[TestEntry] = &[
     TestEntry { name: "gfxs",     run: wrap_gfx_shadow },
     TestEntry { name: "theme",    run: wrap_theme },
     TestEntry { name: "wallpaper",run: wrap_wallpaper },
+    TestEntry { name: "font",     run: wrap_font },
     TestEntry { name: "msi",      run: wrap_msi },
     TestEntry { name: "pci",      run: wrap_pci },
     TestEntry { name: "tlb",      run: wrap_tlb },
     TestEntry { name: "tlbsync",  run: wrap_tlb_sync },
+    #[cfg(not(feature = "wp131-live-vfs"))]
     TestEntry { name: "livepatch",run: wrap_livepatch },
 ];
 
@@ -65,6 +67,7 @@ fn wrap_window() -> TestResult {
     crate::window::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
 fn wrap_input() -> TestResult {
+    crate::keyboard::self_test().map_err(|s| s.to_string())?;
     crate::input::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
 fn wrap_heap() -> TestResult {
@@ -82,6 +85,12 @@ fn wrap_gfx_shadow() -> TestResult {
 fn wrap_theme() -> TestResult {
     crate::theme::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
+fn wrap_font() -> TestResult {
+    crate::font::self_test().map_err(|s| s.to_string())?;
+    crate::desktop::title_font_self_test().map_err(|s| s.to_string())?;
+    Ok("Console and Onest glyph banks passed".to_string())
+}
+
 fn wrap_wallpaper() -> TestResult {
     crate::desktop::wallpaper_self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
@@ -97,6 +106,7 @@ fn wrap_tlb() -> TestResult {
 fn wrap_tlb_sync() -> TestResult {
     crate::tlb::self_test_sync().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
+#[cfg(not(feature = "wp131-live-vfs"))]
 fn wrap_livepatch() -> TestResult {
     crate::livepatch::self_test()
 }

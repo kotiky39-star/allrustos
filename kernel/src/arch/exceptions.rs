@@ -107,6 +107,7 @@ pub fn describe_page_fault(error: u64) -> (&'static str, &'static str, &'static 
 }
 
 /// Фатальное исключение в режиме ядра: дамп и остановка.
+#[cfg(not(feature = "wp131-live-vfs"))]
 fn kernel_fault(frame: &TrapFrame) -> ! {
     cpu::disable_interrupts();
     let stopped = crate::smp::halt_others();
@@ -152,6 +153,12 @@ fn kernel_fault(frame: &TrapFrame) -> ! {
     crate::crashdump::save_exception(frame, stopped);
     crate::println!("\x1b[1;31mSystem halted.\x1b[0m");
     cpu::halt_forever();
+}
+
+#[cfg(feature = "wp131-live-vfs")]
+fn kernel_fault(_frame: &TrapFrame) -> ! {
+    crate::serial::crash_notice(b"Live RAM stage: fault; stopped without persistent dump");
+    cpu::halt_forever()
 }
 
 /// Печатает регистры из кадра.

@@ -85,7 +85,6 @@ static BUF: StaticCell<[u8; DUMP_SIZE]> = StaticCell::new([0; DUMP_SIZE]);
 /// Резервирует `/crash.dmp` и запоминает LBA его секторов (нормальный контекст).
 /// Возвращает строку для журнала загрузки.
 pub fn init(boot: crate::rtc::DateTime) -> Result<String, String> {
-    if !crate::hardware_shell::devices_allowed() { return Err(String::from("crashdump disabled in diskless hardware profile")); }
     BOOT_RTC.store(boot.pack(), Ordering::Relaxed);
     let err = |what: &str, e: i64| format!("crashdump: {}: {}", what, abi::sys::errno::describe(e));
     // Файл создаётся один раз; существующий дамп при загрузке НЕ затирается.
@@ -212,7 +211,6 @@ fn save(
     regs_valid: bool,
     text: impl FnOnce(&mut [u8], &mut [u8]) -> (u32, u32),
 ) {
-    if !crate::hardware_shell::devices_allowed() { return; }
     if DUMPING.swap(true, Ordering::AcqRel) {
         return;
     }

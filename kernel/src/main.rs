@@ -1,24 +1,37 @@
 //! Ядро COS.
 #![no_std]
 #![no_main]
+// This staged Live entry stops before device/IRQ/shell/CPU admission. The
+// usual functions remain type-checked; the linker drops the unreachable ones.
+#![cfg_attr(feature = "wp131-live-vfs", allow(dead_code, unused_imports))]
 // WP3.2: 5-байтовый NOP на входе патчабельных функций (live patching).
-#![feature(patchable_function_entry)]
+#![cfg_attr(not(feature = "wp131-live-vfs"), feature(patchable_function_entry))]
 extern crate alloc;
+
+#[cfg(all(feature = "wp131-live-vfs", any(feature = "wp86-scale", feature = "wp87-exact", feature = "volume-inventory")))]
+compile_error!("wp131-live-vfs is a BSP-only RAM qualification profile; no scale, timer witness or physical inventory modes");
+
+#[cfg(feature = "wp131-live-vfs")]
+mod live_stage;
+#[cfg(feature = "wp131-live-vfs")]
+mod live_wire;
 
 mod acpi;
 mod arch;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod ata;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod ahci;
 mod clipboard;
 mod compositor;
 mod console;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod crashdump;
 mod desktop;
 mod window;
 mod font;
 mod framebuffer;
 mod gfx;
-mod hardware_shell;
 mod icons;
 mod deskicons;
 mod input;
@@ -28,19 +41,27 @@ mod kallsyms;
 mod ktest;
 mod keyboard;
 mod ld;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod livepatch;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod lkm;
 mod memory;
 mod mouse;
 mod net;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod nvme;
+#[cfg_attr(feature = "wp131-live-vfs", path = "live_panic.rs")]
 mod panic;
 mod pipe;
 mod process;
+mod environment;
 mod rtc;
 mod scheduler;
 mod serial;
 mod shell;
+mod shell_jobs;
+mod shell_syntax;
+mod alarm;
 mod signal;
 mod smp;
 mod sysinfo;
@@ -50,12 +71,15 @@ mod syscall;
 mod time;
 mod tlb;
 mod tty;
+#[path = "console/utf8.rs"]
+mod utf8;
 mod vfs;
 mod vma;
+#[cfg(not(feature = "wp131-live-vfs"))]
 mod virtio;
 mod volatile;
 
-use abi::boot::{BootInfo, HHDM_BASE, handoff_magic};
+use abi::boot::{BOOT_INFO_MAGIC, BootInfo, HHDM_BASE};
 use arch::cpu::{self, Feature};
 use arch::pci;
 use sync::{Once, StaticCell};
@@ -100,6 +124,12 @@ fn cpu_brand() -> ([u8; 48], usize) {
     (brand, len)
 }
 
+#[cfg(feature = "wp131-live-vfs")]
+extern "C" fn kernel_main(boot_info_phys: u64, size: u64, cookie: u64, mapped_bytes: u64) -> ! {
+    live_stage::enter(boot_info_phys, size, cookie, mapped_bytes)
+}
+
+#[cfg(not(feature = "wp131-live-vfs"))]
 extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     serial::init();
     serial_println!("\n[cos] kernel entry, BootInfo at phys {:#x}", boot_info_phys);
@@ -107,7 +137,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     // SAFETY: загрузчик передаёт физический адрес BootInfo в EfiLoaderData;
     // его таблицы страниц отображают всю физическую память в HHDM.
     let raw = unsafe { core::ptr::read((HHDM_BASE + boot_info_phys) as *const BootInfo) };
-    if raw.magic != handoff_magic(hardware_shell::ENABLED) {
+    if raw.magic != BOOT_INFO_MAGIC {
         serial_println!("[cos] invalid BootInfo magic {:#x}, halting", raw.magic);
         cpu::halt_forever();
     }
@@ -238,7 +268,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             a.revision,
             core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
             a.table_count,
-            a.cpu_count,
+            a.cpus.as_slice().len(),
             if a.s5_found { "found" } else { "missing" }
         ),
         None => log_warn!("ACPI tables not found"),
@@ -266,8 +296,6 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         now.minute,
         now.second
     );
-
-    if hardware_shell::ENABLED { hardware_shell::run(graphics); }
 
     pci::init();
     match pci::self_test() {
@@ -336,7 +364,7 @@ match interrupts::self_test_ipi() {
 
     smp::init();
     // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
-    let mut apic_ids = [0u32; 32];
+    let mut apic_ids = [0u32; arch::percpu::CPU_SLOTS];
     let cpu_n = smp::apic_ids(&mut apic_ids);
     let moved = interrupts::apic::ioapic_distribute(&apic_ids[..cpu_n]);
     if moved > 0 {

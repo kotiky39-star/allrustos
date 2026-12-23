@@ -22,7 +22,7 @@ use core::mem::size_of;
 use core::ptr::null_mut;
 
 use abi::boot::{
-    BootInfo, FramebufferInfo, HHDM_BASE, KERNEL_VIRT_BASE, MemoryMapInfo, diskless_boot_media, handoff_magic,
+    BOOT_INFO_MAGIC, BootInfo, FramebufferInfo, HHDM_BASE, KERNEL_VIRT_BASE, MemoryMapInfo,
     PIXEL_FORMAT_BGR, PIXEL_FORMAT_RGB, efi_memory_type,
 };
 use abi::elf::ElfFile;
@@ -30,8 +30,7 @@ use efi::*;
 
 /// Путь к ядру на загрузочном разделе (решение: ядро — отдельный файл на ESP,
 /// а не вкомпилированный blob, чтобы его можно было пересобирать без перелинковки загрузчика).
-const DISKLESS_PROFILE: bool = cfg!(feature = "wp131-diskless");
-const KERNEL_PATH: &str = if DISKLESS_PROFILE { "\\wp131.elf" } else { "\\kernel.elf" };
+const KERNEL_PATH: &str = "\\kernel.elf";
 /// Предпочтительный видеорежим.
 const PREFERRED_WIDTH: u32 = 1024;
 const PREFERRED_HEIGHT: u32 = 768;
@@ -115,12 +114,7 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         ((*loaded_image).image_base as u64, (*loaded_image).image_size, (*loaded_image).device_handle)
     };
     println!("  loader image   : {:#x}, {} KiB", image_base, image_size / 1024);
-    if DISKLESS_PROFILE {
-        verify_diskless_medium(bs, image, device)?;
-        println!("  WP13.1 diskless: firmware reports removable media; read-only loader");
-    } else {
-        print_block_device(bs, image, device);
-    }
+    print_block_device(bs, image, device);
 
     println!(
         "  framebuffer    : {}x{} stride {} {} at {:#x} ({} KiB)",
@@ -217,7 +211,7 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     con::disable();
 
     let boot_info = BootInfo {
-        magic: handoff_magic(DISKLESS_PROFILE),
+        magic: BOOT_INFO_MAGIC,
         framebuffer,
         memory_map: MemoryMapInfo {
             buffer: map.buffer as u64,
@@ -309,20 +303,6 @@ fn print_firmware_info(st: *mut EfiSystemTable) {
             time.year, time.month, time.day, time.hour, time.minute, time.second
         );
     }
-}
-
-/// Reads v1 media fields on the exact loaded-image handle. No fallback to a
-/// different handle if removable status is unknown or the media is absent.
-fn verify_diskless_medium(bs: *mut EfiBootServices, image: EfiHandle, device: EfiHandle) -> Result<(), BootError> {
-    let io = open_protocol::<EfiBlockIoProtocol>(bs, device, image, &EFI_BLOCK_IO_PROTOCOL_GUID, "WP13.1 BlockIo required")?;
-    if io.is_null() { return Err(fail("WP13.1 missing BlockIo interface", EFI_UNSUPPORTED)); }
-    // SAFETY: successful OpenProtocol returned the firmware interface we null-check.
-    let media = unsafe { (*io).media };
-    if media.is_null() { return Err(fail("WP13.1 missing BlockIo media", EFI_UNSUPPORTED)); }
-    // SAFETY: read only the fields guaranteed in the original protocol revision.
-    let allow = unsafe { diskless_boot_media((*media).removable_media, (*media).media_present, (*media).block_size) };
-    if !allow { return Err(fail("WP13.1 removable present media not confirmed", EFI_UNSUPPORTED)); }
-    Ok(())
 }
 
 /// Печатает параметры загрузочного блочного устройства через EFI_BLOCK_IO_PROTOCOL.

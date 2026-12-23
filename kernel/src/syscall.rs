@@ -5,7 +5,6 @@
 //! страниц текущего процесса (диапазон, бит USER, для записи — WRITABLE)
 //! до обращения; ядро не доверяет ни одному адресу пользователя.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -27,10 +26,21 @@ use crate::{time, tty};
 
 /// Порция копирования между ядром и пользователем.
 const CHUNK: usize = 4096;
-/// Предел длины пути.
-const MAX_PATH: usize = 1024;
+mod user_files;
 
 type SysResult = Result<u64, i64>;
+
+/// Внутренний результат pipe::read, не отдаётся пользователю.
+const RESTARTABLE_PIPE_READ: i64 = i64::MAX;
+
+fn finish_read(result: SysResult) -> SysResult {
+    if result == Err(RESTARTABLE_PIPE_READ) {
+        scheduler::with_current(|task| task.restart_pipe_read = true);
+        Err(errno::EINTR)
+    } else {
+        result
+    }
+}
 
 /// Проверяет, что [ptr, ptr+len) — отображённая память пользователя (и доступна на запись, если `write`).
 fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
@@ -73,11 +83,27 @@ fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {
 
 /// Строка UTF-8 из памяти пользователя (указатель + длина).
 fn user_string(ptr: u64, len: u64) -> Result<String, i64> {
-    if len as usize > MAX_PATH {
+    if len as usize > MAX_PATH_BYTES {
         return Err(errno::ENAMETOOLONG);
     }
     let bytes = copy_from_user(ptr, len as usize)?;
     String::from_utf8(bytes).map_err(|_| errno::EINVAL)
+}
+
+fn sys_getenv(name_ptr: u64, name_len: u64, out: u64, cap: u64) -> SysResult {
+    if name_len == 0 || name_len > crate::environment::MAX_NAME as u64 {
+        return Err(errno::EINVAL);
+    }
+    let name = user_string(name_ptr, name_len)?;
+    if !crate::environment::valid_name(&name) { return Err(errno::EINVAL); }
+    let snapshot = scheduler::with_current(|t| t.env.clone());
+    let value = snapshot.as_ref().and_then(|vars| vars.get(&name)).ok_or(errno::ENOENT)?;
+    let len = value.len() as u64;
+    if cap != 0 && len != 0 {
+        if len > cap { return Err(errno::ENOSPC); }
+        copy_to_user(out, value.as_bytes())?;
+    }
+    Ok(len)
 }
 
 fn current_cwd() -> String {
@@ -86,10 +112,6 @@ fn current_cwd() -> String {
 
 /// Точка входа из `trap_dispatch` (вектор 0x80).
 pub fn dispatch(frame: &mut TrapFrame) {
-    if crate::hardware_shell::ENABLED {
-        frame.rax = (-errno::ENOSYS) as u64;
-        return;
-    }
     percpu::current().syscalls.fetch_add(1, Ordering::Relaxed);
     // Системный вызов может работать долго (диск) — разрешаем вытеснение.
     cpu::enable_interrupts();
@@ -97,7 +119,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
     let result: SysResult = match frame.rax {
         SYS_EXIT => process::exit_current(a1 as i32),
         SYS_WRITE => sys_write(a1, a2, a3),
-        SYS_READ => sys_read(a1, a2, a3),
+        SYS_READ => finish_read(sys_read(a1, a2, a3)),
         SYS_OPEN => sys_open(a1, a2, a3),
         SYS_CLOSE => sys_close(a1),
         SYS_YIELD => {
@@ -108,8 +130,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_GETPID => Ok(u64::from(scheduler::current_pid())),
         SYS_GETPPID => Ok(u64::from(scheduler::with_current(|t| t.parent))),
         SYS_SLEEP => {
-            time::sleep_ms(a1.min(86_400_000));
-            if scheduler::current_killed() { Err(errno::EINTR) } else { Ok(0) }
+            match time::sleep_native(a1.min(86_400_000)) {
+                scheduler::SleepOutcome::Elapsed => Ok(0),
+                scheduler::SleepOutcome::Interrupted => Err(errno::EINTR),
+            }
         }
         SYS_WAIT => sys_wait(a1 as i64, a2),
         SYS_UPTIME => Ok(time::uptime_ms()),
@@ -139,7 +163,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_SIGPROCMASK => crate::signal::set_mask(a1, a2).map(|_| 0),
         SYS_SIGRETURN => match crate::signal::sigreturn(frame) {
             // Кадр полностью восстановлен — не трогаем rax.
-            Ok(()) => return,
+            Ok(false) => return,
+            // Кадр пришёл только из собственного SigCtx ядра; данные ещё
+            // не читались. Сначала повторно проверяем args обычным sys_read.
+            Ok(true) => finish_read(sys_read(frame.rdi, frame.rsi, frame.rdx)),
             Err(e) => Err(e),
         },
         SYS_SIGSEND => process::signal(a1 as Pid, a2 as u32).map(|_| 0),
@@ -163,6 +190,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_ACCEPT => sys_accept(a1, a2),
         SYS_SEND => sys_send(a1, a2, a3),
         SYS_RECV => sys_recv(a1, a2, a3),
+        SYS_GETENV => sys_getenv(a1, a2, a3, a4),
+        SYS_ALARM => scheduler::replace_current_alarm(a1),
         _ => Err(errno::ENOSYS),
     };
     frame.rax = match result {
@@ -311,7 +340,9 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
         Some(Kind::Pipe) => {
             let pipe = pipe_of(fd, false)?;
             let mut buf = vec![0u8; len.min(crate::pipe::CAPACITY)];
-            let n = crate::pipe::read(&pipe, &mut buf)?;
+            let n = crate::pipe::read(&pipe, &mut buf).map_err(|e| {
+                if e == errno::EINTR { RESTARTABLE_PIPE_READ } else { e }
+            })?;
             copy_to_user(ptr, &buf[..n])?;
             Ok(n as u64)
         }
@@ -412,9 +443,7 @@ fn sys_window_text(id: u64, pos: u64, ptr: u64, len_fg: u64) -> SysResult {
         _ => return Err(errno::EPERM),
     }
     window::with_surface_mut(id as u32, |surface| {
-        for (j, b) in s.bytes().enumerate() {
-            surface.draw_char(x.saturating_add(j * 8), y, b, fg, bg);
-        }
+        surface.draw_window_text(x, y, &s, fg, bg);
     })
     .ok_or(errno::EINVAL)?;
     window::bump();
@@ -477,27 +506,21 @@ fn sys_clipboard_get(ptr: u64, len: u64) -> SysResult {
 fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
     let entries = vfs::list(&current_cwd(), &path)?;
-    let cap = (buf_len as usize).min(64 * 1024);
+    let cap = ((buf_len & !READDIR_COMPLETE) as usize).min(READDIR_MAX);
     check_user(buf_ptr, cap as u64, true)?;
     let mut out = vec![0u8; cap];
-    let mut n = 0usize;
-    for e in entries {
-        let line = format!("{}\t{}\t{}\n", if e.is_dir() { 'D' } else { 'F' }, e.size, e.name);
-        let b = line.as_bytes();
-        if n + b.len() > cap { break; }
-        out[n..n + b.len()].copy_from_slice(b);
-        n += b.len();
-    }
+    let entries = entries.iter().map(|e| (e.is_dir(), e.size, e.name.as_str()));
+    let n = user_files::listing(entries, &mut out, buf_len & READDIR_COMPLETE != 0)?;
     if n > 0 { copy_to_user(buf_ptr, &out[..n])?; }
     Ok(n as u64)
 }
 fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
-    let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
-    let abs = vfs::resolve(&current_cwd(), &path);
-    let mut argv = vec![process::program_name(&abs)];
-    argv.extend(args.split_whitespace().map(String::from));
+    let len = args_len & !SPAWN_ONE_ARG;
+    let args = if len > 0 { user_string(args_ptr, len)? } else { String::new() };
     let cwd = current_cwd();
+    let abs = vfs::resolve(&cwd, &path);
+    let argv = user_files::arguments(process::program_name(&abs), args, args_len & SPAWN_ONE_ARG != 0)?;
     process::spawn(&abs, &argv, &cwd).map(u64::from)
 }
 fn sys_settings_set(key: u64, value: u64) -> SysResult {

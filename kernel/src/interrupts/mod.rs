@@ -31,17 +31,28 @@ pub const VECTOR_TLB_PROBE: u8 = 0x42;
 pub const VECTOR_RESCHED: u8 = 0x43;
 /// WP1.1f-d: периодический таймер прикладного CPU (не трогает системный TICKS).
 pub const VECTOR_TIMER_AP: u8 = 0x44;
+#[cfg(feature="wp87-exact")]
+pub const VECTOR_DEADLINE_TRIAL: u8 = 0x4a;
 /// WP3.2: stop_machine — CPU останавливается в обработчике до разрешения.
 pub const VECTOR_STOP: u8 = 0x45;
 /// WP8.1: MSI контроллера AHCI.
 pub const VECTOR_AHCI: u8 = 0x46;
 /// WP7.4: MSI сетевого контроллера E1000.
 pub const VECTOR_E1000: u8 = 0x47;
-/// Сколько reschedule-IPI принял CPU с этим APIC ID.
-static RESCHED_SEEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-/// Счётчик reschedule-IPI для APIC ID (для доказательства доставки).
-pub fn resched_seen(id: u32) -> u64 {
-    RESCHED_SEEN[(id as usize) & 31].load(Ordering::Relaxed)
+/// Delivery receipts belong to logical slots, never to the low bits of an APIC ID.
+const RESCHED_SLOTS: usize = crate::arch::percpu::CPU_SLOTS;
+static RESCHED_SEEN: [AtomicU64; RESCHED_SLOTS] = [const { AtomicU64::new(0) }; RESCHED_SLOTS];
+pub fn resched_seen(slot: u32) -> u64 {
+    RESCHED_SEEN.get(slot as usize).map_or(0, |v| v.load(Ordering::Acquire))
+}
+
+fn on_resched_ipi() {
+    let pc = crate::arch::percpu::current();
+    pc.need_resched.store(true, Ordering::Relaxed);
+    if let Some(count) = RESCHED_SEEN.get(pc.cpu_id as usize) {
+        count.fetch_add(1, Ordering::Release);
+    }
+    apic::eoi();
 }
 static IPI_RECEIVED: AtomicU64 = AtomicU64::new(0);
 /// Сколько IPI вектора VECTOR_IPI принято.
@@ -131,15 +142,28 @@ pub fn init(hz: u32) {
 /// Обработка векторов >= 32.
 pub fn dispatch(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
+    #[cfg(feature="wp87-witness")]
+    crate::time::audit::note_irq(crate::arch::percpu::current().cpu_id,vector,frame.rip);
     match vector {
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => handle_irq(v - IRQ_BASE),
+        #[cfg(feature="wp87-exact")]
+        VECTOR_DEADLINE_TRIAL => {
+            apic::eoi();
+            crate::time::precise::vector(vector);
+        }
         VECTOR_TIMER => {
+            #[cfg(feature="wp87-exact")]
+            crate::time::precise::periodic_irq();
             apic::eoi();
             crate::time::on_tick();
         }
         VECTOR_TIMER_AP => {
             apic::eoi();
-            crate::scheduler::on_ap_tick();
+            let pc = crate::arch::percpu::current();
+            pc.timer_ap_received.fetch_add(1, Ordering::Release);
+            #[cfg(feature="wp87-exact")]
+            if crate::time::precise::vector(vector){return;}
+            if crate::smp::is_ap_irq_ready(pc.cpu_id) { crate::scheduler::on_ap_tick(); }
         }
         VECTOR_APIC_ERROR => {
             apic::handle_error();
@@ -151,7 +175,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
             // защищающий от deadlock против замка, удерживаемого целью IPI.
             apic::eoi();
             IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
-            crate::arch::percpu::current().ipi_received.fetch_add(1, Ordering::Relaxed);
+            crate::arch::percpu::current().ipi_received.fetch_add(1, Ordering::Release);
             }
             // WP1.1f-b: обработчики без замков и без печати.
             VECTOR_TLB => crate::tlb::on_ipi(),
@@ -159,6 +183,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
             // WP3.2: без замков и без печати; EOI внутри.
             VECTOR_STOP => crate::smp::on_stop_ipi(frame),
             // WP8.1: MSI AHCI — без замков и печати.
+            #[cfg(not(feature = "wp131-live-vfs"))]
             VECTOR_AHCI => {
                 count_irq(VECTOR_AHCI);
                 crate::ahci::on_irq();
@@ -170,12 +195,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
                 crate::net::e1000::on_irq();
                 apic::eoi();
             }
-            VECTOR_RESCHED => {
-                // WP1.1f-c: без замков и без печати — только флаг и счётчик.
-                crate::arch::percpu::current().need_resched.store(true, Ordering::Relaxed);
-                RESCHED_SEEN[(apic::id() as usize) & 31].fetch_add(1, Ordering::Relaxed);
-                apic::eoi();
-            }
+            VECTOR_RESCHED => on_resched_ipi(),
         v if v == abi::sys::SYSCALL_VECTOR => crate::syscall::dispatch(frame),
         other => {
             crate::serial_println!("[irq] unexpected vector {:#x} at RIP={:#x}", other, frame.rip);
@@ -193,6 +213,8 @@ fn count_irq(vector: u8) {
 }
 
 fn handle_irq(irq: u8) {
+    #[cfg(feature="wp87-exact")]
+    if irq==IRQ_PIT { crate::time::precise::pit_irq(); }
     count_irq(IRQ_BASE + irq);
     // WP1.2: при активном IOAPIC прерывание пришло как fixed-delivery в LAPIC,
     // и EOI идёт в LAPIC. В режиме virtual wire (нет IOAPIC) — 8259A + проверка

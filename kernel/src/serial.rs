@@ -85,6 +85,7 @@ pub fn write_str(s: &str) {
 pub fn write_bytes(bytes: &[u8]) {
     let _guard = LOCK.lock();
     // WP3.3: копия журнала в кольцевой буфер — хвост попадает в дамп при панике.
+    #[cfg(not(feature = "wp131-live-vfs"))]
     crate::crashdump::klog_append(bytes);
     if !present() {
         return;

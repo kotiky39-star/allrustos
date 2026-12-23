@@ -1,16 +1,16 @@
-//! Локальный APIC (xAPIC, MMIO) и IOAPIC.
+//! Локальный APIC (xAPIC MMIO / x2APIC MSR) и IOAPIC.
 //!
 //! LAPIC включается через MSR IA32_APIC_BASE (бит 11) и регистр SVR.
 //! LINT0 настраивается в ExtINT (через него приходят прерывания 8259A),
 //! LINT1 — в NMI. Системный таймер — периодический таймер LAPIC,
 //! откалиброванный по каналу 2 PIT.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use abi::boot::HHDM_BASE;
 
 use super::{VECTOR_APIC_ERROR, VECTOR_SPURIOUS, VECTOR_TIMER, pit};
-use crate::arch::cpu::{self, Feature};
+use crate::arch::cpu;
 use crate::volatile::Mmio;
 
 const REG_ID: u64 = 0x20;
@@ -35,34 +35,126 @@ const TIMER_PERIODIC: u32 = 1 << 17;
 const DELIVERY_NMI: u32 = 0b100 << 8;
 const DELIVERY_EXTINT: u32 = 0b111 << 8;
 
-/// Виртуальный адрес регистров LAPIC (0 — LAPIC не используется).
-static LAPIC_BASE: AtomicU64 = AtomicU64::new(0);
-/// Тиков таймера LAPIC (делитель 16) на один системный тик.
+/// The BSP publishes one immutable access protocol; APs never select or overwrite it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode { XApic = 1, X2Apic = 2 }
+static MODE: AtomicU8 = AtomicU8::new(0);
+static LAPIC_PHYS: AtomicU64 = AtomicU64::new(0);
 static TIMER_COUNT: AtomicU32 = AtomicU32::new(0);
+const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const MODE_MASK: u64 = APIC_BASE_ENABLE | APIC_BASE_X2APIC;
+const MSR_ICR: u32 = 0x830;
+const fn x2_msr(offset: u64) -> u32 { 0x800 + (offset >> 4) as u32 }
 
-fn lapic() -> Option<Mmio> {
-    let base = LAPIC_BASE.load(Ordering::Relaxed);
-    // SAFETY: base — HHDM-адрес страницы регистров LAPIC (некэшируемая, см. paging::init),
-    // все смещения регистров < 4 КиБ.
-    if base == 0 { None } else { Some(unsafe { Mmio::new(base) }) }
+fn mode() -> Option<Mode> {
+    match MODE.load(Ordering::Acquire) {
+        1 => Some(Mode::XApic), 2 => Some(Mode::X2Apic), _ => None,
+    }
 }
 
-/// Включает LAPIC. false — нет APIC или он в режиме x2APIC (тогда работаем на PIC).
-pub fn init() -> bool {
-    if !cpu::has(Feature::Apic) {
-        return false;
+#[derive(Clone, Copy)]
+enum Lapic { Mmio(Mmio), Msr }
+impl Lapic {
+    fn read32(self, reg: u64) -> u32 {
+        match self {
+            Self::Mmio(io) => io.read32(reg),
+            // SAFETY: private reads name only implemented, readable LAPIC registers;
+            // this backend exists only after verifying x2 enable on this CPU.
+            Self::Msr => unsafe { cpu::rdmsr(x2_msr(reg)) as u32 },
+        }
     }
-    // SAFETY: MSR IA32_APIC_BASE существует при наличии APIC (CPUID.1:EDX[9]).
-    let msr = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
-    if msr & APIC_BASE_X2APIC != 0 {
-        return false;
+    fn write32(self, reg: u64, value: u32) {
+        match self {
+            Self::Mmio(io) => io.write32(reg, value),
+            // SAFETY: private writes name only implemented writable LAPIC registers;
+            // the common setup uses zero for EOI/ESR and clears reserved high bits.
+            Self::Msr => unsafe { cpu::wrmsr(x2_msr(reg), u64::from(value)) },
+        }
     }
-    let phys = msr & 0x000F_FFFF_FFFF_F000;
-    // SAFETY: установка бита глобального включения в том же MSR, адрес не меняется.
-    unsafe { cpu::wrmsr(cpu::MSR_APIC_BASE, msr | APIC_BASE_ENABLE) };
-    LAPIC_BASE.store(HHDM_BASE + phys, Ordering::Relaxed);
-    let Some(apic) = lapic() else { return false };
+}
 
+fn lapic() -> Option<Lapic> {
+    match mode()? {
+        Mode::X2Apic => Some(Lapic::Msr),
+        // SAFETY: validated xAPIC physical base, mapped UC in the kernel HHDM.
+        Mode::XApic => Some(Lapic::Mmio(unsafe { Mmio::new(HHDM_BASE + phys_base()) })),
+    }
+}
+
+/// Read the capabilities of THIS CPU; the boot feature cache is shared.
+fn local_caps() -> Option<bool> {
+    let c = cpu::cpuid(1, 0);
+    ((c.edx & ((1 << 9) | (1 << 5))) == ((1 << 9) | (1 << 5)))
+        .then_some(c.ecx & (1 << 21) != 0)
+}
+
+fn enter_local(wanted: Mode, has_x2: bool) -> Option<u64> {
+    // SAFETY: callers verify CPUID APIC and MSR on the current CPU.
+    let mut base = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
+    let bits = base & MODE_MASK;
+    if bits == APIC_BASE_X2APIC || (wanted == Mode::X2Apic && !has_x2)
+        || (wanted == Mode::XApic && bits & APIC_BASE_X2APIC != 0) { return None; }
+    let phys = base & PHYS_MASK;
+    if wanted == Mode::XApic && (phys == 0 || phys + 4096 > crate::boot_info().hhdm_size
+        || HHDM_BASE.checked_add(phys).is_none()) { return None; }
+    if bits == 0 {
+        // SAFETY: disabled -> xAPIC, without changing the address or BSP bit.
+        unsafe { cpu::wrmsr(cpu::MSR_APIC_BASE, base | APIC_BASE_ENABLE); }
+        // SAFETY: CPUID capability was verified; do not assume the transition succeeded.
+        base = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
+        if base & MODE_MASK != APIC_BASE_ENABLE { return None; }
+    }
+    if wanted == Mode::X2Apic && base & APIC_BASE_X2APIC == 0 {
+        // SAFETY: supported, legal xAPIC -> x2APIC transition; preserve all other bits.
+        unsafe { cpu::wrmsr(cpu::MSR_APIC_BASE, base | APIC_BASE_X2APIC); }
+        // SAFETY: APIC_BASE is readable on this CPU; verify both enable bits.
+        base = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
+    }
+    let expected = if wanted == Mode::X2Apic { MODE_MASK } else { APIC_BASE_ENABLE };
+    (base & MODE_MASK == expected).then_some(base)
+}
+
+/// NMI context: GS may still name user state or an AP may be between mode
+/// transitions. Never report BSP 0 as a fallback. No mutable per-CPU state,
+/// locks, allocations, output, writes or interrupt flag changes are used.
+pub(crate) fn nmi_hardware_id() -> Option<u32> {
+    let selected = mode()?;
+    let has_x2 = local_caps()?;
+    // SAFETY: local CPUID confirms MSR + APIC; a BASE read never changes the mode.
+    let base = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
+    let bits = base & MODE_MASK;
+    match selected {
+        Mode::X2Apic if has_x2 && bits == MODE_MASK => {
+            // SAFETY: THIS CPU read back enabled x2APIC. ID MSR 0x802 is readable.
+            let id = unsafe { cpu::rdmsr(x2_msr(REG_ID)) } as u32;
+            (id != u32::MAX).then_some(id)
+        }
+        Mode::XApic if bits == APIC_BASE_ENABLE && base & PHYS_MASK == phys_base() => {
+            // SAFETY: this is exactly the previously validated mapped xAPIC page.
+            // Upper-half/HHDM mappings are present in every running kernel address
+            // space, including ring-3 CR3s and the AP high-half trampoline mapping.
+            let io = unsafe { Mmio::new(HHDM_BASE + (base & PHYS_MASK)) };
+            let id = io.read32(REG_ID) >> 24;
+            (id != 0xff).then_some(id)
+        }
+        _ => None,
+    }
+}
+
+fn trace_mode(slot: u32, base: u64) -> bool {
+    let Some(id) = nmi_hardware_id() else { return false; };
+    crate::serial_println!("WP86 MODE slot={} apic_id={} mode={} apic_base={:#x}",
+        slot, id, if base & APIC_BASE_X2APIC != 0 { "x2apic" } else { "xapic" }, base);
+    true
+}
+
+pub fn init() -> bool {
+    let Some(has_x2) = local_caps() else { return false; };
+    let selected = if has_x2 { Mode::X2Apic } else { Mode::XApic };
+    let Some(base) = enter_local(selected, has_x2) else { return false; };
+    LAPIC_PHYS.store(base & PHYS_MASK, Ordering::Relaxed);
+    MODE.store(selected as u8, Ordering::Release);
+    let Some(apic) = lapic() else { return false; };
     apic.write32(REG_TPR, 0);
     apic.write32(REG_SVR, SVR_ENABLE | u32::from(VECTOR_SPURIOUS));
     apic.write32(REG_LVT_TIMER, LVT_MASKED);
@@ -72,7 +164,7 @@ pub fn init() -> bool {
     apic.write32(REG_ESR, 0);
     apic.write32(REG_ESR, 0);
     apic.write32(REG_EOI, 0);
-    true
+    trace_mode(0, base)
 }
 
 /// Конец обработки прерывания LAPIC.
@@ -84,7 +176,11 @@ pub fn eoi() {
 
 /// APIC ID текущего процессора.
 pub fn id() -> u32 {
-    lapic().map(|a| a.read32(REG_ID) >> 24).unwrap_or(0)
+    match lapic() {
+        Some(a @ Lapic::Msr) => a.read32(REG_ID),
+        Some(a @ Lapic::Mmio(_)) => a.read32(REG_ID) >> 24,
+        None => 0,
+    }
 }
 
 /// Версия LAPIC.
@@ -94,7 +190,7 @@ pub fn version() -> u32 {
 
 /// Физический адрес регистров.
 pub fn phys_base() -> u64 {
-    LAPIC_BASE.load(Ordering::Relaxed).saturating_sub(HHDM_BASE)
+    LAPIC_PHYS.load(Ordering::Relaxed)
 }
 
 /// Калибрует таймер LAPIC по PIT и запускает его с частотой `hz`.
@@ -293,7 +389,7 @@ pub fn ioapic_distribute(ap_ids: &[u32]) -> u32 {
 /// Возвращает число смapшрутизированных IRQ, 0 — IOAPIC недоступен/уже отключён.
 pub fn ioapic_init() -> u32 {
     let Some(info) = crate::acpi::info() else { return 0 };
-    if info.ioapic_addr == 0 || ioapic_active() {
+    if info.ioapic_addr == 0 || ioapic_active() || id() >= 255 {
         return 0;
     }
     // SAFETY: MADT-адрес; окно считывается как MMIO.
@@ -340,17 +436,43 @@ const ICR_LEVEL_ASSERT: u32 = 1 << 14;
 const ICR_DELIVERY_STATUS: u32 = 1 << 12;
 const ICR_DELIVERY_INIT: u32 = 0b101 << 8;
 const ICR_DELIVERY_STARTUP: u32 = 0b110 << 8;
+/// Destination preflight for topology planning; never encodes a broadcast.
+pub(crate) fn accepts_destination(id: u32) -> bool {
+    match mode() {
+        Some(Mode::XApic) => id < 255,
+        Some(Mode::X2Apic) => id != u32::MAX,
+        None => false,
+    }
+}
 fn icr_send(apic_id: u32, low: u32) -> bool {
-    let Some(apic) = lapic() else { return false };
-    // Не перезаписываем ICR, если предыдущая команда ещё не принята.
+    let Some(apic) = lapic() else { return false; };
+    if let Lapic::Msr = apic {
+        // The all-ones physical destination is broadcast, not a single CPU.
+        if apic_id == u32::MAX { return false; }
+        // SAFETY: x2APIC has been enabled; weakly ordered WRMSR to ICR must
+        // follow publication of sender data. Fence also acts as a compiler barrier.
+        unsafe {
+            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
+            cpu::wrmsr(MSR_ICR, (u64::from(apic_id) << 32) | u64::from(low));
+        }
+        // Local issuance is not a remote acknowledgement (waiters check receipts).
+        return true;
+    }
+    if apic_id >= 255 { return false; }
+    // A maskable interrupt on this CPU could otherwise interleave the ICR pair.
+    // NMI paths do not resume a nested ICR send on this interrupted CPU.
+    let irq = cpu::irq_save();
     let idle = || (0..100_000).any(|_| {
         if apic.read32(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 { true }
         else { core::hint::spin_loop(); false }
     });
-    if !idle() { return false; }
-    apic.write32(REG_ICR_HIGH, apic_id << 24);
-    apic.write32(REG_ICR_LOW, low);
-    idle()
+    let accepted = if idle() {
+        apic.write32(REG_ICR_HIGH, apic_id << 24);
+        apic.write32(REG_ICR_LOW, low);
+        idle()
+    } else { false };
+    cpu::irq_restore(irq);
+    accepted
 }
 /// Аварийный NMI без вектора и EOI. Единственный вызывающий путь — терминальный дамп.
 pub(crate) fn send_crash_nmi(id: u32) -> bool { icr_send(id, DELIVERY_NMI | ICR_LEVEL_ASSERT) }
@@ -358,23 +480,12 @@ pub(crate) fn send_crash_nmi(id: u32) -> bool { icr_send(id, DELIVERY_NMI | ICR_
 pub fn send_init(apic_id: u32) -> bool { icr_send(apic_id, ICR_DELIVERY_INIT | ICR_LEVEL_ASSERT) }
 /// SIPI: вектор = phys>>12 (страница трамплина).
 pub fn send_sipi(apic_id: u32, phys: u64) -> bool {
-    icr_send(apic_id, ICR_DELIVERY_STARTUP | ((phys >> 12) & 0xFF) as u32)
+    phys < 0x10_0000 && phys & 0xfff == 0
+        && icr_send(apic_id, ICR_DELIVERY_STARTUP | (phys >> 12) as u32)
 }
-/// Отправка IPI через ICR (xAPIC): destination = APIC ID, delivery = Fixed.
-/// true — ICR принял команду (delivery status сброшен).
+/// Fixed physical IPI: reject reserved vectors; true is local acceptance only.
 pub fn send_ipi(apic_id: u32, vector: u8) -> bool {
-    let Some(apic) = lapic() else { return false };
-    for _ in 0..100_000 {
-        if apic.read32(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 { break; }
-        core::hint::spin_loop();
-    }
-    apic.write32(REG_ICR_HIGH, apic_id << 24);
-    apic.write32(REG_ICR_LOW, u32::from(vector) | ICR_DELIVERY_FIXED | ICR_LEVEL_ASSERT);
-    for _ in 0..100_000 {
-        if apic.read32(REG_ICR_LOW) & ICR_DELIVERY_STATUS == 0 { return true; }
-        core::hint::spin_loop();
-    }
-    false
+    vector >= 0x10 && icr_send(apic_id, u32::from(vector) | ICR_DELIVERY_FIXED | ICR_LEVEL_ASSERT)
 }
 
 /// WP1.1f-d: периодический таймер ЭТОГО процессора с вектором VECTOR_TIMER_AP.
@@ -403,22 +514,12 @@ pub fn start_timer_ap() -> bool {
 ///
 /// Обращение по общему адресу окна (0xfee00000) попадает в LAPIC ТОГО CPU,
 /// который его читает, поэтому глобальная база корректна.
-pub fn enable_ap() -> bool {
-    if !cpu::has(Feature::Apic) {
-        return false;
-    }
-    if LAPIC_BASE.load(Ordering::Relaxed) == 0 {
-        return false;
-    }
-    // SAFETY: MSR IA32_APIC_BASE существует (CPUID.1:EDX[9] проверен);
-    // бит 11 включает локальный APIC именно этого CPU.
-    let msr = unsafe { cpu::rdmsr(cpu::MSR_APIC_BASE) };
-    if msr & APIC_BASE_X2APIC != 0 {
-        return false;
-    }
-    // SAFETY: адрес окна не меняется, ставится только бит глобального включения.
-    unsafe { cpu::wrmsr(cpu::MSR_APIC_BASE, msr | APIC_BASE_ENABLE) };
-    let Some(apic) = lapic() else { return false };
+pub fn enable_ap(slot: u32) -> bool {
+    let Some(selected) = mode() else { return false; };
+    let Some(has_x2) = local_caps() else { return false; };
+    let Some(base) = enter_local(selected, has_x2) else { return false; };
+    if selected == Mode::XApic && base & PHYS_MASK != phys_base() { return false; }
+    let Some(apic) = lapic() else { return false; };
     apic.write32(REG_TPR, 0);
     apic.write32(REG_LVT_TIMER, LVT_MASKED);
     apic.write32(REG_LVT_LINT0, LVT_MASKED);
@@ -428,5 +529,8 @@ pub fn enable_ap() -> bool {
     apic.write32(REG_ESR, 0);
     apic.write32(REG_SVR, SVR_ENABLE | u32::from(VECTOR_SPURIOUS));
     apic.write32(REG_EOI, 0);
-    true
+    trace_mode(slot, base)
 }
+
+#[cfg(feature="wp87-exact")]
+pub(crate) mod oneshot;

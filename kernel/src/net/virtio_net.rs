@@ -246,7 +246,6 @@ fn fill_rx(q: &mut Queue, bufs: &[u64]) {
 
 /// Инициализация: найти virtio-net, согласовать MAC, поднять RX и TX.
 pub fn init() -> bool {
-    if !crate::hardware_shell::devices_allowed() { return false; }
     let Some(dev) = pci::find_ids(VIRTIO_VENDOR, VIRTIO_NET) else { return false };
     let Some(base) = pci::io_bar(&dev, 0) else { return false };
     pci::enable_device(&dev);
@@ -317,7 +316,6 @@ pub fn mac() -> Mac {
 
 /// Отправляет Ethernet-кадр.
 pub fn transmit(frame: &[u8]) -> bool {
-    if !crate::hardware_shell::devices_allowed() { return false; }
     if !READY.load(Ordering::Relaxed) {
         return false;
     }

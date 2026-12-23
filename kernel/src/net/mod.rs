@@ -82,7 +82,6 @@ static BACKEND: AtomicU8 = AtomicU8::new(0);
 
 /// Инициализирует драйвер. `false` — сетевого устройства не найдено.
 pub fn init() -> bool {
-    if !crate::hardware_shell::devices_allowed() { return false; }
     if e1000::init() {
         BACKEND.store(1, Ordering::Relaxed);
         // WP7.4: прерывания RX/TX на BSP (MSI или INTx через IOAPIC); без них
