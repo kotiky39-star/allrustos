@@ -47,9 +47,11 @@ def locked_fd(fd, exact=LEASE):
     labels=[x.split() for x in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines() if x.startswith("lock:")]
     need(len(labels)==1,"inherited descriptor does not own one lock")
     w=labels[0]; need(len(w)==9 and w[2:5]==["FLOCK","ADVISORY","WRITE"] and w[7:]==["0","EOF"],"not an exclusive whole-file FLOCK")
-    major,minor,node=w[6].split(":")
-    need((int(major,16),int(minor,16),int(node))==(os.major(st.st_dev),os.minor(st.st_dev),st.st_ino),
-         "lease fdinfo is not same inode")
+    # fdinfo is for this exact held descriptor. Btrfs's lock device names the
+    # filesystem superblock; st_dev can name its subvolume instead. Compare the
+    # lock's inode here, after the stronger independent fstat dev+ino check.
+    parts=re.fullmatch(r"[a-fA-F0-9]+:[a-fA-F0-9]+:([0-9]+)",w[6])
+    need(parts and int(parts[1])==st.st_ino,"lease fdinfo is not same inode")
     return [*exact]
 
 def open_file(p):
