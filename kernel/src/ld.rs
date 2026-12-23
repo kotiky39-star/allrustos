@@ -465,8 +465,8 @@ pub fn find_symbol<T: LinkTarget + ?Sized>(space: &T, lib: &LoadedSo, name: &[u8
     None
 }
 
-/// Unique declarations in the already-linked image. Lookup by hash-chain
-/// order is intentionally not used for versioned module callbacks.
+/// Уникальные объявления в уже скомпонованном образе. При выборе
+/// версионной функции модуля не полагаемся на порядок цепочки хеш-таблицы.
 #[cfg(feature = "wp94-module-heap")]
 pub(crate) fn declared_symbols<T: LinkTarget, const N: usize>(
     space: &T, lib: &LoadedSo, policy: [&[u8]; N],

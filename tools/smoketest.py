@@ -306,7 +306,11 @@ def main():
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
+    ap.add_argument("--wp94-module-heap", action="store_true",
+                    help="обязательные проверки модулей WP9.4 в образе wp94-module-heap")
     args = ap.parse_args()
+    if args.wp94_module_heap and args.only and "lkm" not in {part.strip() for part in args.only.split(",")}:
+        ap.error("--wp94-module-heap требует полный набор либо lkm в --only")
     n = args.smp
     if n < 2:
         ap.error("SMP tests require at least two CPUs")
@@ -769,6 +773,12 @@ def main():
         from wp87_regression import before_smoke
         wp87 = before_smoke(args, config)
 
+    wp94 = None
+    wp94_attempted = False
+    wp94_evidence = None
+    wp94_raw = None
+    if args.wp94_module_heap:
+        import wp94_module_smoke as wp94
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir)
     try:
@@ -834,6 +844,11 @@ def main():
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
+            # Штатный набор LKM проверяется первым, его последний отклонённый
+            # insmod должен завершиться. Флаг WP9.4 добавляет, но не заменяет тесты.
+            if wp94 is not None and name == "insmod non-module" and ok:
+                wp94_attempted = True
+                wp94.check_guest(machine, record)
             if name == "boot to shell prompt" and not ok:
                 break
         if should_run("ctrl-c"):
@@ -979,10 +994,27 @@ def main():
         machine.stop()
         try:
             with open(machine.log_path, "rb") as src, open(args.keep_log, "wb") as dst:
-                dst.write(src.read())
+                raw = src.read()
+                dst.write(raw)
+            if wp94 is not None:
+                with open(args.keep_log, "rb") as saved:
+                    wp94_raw = saved.read()
+                if wp94_raw != raw:
+                    wp94_raw = None
             print(f"serial log: {args.keep_log}")
         except OSError:
             pass
+    if wp94 is not None:
+        if not wp94_attempted:
+            wp94.unavailable(record, "штатный этап LKM не доведён до проверки WP9.4")
+        try:
+            if wp94_raw is None:
+                raise ValueError("байты основного журнала COM1 не сохранены")
+            wp94_evidence = wp94.verify_serial(wp94_raw)
+        except ValueError as error:
+            record(wp94.REPLAY, False, "lkm", str(error))
+        else:
+            record(wp94.REPLAY, True, "lkm", "строки команд и ответов подтверждены по сохранённому COM1")
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
 
@@ -1256,6 +1288,8 @@ def main():
         "skipped": sum(1 for r in results if r["status"] == "SKIP"),
         "steps": results,
     }
+    if wp94 is not None:
+        summary["wp94_module_heap"] = wp94_evidence
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"test report: {report_path}")

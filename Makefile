@@ -110,6 +110,7 @@ MOD_NAMES := hello badimport lpfix
 WP94_HEAP := $(findstring wp94-module-heap,$(KERNEL_FEATURES))
 ifneq ($(WP94_HEAP),)
 MOD_NAMES += wp94_leakcheck wp94_initfail
+WP94_SMOKE := --wp94-module-heap
 endif
 MOD_KOS := $(addprefix $(MOD_DIR)/,$(addsuffix .ko,$(MOD_NAMES)))
 
@@ -164,8 +165,8 @@ build/.volume-inventory-mode: volume-inventory-mode-check
 		printf '%s\n' "$(if $(VOLUME_FEATURE),on,off)" > $@.tmp && mv -- $@.tmp $@; \
 	fi
 
-# Only the explicit WP9.4 image includes the qualification modules. Rebuild
-# the image on a transition even if Cargo reuses a previous artifact.
+# Проверочные модули только в явном варианте WP9.4. При смене режима
+# пересобираем образ, даже если Cargo вернул закэшованное ядро.
 .PHONY: wp94-heap-mode-check
 build/.wp94-heap-mode: wp94-heap-mode-check
 	@mkdir -p build
@@ -257,7 +258,7 @@ test: build check-ovmf unit safety
 	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/test.img build/root >/dev/null
 	$(MKIMAGE) put build/test.img tools/fixtures >/dev/null
-	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)
+	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE) $(WP94_SMOKE)
 
 backup:
 	tools/backup.sh $(or $(LABEL),manual)

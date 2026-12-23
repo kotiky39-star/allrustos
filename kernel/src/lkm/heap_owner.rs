@@ -1,5 +1,5 @@
-//! Explicit owner and callback lease for the opt-in WP9.4 ABI.
-//! It accounts for trusted synchronous code; it is not a ring-0 sandbox.
+//! Явный владелец и область вызова для включаемого ABI WP9.4.
+//! Учёт доверенных синхронных модулей, не песочница для ring 0.
 use super::{KernelSpace, LkmError, MAX_MODULES};
 use crate::arch::{cpu, percpu};
 use crate::ld::{self, LoadedSo};
@@ -19,8 +19,8 @@ pub(super) const CALL: &str = "cos_module_call_heap_v1";
 const INIT: &[u8] = b"cos_module_init_heap_v1";
 const EXIT: &[u8] = b"cos_module_exit_heap_v1";
 
-// Restrict work in a locally IRQ-masked callback; there is no heap growth.
-// These are requested bytes (allocator padding and module image frames differ).
+// Бюджет работы при локально замаскированных IRQ: куча не растёт.
+// Это запрошенные байты, не округление аллокатора и не фреймы образа.
 const MAX_SINGLE: usize = 64 * 1024;
 const MAX_OWNER_BYTES: usize = 1024 * 1024;
 const MAX_RECORDS: usize = 64;
@@ -38,8 +38,8 @@ pub(super) struct Owned {
     hooks: Hooks,
 }
 
-/// Only LKM relocation lookup can see these names, and it admits a caller
-/// only after all three hooks and the set of imported kernel symbols agree.
+/// Эти имена видны при компоновке LKM. До исполнения проверяются все три
+/// функции модуля и допустимость его импортов ядра.
 pub(super) fn export(name: &[u8]) -> Option<u64> {
     match name {
         b"cos_alloc" => Some(cos_alloc as *const () as u64),
@@ -49,8 +49,8 @@ pub(super) fn export(name: &[u8]) -> Option<u64> {
 }
 
 fn hook_layout(so: &LoadedSo, sym: Elf64Sym) -> Option<(u64, u64)> {
-    // Defined global default-visibility ELF function in a normal section.
-    // Validate the full span, not just its first executable byte.
+    // Определённая глобальная ELF-функция с обычной видимостью и секцией.
+    // Проверяем весь диапазон, а не только первый исполняемый байт.
     if sym.st_info != 0x12
         || sym.st_other != 0
         || !(1..0xff00).contains(&sym.st_shndx)
@@ -129,14 +129,14 @@ struct Backing {
     layout: Layout,
 }
 
-// SAFETY: the owner record uniquely owns the backing allocation. Sending
-// that record across CPUs creates no Rust references and keeps its Layout.
+// SAFETY: запись владельца единолично владеет блоком. Передача записи
+// между CPU не создаёт ссылок Rust и сохраняет исходный Layout.
 unsafe impl Send for Backing {}
 
 impl Drop for Backing {
     fn drop(&mut self) {
-        // SAFETY: owned allocation from the kernel's global free-list, no
-        // live users under the synchronous ABI, freed once with its Layout.
+        // SAFETY: блок принадлежит записи, живых пользователей по синхронному
+        // ABI нет; память возвращается в free-list один раз с прежним Layout.
         unsafe { dealloc(self.pointer.as_ptr(), self.layout) };
     }
 }
@@ -227,11 +227,11 @@ fn invoke<T>(owner: Owner, callback: impl FnOnce(Scope) -> T) -> Result<T, Scope
         cpu::irq_restore(was_enabled);
         return Err(ScopeError::NotEntered);
     };
-    // No locks are held while invoking a synchronous module hook.
+    // Во время синхронного вызова модуля замки не удерживаются.
     let result = callback(nonce);
-    // Inspect the returning task in a masked window even if the hook erroneously
-    // enabled IRQs. Restore this same task's saved IF, but do not transplant it
-    // onto a different task/CPU. Any IF/epoch/CPU/PID mismatch keeps the image.
+    // Проверяем вернувшуюся задачу при замаскированных IRQ, даже если
+    // модуль ошибочно их включил. Восстанавливаем IF лишь своей задаче/CPU.
+    // Расхождение IF, поколения переключения, CPU или PID сохраняет образ.
     let enabled_on_return = cpu::irq_save();
     let at_exit = context();
     let current = INVOCATIONS.lock().active[index].take();
@@ -273,7 +273,7 @@ extern "C" fn cos_alloc(nonce: Scope, size: usize, align: usize) -> ModuleAlloca
         return ModuleAllocation::NONE;
     };
     let layout = permit.layout();
-    // Ledger is unlocked while using the kernel's actual free-list.
+    // При работе с реальной кучей ядра замок регистра отпущен.
     let Some(pointer) = heap::module_alloc_existing(layout) else {
         let _ = LEDGER.lock().cancel(permit);
         return ModuleAllocation::NONE;
@@ -346,8 +346,8 @@ pub(super) fn init(slot: usize, hooks: Hooks) -> Result<Owned, LkmError> {
         _ => retained("owner slot not empty"),
     })?;
     match invoke(owner, |nonce| {
-        // SAFETY: unique declared RX hook using the module-heap-v1 C ABI;
-        // the loader pins the image and does not hold its lock.
+        // SAFETY: уникальная объявленная RX-функция с C ABI module-heap-v1;
+        // загрузчик удерживает образ, но не замок.
         let f = unsafe {
             core::mem::transmute::<usize, extern "C" fn(Scope) -> i32>(hooks.init as usize)
         };
@@ -378,8 +378,8 @@ pub(super) fn init(slot: usize, hooks: Hooks) -> Result<Owned, LkmError> {
 
 pub(super) fn call(owned: Owned) -> Result<u64, LkmError> {
     invoke(owned.owner, |nonce| {
-        // SAFETY: unique declared RX hook using the module-heap-v1 C ABI;
-        // the caller retains a generation-checked LKM pin for the invocation.
+        // SAFETY: уникальная объявленная RX-функция с C ABI module-heap-v1;
+        // до возврата вызывающий удерживает закрепление этого поколения.
         let f = unsafe {
             core::mem::transmute::<usize, extern "C" fn(Scope) -> u64>(owned.hooks.call as usize)
         };
@@ -396,8 +396,8 @@ pub(super) fn exit(owned: Owned) -> Result<Usage, LkmError> {
         {
             LEDGER.lock().begin_exit(owned.owner)?;
         }
-        // SAFETY: unique RX hook using the module-heap-v1 C ABI. Unload has
-        // excluded new calls and checked there are no outstanding LKM pins.
+        // SAFETY: уникальная RX-функция с C ABI module-heap-v1. Выгрузка
+        // запретила новые вызовы и проверила отсутствие живых закреплений.
         let f = unsafe {
             core::mem::transmute::<usize, extern "C" fn(Scope)>(owned.hooks.exit as usize)
         };

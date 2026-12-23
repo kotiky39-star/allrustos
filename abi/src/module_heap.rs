@@ -1,11 +1,11 @@
-//! Bounded ledger for the WP9.4 trusted in-kernel module allocator.
+//! Ограниченный регистр памяти доверенных модулей ядра WP9.4.
 //!
-//! Use one ledger per boot. Owner and allocation words share a never-reused
-//! counter; neither a recycled module slot nor a recycled pointer confers
-//! ownership. This is bookkeeping for trusted ring-0 modules, not a sandbox.
-//! The caller serializes access, executes backing alloc/drop outside its lock,
-//! and must establish module quiescence before calling begin_exit. The ledger
-//! additionally refuses exit while *its own* allocations/frees are in flight.
+//! На одну загрузку — один регистр. Идентификаторы владельцев и выделений
+//! идут из общего счётчика без повторов. Повторный слот или адрес не дают
+//! права владения. Это учёт доверенного ring 0, а не песочница.
+//! Вызывающий сериализует доступ, выделяет и освобождает память вне замка
+//! регистра и перед begin_exit исключает живых пользователей модуля.
+//! Сам регистр также не начинает exit при незавершённых операциях.
 
 use core::alloc::Layout;
 use core::num::NonZeroU64;
@@ -186,9 +186,9 @@ impl<T, const N: usize> Slot<T, N> {
     }
 }
 
-/// Backing T owns the actual allocation and stores its canonical Layout for Drop.
-/// Reserve first, allocate via the agreed allocator with exactly Reservation::layout,
-/// then commit or cancel. An uncommitted allocation is never returned to module code.
+/// Объект T владеет реальным блоком и хранит исходный Layout для Drop.
+/// Сначала резервируем запись, затем выделяем память с Reservation::layout
+/// и подтверждаем операцию или отменяем её. До подтверждения модуль не видит блок.
 pub struct Ledger<T, const S: usize, const N: usize> {
     next: u64,
     per_owner_bytes: usize,
@@ -282,7 +282,7 @@ impl<T, const S: usize, const N: usize> Ledger<T, S, N> {
         Ok(())
     }
 
-    /// On rejection ownership stays with the caller; never drop T under the ledger lock.
+    /// При отказе владение остаётся у вызывающего; T уничтожается вне замка регистра.
     pub fn commit(&mut self, permit: Reservation, backing: T) -> Result<Allocation, (Error, T)> {
         let i = match self.slot(permit.owner) {
             Ok(i) => i,
@@ -342,9 +342,9 @@ impl<T, const S: usize, const N: usize> Ledger<T, S, N> {
         Ok(())
     }
 
-    /// Call only after the external user/callback quiescence gate. Pending
-    /// reservations/frees are checked here but cannot prove guest frames safe.
-    /// Init failure uses the same path; caller need not execute an exit hook.
+    /// Вызывать только после завершения всех пользователей и вызовов модуля.
+    /// Незавершённые резервы/освобождения проверяются, но не доказывают, что
+    /// никто не исполняет образ. Ошибка init идёт тем же путём без вызова exit.
     pub fn begin_exit(&mut self, owner: Owner) -> Result<(), Error> {
         let i = self.slot(owner)?;
         let s = &mut self.slots[i];
@@ -356,8 +356,8 @@ impl<T, const S: usize, const N: usize> Ledger<T, S, N> {
         Ok(())
     }
 
-    /// After exit callback (which may free but not allocate). Transfer all live
-    /// records, so potentially taking the allocator lock never nests with LKM.
+    /// После exit (можно освобождать, нельзя выделять). Передаёт все живые
+    /// записи, чтобы замок аллокатора не захватывался под замком LKM.
     pub fn take_reclaim(&mut self, owner: Owner) -> Result<ReclaimWork<T, N>, Error> {
         let i = self.slot(owner)?;
         let s = &mut self.slots[i];
@@ -384,7 +384,7 @@ impl<T, const S: usize, const N: usize> Ledger<T, S, N> {
         Ok(done.totals)
     }
 
-    /// Includes reserved and in-flight deallocation bytes until acknowledged.
+    /// Включает резерв и незавершённое освобождение до подтверждения.
     pub fn usage(&self, owner: Owner) -> Result<Usage, Error> {
         Ok(self.slots[self.slot(owner)?].usage)
     }

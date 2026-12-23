@@ -1856,6 +1856,7 @@ WPx.y: <что сделано, кратко>
 | Что | Значение |
 |---|---|
 | Экспорты ядра (`lkm::KERNEL_EXPORTS`) | `cos_log(ptr, len)`, `cos_log_u64(ptr, len, value)`, `cos_uptime_ms() -> u64` |
+| Дополнительные экспорты WP9.4 (`wp94-module-heap`, обычный ABI не изменён) | `cos_alloc(scope: u64, size: usize, align: usize) -> ModuleAllocation`, `cos_free(scope: u64, token: u64) -> i32`; только для доверенного синхронного модуля с ABI `cos_module_{init,call,exit}_heap_v1`. Контракт и ограничения: [docs/wp94-module-heap.md](docs/wp94-module-heap.md). |
 | Обязательный экспорт модуля | `cos_module_init() -> i32` (0 — успех, иначе откат) |
 | Необязательный экспорт модуля | `cos_module_exit()` |
 | Вызов из shell (`modcall`) | `extern "C" fn() -> u64` |

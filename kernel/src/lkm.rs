@@ -532,7 +532,7 @@ struct HeapCall {
 impl Drop for HeapCall {
     fn drop(&mut self) {
         if self.retain {
-            return; // callback violated the execution contract: no unmap/reuse
+            return; // контракт вызова нарушен: образ и слот пока не освобождаем
         }
         if let Slot::Live(m) = &mut SLOTS.lock()[self.slot]
             && m.owned.is_some_and(|active| active.owner == self.owned.owner)
@@ -594,8 +594,8 @@ pub fn list() -> Vec<ModInfo> {
             Slot::Live(m) => Some((ModInfo::of(m), m.owned)),
             _ => None,
         }).collect();
-        // SLOTS is unlocked before reading the accounting ledger. Generation
-        // changes between these snapshots never report a new module's bytes.
+        // Перед чтением учёта отпускаем SLOTS. Если поколение поменяется
+        // между снимками, байты нового модуля не попадут в старую строку.
         return snapshot.into_iter().map(|(info, owned)| with_heap_usage(info, owned)).collect();
     }
     #[cfg(not(feature = "wp94-module-heap"))]

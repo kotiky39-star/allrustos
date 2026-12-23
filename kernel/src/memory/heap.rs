@@ -337,8 +337,8 @@ pub fn init() {
     assert!(heap.grow(HEAP_INITIAL as usize), "cannot map the initial kernel heap");
 }
 
-/// Allocate only from the ready free-list for a bounded WP9.4 callback.
-/// No map, growth, bump allocation, or remote TLB operation in this path.
+/// Выделение для ограниченного вызова WP9.4 только из готового free-list.
+/// Этот путь не растит кучу, не использует bump-арену, не меняет страницы и TLB.
 #[cfg(feature = "wp94-module-heap")]
 pub(crate) fn module_alloc_existing(layout: Layout) -> Option<core::ptr::NonNull<u8>> {
     let pointer = {
@@ -348,8 +348,8 @@ pub(crate) fn module_alloc_existing(layout: Layout) -> Option<core::ptr::NonNull
         }
         core::ptr::NonNull::new(heap.list_alloc(layout.size(), layout.align()))?
     };
-    // SAFETY: this live block is still private, has exactly the requested
-    // usable length, and cannot be published before the ledger commit.
+    // SAFETY: живой блок ещё не передан модулю и содержит запрошенные байты;
+    // публикация возможна только после подтверждения записи в реестре.
     unsafe { pointer.as_ptr().write_bytes(0, layout.size()) };
     Some(pointer)
 }

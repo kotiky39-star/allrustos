@@ -15,7 +15,7 @@ bench = false
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
-# WP9.4: explicit qualification variant; legacy module ABI stays unchanged.
+# WP9.4: включаемый вариант для приёмки, обычный ABI модулей не меняется.
 wp94-module-heap = []
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
