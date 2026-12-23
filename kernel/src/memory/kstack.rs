@@ -4,8 +4,6 @@
 //! не отображается, поэтому переполнение стека вызывает #PF, а затем #DF на
 //! отдельном IST-стеке с понятным дампом вместо тихой порчи памяти.
 
-use alloc::vec::Vec;
-
 use super::{PAGE_SIZE, frame, paging, phys_to_virt};
 use crate::sync::SpinLock;
 
@@ -15,12 +13,33 @@ const KSTACK_REGION: u64 = 0xFFFF_E000_0000_0000;
 const SLOT_SIZE: u64 = KSTACK_SIZE + PAGE_SIZE;
 const MAX_SLOTS: usize = 4096;
 
-struct Slots {
-    next: usize,
-    free: Vec<usize>,
+const SLOT_WORDS: usize = MAX_SLOTS / 64;
+const _: () = assert!(MAX_SLOTS % 64 == 0);
+
+/// Preallocated occupancy: returning a slot cannot try to grow a Vec
+/// precisely while an allocator or page-table reservation is failing.
+struct Slots([u64; SLOT_WORDS]);
+impl Slots {
+    fn claim(&mut self) -> Option<usize> {
+        for (index, word) in self.0.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
+                *word |= 1u64 << bit;
+                return Some(index * 64 + bit);
+            }
+        }
+        None
+    }
+
+    fn release(&mut self, slot: usize) {
+        let word = &mut self.0[slot / 64];
+        let bit = 1u64 << (slot % 64);
+        assert_ne!(*word & bit, 0, "kernel stack slot double release");
+        *word &= !bit;
+    }
 }
 
-static SLOTS: SpinLock<Slots> = SpinLock::new("kstack-slots", Slots { next: 0, free: Vec::new() });
+static SLOTS: SpinLock<Slots> = SpinLock::new("kstack-slots", Slots([0; SLOT_WORDS]));
 
 /// Стек ядра (освобождается при drop).
 pub struct KernelStack {
@@ -31,17 +50,7 @@ pub struct KernelStack {
 impl KernelStack {
     /// Выделяет стек; None — нет памяти или слотов.
     pub fn new() -> Option<Self> {
-        let slot = {
-            let mut slots = SLOTS.lock();
-            match slots.free.pop() {
-                Some(s) => s,
-                None if slots.next < MAX_SLOTS => {
-                    slots.next += 1;
-                    slots.next - 1
-                }
-                None => return None,
-            }
-        };
+        let slot = SLOTS.lock().claim()?;
         let bottom = KSTACK_REGION + slot as u64 * SLOT_SIZE + PAGE_SIZE;
         let flags = paging::flags::WRITABLE | paging::flags::GLOBAL | paging::nx();
         let mut offset = 0;
@@ -58,8 +67,10 @@ impl KernelStack {
                 }
             });
             if mapped.is_none() {
-                let partial = KernelStack { slot, bottom };
-                partial.release(offset);
+                // No KernelStack is constructed until all pages are mapped.
+                // A temporary RAII owner here would also Drop after release,
+                // incorrectly unmap the full slot and return it a second time.
+                Self::release(slot, bottom, offset);
                 return None;
             }
             offset += PAGE_SIZE;
@@ -67,15 +78,15 @@ impl KernelStack {
         Some(KernelStack { slot, bottom })
     }
 
-    fn release(&self, mapped_bytes: u64) {
+    fn release(slot: usize, bottom: u64, mapped_bytes: u64) {
         let mut offset = 0;
         while offset < mapped_bytes {
-            if let Some(phys) = paging::kernel_unmap(self.bottom + offset) {
+            if let Some(phys) = paging::kernel_unmap(bottom + offset) {
                 frame::free(phys);
             }
             offset += PAGE_SIZE;
         }
-        SLOTS.lock().free.push(self.slot);
+        SLOTS.lock().release(slot);
     }
 
     /// Вершина стека (выровнена на 16).
@@ -87,6 +98,6 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        self.release(KSTACK_SIZE);
+        Self::release(self.slot, self.bottom, KSTACK_SIZE);
     }
 }

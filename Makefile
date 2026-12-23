@@ -18,16 +18,26 @@ CARGO ?= cargo
 IMG := build/disk.img
 IMG_SIZE_MB ?= 64
 FAT ?= 32
+# Opt-in boot inventory; never mounts or probes another volume.
+VOLUME_INVENTORY ?= 0
+ifeq ($(VOLUME_INVENTORY),1)
+VOLUME_FEATURE := volume-inventory
+VOLUME_SMOKE := --volume-inventory
+endif
 MEM ?= 256M
 SMP ?= 2
 KVM ?= 0
 
 KERNEL_TARGET := kernel/x86_64-cos-kernel.json
-KERNEL_FEATURES ?=
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo
+USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
+WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
+WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
+ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
+USER_PROGRAMS += pmsleep
+endif
 USER_ELFS := $(addprefix $(USER_DIR)/,$(USER_PROGRAMS))
 MKIMAGE := target/$(HOST)/release/mkimage
 DISK_FILES := $(shell find disk -type f 2>/dev/null | sed 's/ /\\ /g')
@@ -97,6 +107,10 @@ SO_LINK := $(RUST_LLD) -flavor gnu -shared --hash-style=sysv -z relro -z now
 # бэктрейсов ядра. Модуль с SSE/AVX-регистрами отвергается при сборке.
 MOD_DIR := build/modules
 MOD_NAMES := hello badimport lpfix
+WP94_HEAP := $(findstring wp94-module-heap,$(KERNEL_FEATURES))
+ifneq ($(WP94_HEAP),)
+MOD_NAMES += wp94_leakcheck wp94_initfail
+endif
 MOD_KOS := $(addprefix $(MOD_DIR)/,$(addsuffix .ko,$(MOD_NAMES)))
 
 .PHONY: all build cargo kernel stub user tools image run run-nographic debug gdb test unit backup addr2line \
@@ -111,14 +125,14 @@ cargo: kernel stub user tools
 
 kernel:
 	RUSTFLAGS="$(strip $(KERNEL_RUSTFLAGS) $(RUSTFLAGS))" \
-		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES)),--features $(KERNEL_FEATURES))
+		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE)),--features "$(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE))")
 	$(call check_soft_float,$(KERNEL_ELF))
 
 stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
 
 user:
-	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins
+	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins $(if $(WP87_EDGE_WIDE),--features wp87-edge-wide)
 
 tools:
 	$(CARGO) build -p mkimage --release --target $(HOST)
@@ -135,11 +149,31 @@ $(MOD_DIR)/%.ko: kernel/modules/%.rs
 	$(SO_RUSTC) -C force-frame-pointers=yes --crate-name $* $< -o $(MOD_DIR)/$*.o
 	$(SO_LINK) -soname $*.ko -o $@ $(MOD_DIR)/$*.o
 
+$(MOD_DIR)/wp94_leakcheck.ko $(MOD_DIR)/wp94_initfail.ko: abi/src/module_alloc.rs
+
 .PHONY: check-modules
 check-modules: $(MOD_KOS)
 	$(call check_soft_float,$(MOD_KOS))
 
-$(IMG): $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
+# Toggling feature can restore an older cached Cargo ELF. Repackage only
+# when the chosen mode changes, rather than reformatting on every build.
+.PHONY: volume-inventory-mode-check
+build/.volume-inventory-mode: volume-inventory-mode-check
+	@mkdir -p build
+	@if [[ "$$(cat $@ 2>/dev/null)" != "$(if $(VOLUME_FEATURE),on,off)" ]]; then \
+		printf '%s\n' "$(if $(VOLUME_FEATURE),on,off)" > $@.tmp && mv -- $@.tmp $@; \
+	fi
+
+# Only the explicit WP9.4 image includes the qualification modules. Rebuild
+# the image on a transition even if Cargo reuses a previous artifact.
+.PHONY: wp94-heap-mode-check
+build/.wp94-heap-mode: wp94-heap-mode-check
+	@mkdir -p build
+	@if [[ "$$(cat $@ 2>/dev/null)" != "$(if $(WP94_HEAP),on,off)" ]]; then \
+		printf '%s\n' "$(if $(WP94_HEAP),on,off)" > $@.tmp && mv -- $@.tmp $@; \
+	fi
+
+$(IMG): build/.volume-inventory-mode build/.wp94-heap-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
@@ -187,6 +221,24 @@ unit: $(SO_LIBS)
 	@mkdir -p build
 	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
 	build/crashdump-test
+	rustc --edition=2024 --test -D warnings tools/scheduler_affinity_test.rs -o build/scheduler-affinity-test
+	build/scheduler-affinity-test
+	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
+	build/wp86-lapic-test
+	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
+	build/slot-preview-test
+	@mkdir -p build/boot-health-test
+	rustc --edition=2024 --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/libabi.rlib
+	rustc --edition=2024 --test tools/boot_health_test.rs --extern abi=build/libabi.rlib -o build/boot-health-test/suite
+	build/boot-health-test/suite
+	rustc --edition=2024 --crate-type=rlib --crate-name fat fat/src/lib.rs -o build/libfat.rlib
+	rustc --edition=2024 --test -D warnings tools/wp122_input_test.rs --extern abi=build/libabi.rlib --extern fat=build/libfat.rlib -o build/wp122-input-test
+	build/wp122-input-test
+	rustc --edition=2024 --test tools/wp165_cert_test.rs -o build/wp165-cert-test
+	build/wp165-cert-test
+	python3 -B tools/wp166_preview_fixtures.py
+	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
+	build/wp166-preview-test
 	python3 -B tools/test_demo.py
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
@@ -204,7 +256,8 @@ test: build check-ovmf unit safety
 	rm -f build/test.img
 	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/test.img build/root >/dev/null
-	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),)
+	$(MKIMAGE) put build/test.img tools/fixtures >/dev/null
+	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)
 
 backup:
 	tools/backup.sh $(or $(LABEL),manual)

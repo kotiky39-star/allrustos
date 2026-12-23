@@ -465,10 +465,9 @@ pub fn find_symbol<T: LinkTarget + ?Sized>(space: &T, lib: &LoadedSo, name: &[u8
     None
 }
 
-/// Exact, unique declarations from the linked image's own dynamic symbol
-/// table. Import names are not declarations. Do not select one duplicate by
-/// hash-chain order for a versioned privileged callback.
-#[cfg(feature = "wp94-owner")]
+/// Unique declarations in the already-linked image. Lookup by hash-chain
+/// order is intentionally not used for versioned module callbacks.
+#[cfg(feature = "wp94-module-heap")]
 pub(crate) fn declared_symbols<T: LinkTarget, const N: usize>(
     space: &T, lib: &LoadedSo, policy: [&[u8]; N],
 ) -> Result<[Option<Elf64Sym>; N], i64> {
