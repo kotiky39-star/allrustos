@@ -21,7 +21,7 @@ fn snapshot_lines() -> Vec<String> {
     let tasks = scheduler::snapshot();
 
     let mut v: Vec<String> = Vec::new();
-    v.push(String::from("QAH system snapshot"));
+    v.push(String::from("COS system snapshot"));
     v.push(String::from(""));
     v.push(format!("uptime     : {} s", time::uptime_ms() / 1000));
     v.push(format!("local time : {:02}:{:02}:{:02}", now.hour, now.minute, now.second));

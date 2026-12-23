@@ -18,6 +18,7 @@ mod window;
 mod font;
 mod framebuffer;
 mod gfx;
+mod hardware_shell;
 mod icons;
 mod deskicons;
 mod input;
@@ -36,14 +37,10 @@ mod nvme;
 mod panic;
 mod pipe;
 mod process;
-mod environment;
 mod rtc;
 mod scheduler;
 mod serial;
 mod shell;
-mod shell_jobs;
-mod shell_syntax;
-mod alarm;
 mod signal;
 mod smp;
 mod sysinfo;
@@ -58,7 +55,7 @@ mod vma;
 mod virtio;
 mod volatile;
 
-use abi::boot::{BOOT_INFO_MAGIC, BootInfo, HHDM_BASE};
+use abi::boot::{BootInfo, HHDM_BASE, handoff_magic};
 use arch::cpu::{self, Feature};
 use arch::pci;
 use sync::{Once, StaticCell};
@@ -110,7 +107,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     // SAFETY: загрузчик передаёт физический адрес BootInfo в EfiLoaderData;
     // его таблицы страниц отображают всю физическую память в HHDM.
     let raw = unsafe { core::ptr::read((HHDM_BASE + boot_info_phys) as *const BootInfo) };
-    if raw.magic != BOOT_INFO_MAGIC {
+    if raw.magic != handoff_magic(hardware_shell::ENABLED) {
         serial_println!("[cos] invalid BootInfo magic {:#x}, halting", raw.magic);
         cpu::halt_forever();
     }
@@ -139,7 +136,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
 
     let graphics = fb_present && console::init();
 
-    println!("\x1b[1;36mQAH\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
+    println!("\x1b[1;36mCOS\x1b[0m - a from-scratch x86_64 operating system in Rust (no external crates)");
     println!();
 
     if graphics {
@@ -241,7 +238,7 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             a.revision,
             core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
             a.table_count,
-            a.cpus.as_slice().len(),
+            a.cpu_count,
             if a.s5_found { "found" } else { "missing" }
         ),
         None => log_warn!("ACPI tables not found"),
@@ -269,6 +266,8 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         now.minute,
         now.second
     );
+
+    if hardware_shell::ENABLED { hardware_shell::run(graphics); }
 
     pci::init();
     match pci::self_test() {
@@ -337,7 +336,7 @@ match interrupts::self_test_ipi() {
 
     smp::init();
     // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
-    let mut apic_ids = [0u32; arch::percpu::CPU_SLOTS];
+    let mut apic_ids = [0u32; 32];
     let cpu_n = smp::apic_ids(&mut apic_ids);
     let moved = interrupts::apic::ioapic_distribute(&apic_ids[..cpu_n]);
     if moved > 0 {

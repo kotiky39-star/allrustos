@@ -136,6 +136,19 @@ pub mod efi_memory_type {
     }
 }
 
+/// Separate boot magic, without extending BootInfo or normal-mode ABI.
+pub const WP131_DISKLESS_BOOT_MAGIC: u64 = u64::from_le_bytes(*b"COS13R01");
+
+pub const fn handoff_magic(diskless: bool) -> u64 {
+    if diskless { WP131_DISKLESS_BOOT_MAGIC } else { BOOT_INFO_MAGIC }
+}
+
+/// Accept only a presented, firmware-reported removable Block I/O handle.
+pub const fn diskless_boot_media(removable: u8, present: u8, block_bytes: u32) -> bool {
+    removable == 1 && present == 1 && block_bytes >= 512 && block_bytes <= 4096
+        && block_bytes.is_power_of_two()
+}
+
 /// Всё, что ядро получает от загрузчика.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

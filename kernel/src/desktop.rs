@@ -4,9 +4,6 @@ use crate::theme;
 use crate::window;
 use crate::sync::SpinLock;
 
-#[path = "fonts/onest_title.rs"]
-mod onest_title;
-
 
 pub const TASKBAR_HEIGHT: usize = 80;
 pub const ISLAND_Y: usize = 16; // 16 px от нижнего края панели (высота панели 80, острова на 16..64)
@@ -99,8 +96,8 @@ pub fn draw_taskbar(surface: &mut Surface) {
     let island_y = bar_top + ISLAND_Y;
     gfx::rect_rounded_fill(surface, core_x, island_y, CORE_W, ISLAND_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, core_x, island_y, CORE_W, ISLAND_H, theme::radius::LG, theme::border());
-    // Center the 16px ink region of the approved 20px navigation icon.
-    crate::icons::draw(surface, core_x + (CORE_W - 16) / 2, island_y + (ISLAND_H - 16) / 2, &crate::icons::LAUNCHER, theme::accent());
+    // Знак Ядра (COSMARK) в центре
+    crate::icons::draw(surface, core_x + (CORE_W - 24) / 2, island_y + (ISLAND_H - 24) / 2, &crate::icons::COSMARK, theme::accent());
 
     // Остров 2: «Задачи» (Tasks island)
     let items = window::list();
@@ -202,11 +199,14 @@ pub fn draw_titlebar(bb: &mut Surface, x: i32, y: i32, w: usize, title: &str, fo
     gfx::rect_rounded_fill(bb, chip_x, chip_y, 24, 24, 6, theme::raised());
     crate::icons::draw(bb, chip_x + 4, chip_y + 4, crate::icons::for_title(title), title_fg);
 
-    // Onest title, shared 16 px raster cell, semibold when focused.
-    let tx = bx + 16 + 24 + 10;
-    let ty = by + (title_h - onest_title::HEIGHT) / 2;
-    let text_limit = bx + w.saturating_sub(98); // no overlap with caption buttons
-    onest_title::draw(bb, tx, ty, text_limit.saturating_sub(tx), title, title_fg, focused);
+    // Название (16 px, 600 активное / 400 неактивное).
+    let mut tx = bx + 16 + 24 + 10; // отступ + иконка + зазор
+    let text_limit = bx + w.saturating_sub(98); // 10 px зазор до капсулы (левый край w-88)
+    for b in title.bytes().take((text_limit.saturating_sub(tx)) / 8) {
+        let ty = by + (title_h - 16) / 2;
+        bb.draw_char(tx, ty, b, title_fg, theme::surface());
+        tx += 8;
+    }
 
     // Капсула кнопок (DESIGN.md §4.4): высота 28, отступ 6 от правого края,
     // внутренний отступ 3, промежуток 2, кнопки 24×24.
@@ -439,7 +439,7 @@ pub fn draw_launcher(surface: &mut Surface) {
     gfx::rect_rounded_fill(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::border());
 
-    let title = b"QAH";
+    let title = b"CosmoOS Core";
     for (i, &ch) in title.iter().enumerate() {
         surface.draw_char(lx + 16 + i * 8, ly + 16, ch, theme::accent(), theme::elevated());
     }
@@ -515,10 +515,6 @@ pub fn close_pulser() {
     PULSER_OPEN.store(false, core::sync::atomic::Ordering::Relaxed);
 }
 
-pub fn title_font_self_test() -> Result<(), &'static str> {
-    onest_title::self_test()
-}
-
 pub const PULSER_W: usize = 240;
 pub const PULSER_H: usize = 200;
 
@@ -535,7 +531,10 @@ pub fn draw_pulser(surface: &mut Surface) {
     gfx::rect_rounded_fill(surface, px, py, PULSER_W, PULSER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, px, py, PULSER_W, PULSER_H, theme::radius::LG, theme::border());
 
-    onest_title::draw(surface, px + 16, py + 16, PULSER_W - 32, "Пульт", theme::accent(), true);
+    let title = b"Quick Settings (Pulser)";
+    for (i, &ch) in title.iter().enumerate() {
+        surface.draw_char(px + 16 + i * 8, py + 16, ch, theme::accent(), theme::elevated());
+    }
     gfx::hline(surface, px + 12, py + 36, PULSER_W - 24, theme::border());
 
     let items = [

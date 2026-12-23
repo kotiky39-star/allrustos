@@ -14,5 +14,8 @@ bench = false
 [dependencies]
 abi = { path = "../abi" }
 
+[features]
+wp131-diskless = []
+
 [lints]
 workspace = true

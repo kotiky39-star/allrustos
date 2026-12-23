@@ -90,10 +90,8 @@ fn spin_limit() -> u64 {
     SPIN_LIMIT_BASE * u64::from(crate::smp::online_cpus().max(1))
 }
 
-/// One independent cache-line node per admitted logical slot. Do not
-/// prepay the maximum width in every lock while production admission is 32.
-const MCS_NODES: usize = crate::arch::percpu::CPU_SLOTS;
-const _: () = assert!(MCS_NODES > 0 && MCS_NODES <= abi::cpuset::CAPACITY);
+/// WP8.3: число узлов очереди замка (по одному на CPU, MAX_CPUS = 32).
+const MCS_NODES: usize = 32;
 
 /// Узел MCS-очереди. Выровнен на кэш-линию: ожидающие крутятся на своих
 /// `locked`, и общая линия свела бы локальный спин к прежней конкуренции.
@@ -115,9 +113,7 @@ impl McsNode {
 /// До готовности per-CPU хранилища работает только BSP — его узел 0.
 fn cpu_slot() -> usize {
     if crate::arch::percpu::ready() {
-        // A bad identity cannot silently commandeer another CPU's queue node.
-        abi::cpuset::slot_index(crate::arch::percpu::current().cpu_id, MCS_NODES)
-            .unwrap_or_else(|| cpu::halt_forever())
+        (crate::arch::percpu::current().cpu_id as usize) & (MCS_NODES - 1)
     } else {
         0
     }
@@ -181,18 +177,6 @@ impl<T> SpinLock<T> {
             node.locked.store(false, Ordering::Relaxed);
         }
         SpinLockGuard { lock: self, node: me, irq }
-    }
-
-    /// Свободен только пустой хвост. При конфликте не присоединяемся к
-    /// очереди MCS и не меняем узлы владельца и ожидающих процессоров.
-    pub fn try_lock(&self) -> Option<SpinLockGuard<'_, T>> {
-        let irq = cpu::irq_save();
-        let me = cpu_slot();
-        if self.tail.compare_exchange(0, me as u32 + 1, Ordering::AcqRel, Ordering::Relaxed).is_err() {
-            cpu::irq_restore(irq);
-            return None;
-        }
-        Some(SpinLockGuard { lock: self, node: me, irq })
     }
 
     /// Передаёт владение следующему узлу или очищает `tail`.
@@ -438,15 +422,6 @@ impl Default for TicketLock {
 // проверяется, что serving пропускает их строго по порядку.
 // =============================================================================
 pub fn self_test() -> Result<&'static str, &'static str> {
-    self_test_queue()?;
-    self_test_independent()?;
-    Ok("MCS lock: FIFO + guard + force-unlock + waiters OK")
-}
-
-// At 256 nodes these are 16 KiB objects. Keep the two independent
-// tests in sequential stack frames, not three locks in one frame.
-#[inline(never)]
-fn self_test_queue() -> Result<(), &'static str> {
     let l: SpinLock<u32> = SpinLock::new("selftest", 0);
 
     // 1. Guard: данные защищены, IRQ запрещены под замком и восстановлены после.
@@ -469,16 +444,6 @@ fn self_test_queue() -> Result<(), &'static str> {
     }
     if l.tail.load(Ordering::Relaxed) != 0 {
         return Err("lock must be free after drop");
-    }
-
-    {
-        let _owner = l.try_lock().ok_or("try_lock missed free lock")?;
-        if l.try_lock().is_some() || cpu::interrupts_enabled() {
-            return Err("try_lock violated ownership or IRQ state");
-        }
-    }
-    if cpu::interrupts_enabled() != irq_before || l.tail.load(Ordering::Relaxed) != 0 {
-        return Err("try_lock did not restore IRQ state or empty tail");
     }
 
     // 2. FIFO: очередь 0 -> 1 -> 2 передаёт владение строго по порядку.
@@ -539,11 +504,6 @@ fn self_test_queue() -> Result<(), &'static str> {
         return Err("force_unlock queue must drain");
     }
 
-    Ok(())
-}
-
-#[inline(never)]
-fn self_test_independent() -> Result<(), &'static str> {
     // 5. Разные замки независимы (вложение разрешённой цепочки не ждёт ложно).
     let a: SpinLock<u32> = SpinLock::new("selftest-a", 1);
     let b: SpinLock<u32> = SpinLock::new("selftest-b", 2);
@@ -555,5 +515,5 @@ fn self_test_independent() -> Result<(), &'static str> {
         }
     }
 
-    Ok(())
+    Ok("MCS lock: FIFO + guard + force-unlock + waiters OK")
 }

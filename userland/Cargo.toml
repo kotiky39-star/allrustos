@@ -72,25 +72,5 @@ name = "settings"
 test = false
 bench = false
 
-[[bin]]
-name = "slot-preview"
-test = false
-bench = false
-
-[[bin]]
-name = "boot-health"
-test = false
-bench = false
-
-[[bin]]
-name = "cert-inspect"
-test = false
-bench = false
-
-[[bin]]
-name = "assistant-preview"
-test = false
-bench = false
-
 [lints]
 workspace = true
