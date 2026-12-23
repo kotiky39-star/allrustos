@@ -48,6 +48,8 @@ mod signal;
 mod smp;
 mod sysinfo;
 mod status;
+#[cfg(feature = "wp116-statusd-live-pair")]
+mod status_service_wire;
 mod sync;
 mod syscall;
 mod time;

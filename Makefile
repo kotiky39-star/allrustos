@@ -126,7 +126,7 @@ kernel:
 
 # Only this opt-in feature stages the byte-pinned payloads before kernel build.
 WP116_COMMA := ,
-ifneq ($(filter wp116-boot-elf-pair,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
+ifneq ($(filter wp116-boot-elf-pair wp116-statusd-live-pair,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
 kernel: wp116-boot-elf-inputs
 endif
 

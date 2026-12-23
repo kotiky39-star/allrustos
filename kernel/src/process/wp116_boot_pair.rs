@@ -1,5 +1,5 @@
 //! Explicit test feature: boot init consumes only the pinned immutable bytes.
-//! The pending statusd bytes stay data; no scheduler service or pipes are made.
+//! Statusd remains just data unless the separate dedicated-pair feature is enabled.
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 use abi::{elf::ElfFile, sys::errno};
@@ -30,14 +30,14 @@ static WP116_BOOT_STATUSD_ELF: [u8; 30728] =
 
 pub(crate) fn start_gui_init() -> Result<Pid, i64> {
     // Sanity-check the other half of the build-time pair via the existing ABI.
-    // In particular do not load, spawn or assign FDs to statusd here.
+    // The dedicated-pair feature may use these exact bytes after init registration.
     ElfFile::parse(&WP116_BOOT_STATUSD_ELF).map_err(|_| errno::ENOEXEC)?;
 
     let args = [String::from("init"), String::from("--desktop-reaper")];
     let mut space = AddressSpace::new_user().map_err(map_err)?;
     let entry = load_image(&WP116_BOOT_INIT_ELF, &mut space)?;
     let (rsp, argc, argv) = setup_stack(&mut space, &args)?;
-    scheduler::spawn_gui_init(UserTaskSpec {
+    let owner = scheduler::spawn_gui_init(UserTaskSpec {
         name: String::from("init"),
         parent: shell_pid(),
         space: Arc::new(space),
@@ -48,5 +48,30 @@ pub(crate) fn start_gui_init() -> Result<Pid, i64> {
         fs_base: 0,
         vmas: VmaList::new(),
         libs: Vec::new(),
-    })
+    })?;
+    #[cfg(feature = "wp116-statusd-live-pair")]
+    if let Err(code) = scheduler::start_bound_statusd(owner, |files| {
+        let args = [String::from("statusd")];
+        let mut space = AddressSpace::new_user().map_err(map_err)?;
+        let entry = load_image(&WP116_BOOT_STATUSD_ELF, &mut space)?;
+        let (rsp, argc, argv) = setup_stack(&mut space, &args)?;
+        Ok(UserTaskSpec {
+            name: String::from("statusd-user"),
+            parent: owner,
+            space: Arc::new(space),
+            frame: user_frame(entry, rsp, argc, argv),
+            files,
+            cwd: String::from("/"),
+            env: None,
+            fs_base: 0,
+            vmas: VmaList::new(),
+            libs: Vec::new(),
+        })
+    }) {
+        crate::serial::write_str(&alloc::format!(
+            "wp116-status-pair: worker not started ({code})
+"
+        ));
+    }
+    Ok(owner)
 }

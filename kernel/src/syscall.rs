@@ -1247,6 +1247,8 @@ fn sys_pipe(out: u64) -> SysResult {
 
 /// `dup2(oldfd, newfd)`: копия дескриптора под заданным номером.
 fn sys_dup2(old: u64, new: u64) -> SysResult {
+    #[cfg(feature = "wp116-statusd-live-pair")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     if new as usize >= vfs::MAX_FDS {
         return Err(errno::EBADF);
     }

@@ -17,6 +17,7 @@ wp86-scale = []
 volume-inventory = []
 # Build-only embedded init/statusd pairing, not service launch.
 wp116-boot-elf-pair = []
+wp116-statusd-live-pair = ["wp116-boot-elf-pair", "dep:qah-status-v1"]
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
 wp87-witness = ["wp87-exact"]
@@ -28,6 +29,7 @@ wp87-edge-late = ["wp87-witness"]
 [dependencies]
 abi = { path = "../abi" }
 fat = { path = "../fat" }
+qah-status-v1 = { path = "../userland/services/status-v1", optional = true }
 
 [lints]
 workspace = true

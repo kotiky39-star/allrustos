@@ -247,6 +247,8 @@ pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd
 /// (тот же `Arc<AddressSpace>`, общие таблицы страниц). Возвращает PID потомку,
 /// 0 — клону.
 pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
+    #[cfg(feature = "wp116-statusd-live-pair")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (files, cwd, env, name, vmas, libs, space) = scheduler::with_current(|t| {
         (
             t.files.clone(),
@@ -279,6 +281,8 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
 
 /// fork: потомок получает полную копию памяти, дескрипторов и кадр с rax = 0.
 pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
+    #[cfg(feature = "wp116-statusd-live-pair")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     let (parent_space, files, cwd, env, name, vmas, libs) = scheduler::with_current(|t| {
         (
             t.space.as_ref().cloned(),
@@ -326,6 +330,8 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     let pages = scheduler::with_current(|t| t.vmas.file_pages(0, u64::MAX, false));
     crate::vfs::mapped::flush(&pages, false)?;
     drop(pages);
+    #[cfg(feature = "wp116-statusd-live-pair")]
+    scheduler::statusd_revoke_exec();
     let new_cr3 = space.pml4();
     let irq = cpu::irq_save();
     let (old, old_vmas, old_libs) = scheduler::with_current(|t| {
