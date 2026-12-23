@@ -20,7 +20,9 @@ use crate::window::{self, WindowId, TITLE_H};
 use crate::serial;
 use crate::sync::{SpinLock, StaticCell};
 
-use crate::utf8::{Decode, Decoder};
+#[path = "console/utf8.rs"]
+mod utf8;
+use utf8::{Decode, Decoder};
 
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 128;

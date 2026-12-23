@@ -5,6 +5,7 @@
 //! страниц текущего процесса (диапазон, бит USER, для записи — WRITABLE)
 //! до обращения; ядро не доверяет ни одному адресу пользователя.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -26,7 +27,8 @@ use crate::{time, tty};
 
 /// Порция копирования между ядром и пользователем.
 const CHUNK: usize = 4096;
-mod user_files;
+/// Предел длины пути.
+const MAX_PATH: usize = 1024;
 
 type SysResult = Result<u64, i64>;
 
@@ -83,7 +85,7 @@ fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {
 
 /// Строка UTF-8 из памяти пользователя (указатель + длина).
 fn user_string(ptr: u64, len: u64) -> Result<String, i64> {
-    if len as usize > MAX_PATH_BYTES {
+    if len as usize > MAX_PATH {
         return Err(errno::ENAMETOOLONG);
     }
     let bytes = copy_from_user(ptr, len as usize)?;
@@ -130,10 +132,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_GETPID => Ok(u64::from(scheduler::current_pid())),
         SYS_GETPPID => Ok(u64::from(scheduler::with_current(|t| t.parent))),
         SYS_SLEEP => {
-            match time::sleep_native(a1.min(86_400_000)) {
-                scheduler::SleepOutcome::Elapsed => Ok(0),
-                scheduler::SleepOutcome::Interrupted => Err(errno::EINTR),
-            }
+            time::sleep_ms(a1.min(86_400_000));
+            if scheduler::current_killed() { Err(errno::EINTR) } else { Ok(0) }
         }
         SYS_WAIT => sys_wait(a1 as i64, a2),
         SYS_UPTIME => Ok(time::uptime_ms()),
@@ -506,21 +506,27 @@ fn sys_clipboard_get(ptr: u64, len: u64) -> SysResult {
 fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
     let entries = vfs::list(&current_cwd(), &path)?;
-    let cap = ((buf_len & !READDIR_COMPLETE) as usize).min(READDIR_MAX);
+    let cap = (buf_len as usize).min(64 * 1024);
     check_user(buf_ptr, cap as u64, true)?;
     let mut out = vec![0u8; cap];
-    let entries = entries.iter().map(|e| (e.is_dir(), e.size, e.name.as_str()));
-    let n = user_files::listing(entries, &mut out, buf_len & READDIR_COMPLETE != 0)?;
+    let mut n = 0usize;
+    for e in entries {
+        let line = format!("{}\t{}\t{}\n", if e.is_dir() { 'D' } else { 'F' }, e.size, e.name);
+        let b = line.as_bytes();
+        if n + b.len() > cap { break; }
+        out[n..n + b.len()].copy_from_slice(b);
+        n += b.len();
+    }
     if n > 0 { copy_to_user(buf_ptr, &out[..n])?; }
     Ok(n as u64)
 }
 fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
-    let len = args_len & !SPAWN_ONE_ARG;
-    let args = if len > 0 { user_string(args_ptr, len)? } else { String::new() };
+    let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
+    let abs = vfs::resolve(&current_cwd(), &path);
+    let mut argv = vec![process::program_name(&abs)];
+    argv.extend(args.split_whitespace().map(String::from));
     let cwd = current_cwd();
-    let abs = vfs::resolve(&cwd, &path);
-    let argv = user_files::arguments(process::program_name(&abs), args, args_len & SPAWN_ONE_ARG != 0)?;
     process::spawn(&abs, &argv, &cwd).map(u64::from)
 }
 fn sys_settings_set(key: u64, value: u64) -> SysResult {

@@ -53,8 +53,6 @@ mod syscall;
 mod time;
 mod tlb;
 mod tty;
-#[path = "console/utf8.rs"]
-mod utf8;
 mod vfs;
 mod vma;
 mod virtio;
@@ -320,6 +318,11 @@ deskicons::start();
     if net::is_ready() {
         let netd = scheduler::spawn_kernel("netd", net::netd, 0).expect("cannot start netd");
         log_ok!("netd started (pid {})", netd);
+    }
+
+    match process::start_gui_init() {
+        Ok(pid) => log_ok!("WP11.6 GUI init registered pid {}", pid),
+        Err(e) => log_warn!("WP11.6 GUI init unavailable: {}; desktop app launches disabled", abi::sys::errno::describe(e)),
     }
 
     log_ok!("System calls: int 0x80 ({} calls), user programs run in ring 3", abi::sys::SYSCALL_COUNT);

@@ -182,10 +182,9 @@ pub fn spawn(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
     spawn_with_files(path, args, cwd, FileTable::new_std(), false)
 }
 
-/// Shell pipeline: installs the actual pipe descriptors before the task can run.
-pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
+fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Result<UserTaskSpec, i64> {
     let (space, frame) = prepare_image(path, args)?;
-    scheduler::spawn_user_with_foreground(UserTaskSpec {
+    Ok(UserTaskSpec {
         name: program_name(path),
         parent: scheduler::current_pid(),
         space,
@@ -196,7 +195,52 @@ pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable
         fs_base: 0,
         vmas: VmaList::new(),
         libs: Vec::new(),
-    }, foreground)
+    })
+}
+
+/// Shell pipeline: installs the actual pipe descriptors before the task can run.
+pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
+    scheduler::spawn_user_with_foreground(prepare_task(path, args, cwd, files)?, foreground)
+}
+
+/// Boot installs a real shell first, so even an init failure leaves a
+/// known adopter for the desktop tasks it already owns.
+pub(crate) fn start_gui_init() -> Result<Pid, i64> {
+    let args = [String::from("init"), String::from("--desktop-reaper")];
+    let mut spec = prepare_task("/bin/init.elf", &args, "/", FileTable::new_std())?;
+    spec.parent = shell_pid();
+    scheduler::spawn_gui_init(spec)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum GuiSource {
+    Menu,
+    Icon,
+}
+
+/// The launcher must not fall back to inputd as parent. Even on a boot with
+/// missing init.elf the shell works, and every refused GUI launch is explicit.
+pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd: &str) {
+    match prepare_task(path, args, cwd, FileTable::new_std()).and_then(scheduler::spawn_desktop) {
+        Ok(pid) => {
+            let from = match source {
+                GuiSource::Menu => "menu",
+                GuiSource::Icon => "icon",
+            };
+            // One serial write so receipt fields cannot interleave with other tasks.
+            crate::serial::write_str(&alloc::format!(
+                "\nwp116-gui: launched source={} pid={} image={:?}\n", from, pid, path
+            ));
+        }
+        // inputd must not acquire the console lock. Refusals stay visible
+        // in the system serial log, without ever creating an unowned child.
+        Err(errno::ECHILD) => crate::serial::write_str(&alloc::format!(
+            "\n[WARN] desktop launch {:?} refused: GUI init unavailable\n", path
+        )),
+        Err(e) => crate::serial::write_str(&alloc::format!(
+            "\n[WARN] desktop launch {:?} failed: {}\n", path, errno::describe(e)
+        )),
+    }
 }
 
 /// WP5.5: clone — создаёт задачу, разделяющую адресное пространство родителя
@@ -569,17 +613,4 @@ pub fn interrupt_foreground() -> bool {
     } else {
         false
     }
-}
-
-#[cfg(feature="wp87-witness")]
-pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
-    let path="/bin/pmsleep.elf";
-    let args=[String::from("pmsleep")];
-    let (space,frame)=prepare_image(path,&args)?;
-    scheduler::spawn_pinned_measurement(UserTaskSpec{
-        name:program_name(path),parent:scheduler::current_pid(),space,frame,
-        files:FileTable::new_std(),cwd:String::from("/"),
-        env: scheduler::with_current(|t| t.env.clone()), fs_base:0,
-        vmas:VmaList::new(),libs:Vec::new(),
-    },slot)
 }

@@ -1813,13 +1813,11 @@ WPx.y: <что сделано, кратко>
 | `0x41` | `VECTOR_TLB` | TLB shootdown | WP1.1f-b |
 | `0x42` | `VECTOR_TLB_PROBE` | Probe самотеста TLB | WP1.1f-b |
 | `0x43` | `VECTOR_RESCHED` | Запрос перепланирования | WP1.1f-c |
-| `0x44` | `VECTOR_TIMER_AP` | Периодический таймер AP или TSC-deadline на локальном CPU | WP1.1f-d, WP8.7 |
+| `0x44` | `VECTOR_TIMER_AP` | Таймер AP | WP1.1f-d |
 | `0x45` | `VECTOR_STOP` | `stop_machine` и остановка CPU при панике | WP3.2, WP3.3 |
 | `0x46` | `VECTOR_AHCI` | MSI контроллера AHCI | WP8.1, WP8.4 |
 | `0x47` | `VECTOR_E1000` | MSI сетевого контроллера | WP7.4, WP8.4 |
-| `0x48`–`0x49` | — | Свободно (MSI устройств) | — |
-| `0x4A` | `VECTOR_DEADLINE_TRIAL` | Проверка TSC-deadline до запуска задач | WP8.7 |
-| `0x4B`–`0x7F` | — | Свободно (MSI устройств) | — |
+| `0x48`–`0x7F` | — | Свободно (MSI устройств) | — |
 | `0x80` | `SYSCALL_VECTOR` | Системный вызов (DPL 3) | WP0.4 |
 | `0xFF` | `VECTOR_SPURIOUS` | Ложное прерывание LAPIC | WP0.3 |
 

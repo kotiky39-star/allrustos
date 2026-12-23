@@ -8,25 +8,57 @@
 //! (завершает процесс переднего плана).
 
 use alloc::collections::VecDeque;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use abi::sys::errno;
 
-use crate::keyboard::{self, line::tty_key};
+use crate::keyboard::{self, Key};
 use crate::scheduler;
 use crate::sync::SpinLock;
+
+const MAX_LINE: usize = 1024;
 
 /// Непрочитанный остаток последней строки.
 static PENDING: SpinLock<VecDeque<u8>> = SpinLock::new("tty", VecDeque::new());
 
+fn echo(bytes: &[u8]) {
+    crate::console::write_bytes(bytes);
+}
+
 /// Читает строку с клавиатуры (с эхом). Пустой результат — конец файла.
 fn read_line() -> Result<Vec<u8>, i64> {
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         let event = keyboard::read_key_interruptible().ok_or(errno::EINTR)?;
-        if tty_key(&mut line, event.key, crate::console::write_bytes) {
-            return Ok(line.into_bytes());
+        match event.key {
+            Key::Enter => {
+                echo(b"\n");
+                line.push(b'\n');
+                return Ok(line);
+            }
+            Key::Backspace => {
+                if line.pop().is_some() {
+                    echo(b"\x08 \x08");
+                }
+            }
+            Key::Char(4) => {
+                if line.is_empty() {
+                    return Ok(line);
+                }
+            }
+            Key::Char(0x15) => {
+                for _ in 0..line.len() {
+                    echo(b"\x08 \x08");
+                }
+                line.clear();
+            }
+            Key::Char(c) if (0x20..0x7F).contains(&c) => {
+                if line.len() < MAX_LINE - 1 {
+                    line.push(c);
+                    echo(&[c]);
+                }
+            }
+            _ => {}
         }
     }
 }

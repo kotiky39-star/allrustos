@@ -32,12 +32,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
-WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
-WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
-ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
-USER_PROGRAMS += pmsleep
-endif
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
 USER_ELFS := $(addprefix $(USER_DIR)/,$(USER_PROGRAMS))
 MKIMAGE := target/$(HOST)/release/mkimage
 DISK_FILES := $(shell find disk -type f 2>/dev/null | sed 's/ /\\ /g')
@@ -128,7 +123,7 @@ stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
 
 user:
-	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins $(if $(WP87_EDGE_WIDE),--features wp87-edge-wide)
+	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins
 
 tools:
 	$(CARGO) build -p mkimage --release --target $(HOST)
@@ -208,17 +203,17 @@ unit: $(SO_LIBS)
 	build/crashdump-test
 	rustc --edition=2024 --test -D warnings tools/scheduler_affinity_test.rs -o build/scheduler-affinity-test
 	build/scheduler-affinity-test
+	rustc --edition=2024 --test -D warnings tools/wp116_gui_reaper_test.rs -o build/wp116-gui-reaper-test
+	build/wp116-gui-reaper-test
+	python3 -B tools/test_wp116_gui_smoke.py
 	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
 	build/wp86-lapic-test
 	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
 	build/slot-preview-test
 	@mkdir -p build/boot-health-test
-	rustc --edition=2024 --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/libabi.rlib
-	rustc --edition=2024 --test tools/boot_health_test.rs --extern abi=build/libabi.rlib -o build/boot-health-test/suite
+	rustc --edition=2024 --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/boot-health-test/libabi.rlib
+	rustc --edition=2024 --test tools/boot_health_test.rs --extern abi=build/boot-health-test/libabi.rlib -o build/boot-health-test/suite
 	build/boot-health-test/suite
-	rustc --edition=2024 --crate-type=rlib --crate-name fat fat/src/lib.rs -o build/libfat.rlib
-	rustc --edition=2024 --test -D warnings tools/wp122_input_test.rs --extern abi=build/libabi.rlib --extern fat=build/libfat.rlib -o build/wp122-input-test
-	build/wp122-input-test
 	rustc --edition=2024 --test tools/wp165_cert_test.rs -o build/wp165-cert-test
 	build/wp165-cert-test
 	python3 -B tools/wp166_preview_fixtures.py

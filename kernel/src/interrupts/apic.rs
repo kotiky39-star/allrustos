@@ -531,6 +531,3 @@ pub fn enable_ap(slot: u32) -> bool {
     apic.write32(REG_EOI, 0);
     trace_mode(slot, base)
 }
-
-#[cfg(feature="wp87-exact")]
-pub(crate) mod oneshot;
