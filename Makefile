@@ -65,9 +65,14 @@ QEMU_BASE := -machine pc -m $(MEM) -smp $(SMP) -cpu qemu64,+smep,+smap $(FIRMWAR
 	-device e1000,netdev=net0 \
 	-no-reboot \
 	-display sdl,show-cursor=off
+# WP9.4 opt-in receives only a typed accelerator selector.
+# Ordinary make test and run/debug still use the original QEMU_EXTRA.
+override WP94_SMOKE_EXTERNAL_EXTRA := $(filter command environment,$(origin QEMU_EXTRA))
+override WP94_SMOKE_KVM_FLAG :=
 QEMU_EXTRA :=
 ifeq ($(KVM),1)
 QEMU_EXTRA := -enable-kvm -cpu host
+override WP94_SMOKE_KVM_FLAG := --kvm
 endif
 QEMU_BASE += $(QEMU_EXTRA)
 
@@ -258,8 +263,16 @@ wp94-host-test-image: build
 	$(make_test_fat)
 
 test: build check-ovmf unit safety
+ifneq ($(WP94_HEAP),)
+	@test -z "$(WP94_SMOKE_EXTERNAL_EXTRA)" || { echo "WP9.4: external QEMU_EXTRA is not qualification" >&2; exit 2; }
+	@test "$(WP94_SMOKE_KVM_FLAG)" = --kvm || { echo "WP9.4: stock KVM=1 is required for native qualification" >&2; exit 2; }
+endif
 	$(make_test_fat)
+ifneq ($(WP94_HEAP),)
+	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) $(WP94_SMOKE_KVM_FLAG) $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)$(if $(WP94_HEAP), --wp94-module-heap,)$(if $(WP94_WITNESS), --wp94-heap-witness,)
+else
 	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)$(if $(WP94_HEAP), --wp94-module-heap,)$(if $(WP94_WITNESS), --wp94-heap-witness,)
+endif
 
 backup:
 	tools/backup.sh $(or $(LABEL),manual)

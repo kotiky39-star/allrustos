@@ -30,6 +30,8 @@ def mode(args):
         need(not args.extra, "WP9.4: external emulator overrides are not qualification")
         need(args.keep_log.endswith(".log") and args.keep_log.count(".log") == 1,
              "WP9.4: single unambiguous .log archive basename")
+        need(getattr(args, "wp94_host_plan", False) or getattr(args, "kvm", False),
+             "WP9.4: stock typed --kvm is required for a native witness run")
     return active
 
 

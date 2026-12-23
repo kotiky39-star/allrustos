@@ -75,6 +75,14 @@ def demo_error(text, n):
     return None
 
 
+def qemu_extra_args(args):
+    """Use a fixed stock argv for the typed KVM request; never mix overrides."""
+    if getattr(args, "kvm", False):
+        if args.extra:
+            raise ValueError("--kvm cannot be combined with external --extra")
+        return ["-enable-kvm", "-cpu", "host"]
+    return shlex.split(args.extra)
+
 
 class Machine:
     def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000"):
@@ -98,7 +106,7 @@ class Machine:
                 "-drive", f"file={args.image},format=raw,if=none,id=sata0",
                 "-device", "ide-hd,bus=ahci.0,drive=sata0,bootindex=1",
             ]
-        # WP10.1: SMEP/SMAP в TCG включаются явно; --extra '-cpu host' (KVM) их переопределяет.
+        # WP10.1: SMEP/SMAP в TCG включаются явно; типовой --kvm выбирает host CPU.
         # WP7.1: hostfwd пробрасывает TCP-порт хоста в гостевой (эхо tcpdemo на 7).
         # WP7.6: сетевой адаптер можно заменить на virtio-net.
         netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
@@ -109,7 +117,7 @@ class Machine:
             "-no-reboot", "-display", "none",
             "-serial", f"file:{self.log_path}",
             "-monitor", f"unix:{self.sock_path},server,nowait",
-        ] + shlex.split(args.extra)
+        ] + qemu_extra_args(args)
         self.wp86_qmp = None
         if disk == "virtio" and os.environ.get("QAH_WP86_OBSERVE_POWEROFF") == "1":
             qp = os.path.join(workdir, "poweroff-qmp.sock")
@@ -279,7 +287,8 @@ def main():
     ap.add_argument("--mem", default="256M")
     ap.add_argument("--screenshot", default="build/test-screen.png")
     ap.add_argument("--keep-log", default="build/test-serial.log")
-    ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
+    ap.add_argument("--kvm", action="store_true", help="use the stock KVM accelerator and host CPU")
+    ap.add_argument("--extra", default="", help="arbitrary QEMU options for direct ordinary runs only")
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
@@ -289,6 +298,8 @@ def main():
     ap.add_argument("--wp94-host-plan", action="store_true",
                     help="print scoped WP9.4 planning metadata and exit without starting QEMU")
     args = ap.parse_args()
+    if args.kvm and args.extra:
+        ap.error("--kvm cannot be combined with external --extra")
     wp94 = None
     wp94_evidence = None
     if args.wp94_module_heap or args.wp94_heap_witness or args.wp94_host_plan:

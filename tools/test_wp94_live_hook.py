@@ -8,6 +8,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 
+import smoketest
 import wp94_live_hook as hook
 import wp94_module_smoke as protocol
 
@@ -66,6 +67,37 @@ class CliScope(unittest.TestCase):
                 self.assertEqual(r.returncode, 2, r.stderr)
                 self.assertIn(why, r.stderr)
                 self.assertEqual(r.stdout, "")
+
+    def test_stock_typed_kvm_and_strict_witness_entry(self):
+        for smp in (2, 4):
+            with self.subTest(smp=smp):
+                r = cli("--wp94-host-plan", "--smp", str(smp), "--kvm", *OPT)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                plan = json.loads(r.stdout)
+                self.assertEqual(plan["mode"], "witness")
+                self.assertEqual(plan["smp"], smp)
+                self.assertFalse(plan["launch_allowed"])
+                ordinary = cli("--wp94-host-plan", "--smp", str(smp), "--extra=-enable-kvm -cpu host")
+                self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+                ordinary_plan = json.loads(ordinary.stdout)
+                self.assertEqual(ordinary_plan["mode"], "ordinary-off")
+                self.assertEqual(ordinary_plan["smp"], smp)
+                self.assertFalse(ordinary_plan["launch_allowed"])
+        missing = cli(*OPT)
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        self.assertIn("stock typed --kvm", missing.stderr)
+        mixed = cli("--kvm", "--extra=-accel tcg", *OPT)
+        self.assertEqual(mixed.returncode, 2, mixed.stderr)
+        self.assertIn("external --extra", mixed.stderr)
+
+    def test_stock_accelerator_argument_builder(self):
+        self.assertEqual(smoketest.qemu_extra_args(SimpleNamespace(kvm=False, extra="")), [])
+        self.assertEqual(smoketest.qemu_extra_args(SimpleNamespace(kvm=True, extra="")),
+                         ["-enable-kvm", "-cpu", "host"])
+        self.assertEqual(smoketest.qemu_extra_args(SimpleNamespace(kvm=False, extra="-display none")),
+                         ["-display", "none"])
+        with self.assertRaisesRegex(ValueError, "external --extra"):
+            smoketest.qemu_extra_args(SimpleNamespace(kvm=True, extra="-accel tcg"))
 
     def test_actual_cli_experiment_env_is_not_witness_qualification(self):
         for variable in hook.EXPERIMENTS:
