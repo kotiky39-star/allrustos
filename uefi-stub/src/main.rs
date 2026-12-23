@@ -130,12 +130,18 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
 
     // Чтение и загрузка ядра.
     #[cfg(feature = "wp163-boot-origin")]
-    let source_before = source_probe::capture(bs, image, device);
+    // SAFETY: этот opt-in рассчитан только на квалифицированное доверенное EFI
+    // с резидентными протоколами/живым DevicePath (см. capture_trusted);
+    // фича выключена штатно и сама не удостоверяет предпосылки.
+    let source_before = unsafe { source_probe::capture_trusted(bs, image, device) };
     let (file_ptr, file_size) = read_file(bs, image, device, KERNEL_PATH)?;
     #[cfg(feature = "wp163-boot-origin")]
-    let boot_source = abi::boot_source::BootSourceWire::observed_read(
-        source_before, source_probe::capture(bs, image, device),
-    );
+    let boot_source = {
+        // SAFETY: тот же доверенный Boot Services контекст, до выхода;
+        // заново получаем DevicePath, не сохраняем прежний protocol ptr.
+        let source_after = unsafe { source_probe::capture_trusted(bs, image, device) };
+        abi::boot_source::BootSourceWire::observed_read(source_before, source_after)
+    };
     // SAFETY: буфер выделен AllocatePool и заполнен ровно `file_size` байтами.
     let file = unsafe { core::slice::from_raw_parts(file_ptr, file_size) };
     let kernel = load_kernel(bs, file)?;
