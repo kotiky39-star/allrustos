@@ -13,8 +13,5 @@ pub mod elf;
 pub mod net;
 pub mod sys;
 
-pub mod cpuset;
-pub mod ordinary_stop;
-pub mod terminal_stop;
-pub mod stop_wait;
-pub mod ap_admission;
+// WP13.2: passive USB configuration descriptor formats.
+pub mod usb;

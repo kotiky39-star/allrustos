@@ -37,20 +37,11 @@ pub const VECTOR_STOP: u8 = 0x45;
 pub const VECTOR_AHCI: u8 = 0x46;
 /// WP7.4: MSI сетевого контроллера E1000.
 pub const VECTOR_E1000: u8 = 0x47;
-/// Delivery receipts belong to logical slots, never to the low bits of an APIC ID.
-const RESCHED_SLOTS: usize = crate::arch::percpu::CPU_SLOTS;
-static RESCHED_SEEN: [AtomicU64; RESCHED_SLOTS] = [const { AtomicU64::new(0) }; RESCHED_SLOTS];
-pub fn resched_seen(slot: u32) -> u64 {
-    RESCHED_SEEN.get(slot as usize).map_or(0, |v| v.load(Ordering::Acquire))
-}
-
-fn on_resched_ipi() {
-    let pc = crate::arch::percpu::current();
-    pc.need_resched.store(true, Ordering::Relaxed);
-    if let Some(count) = RESCHED_SEEN.get(pc.cpu_id as usize) {
-        count.fetch_add(1, Ordering::Release);
-    }
-    apic::eoi();
+/// Сколько reschedule-IPI принял CPU с этим APIC ID.
+static RESCHED_SEEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+/// Счётчик reschedule-IPI для APIC ID (для доказательства доставки).
+pub fn resched_seen(id: u32) -> u64 {
+    RESCHED_SEEN[(id as usize) & 31].load(Ordering::Relaxed)
 }
 static IPI_RECEIVED: AtomicU64 = AtomicU64::new(0);
 /// Сколько IPI вектора VECTOR_IPI принято.
@@ -148,9 +139,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         }
         VECTOR_TIMER_AP => {
             apic::eoi();
-            let pc = crate::arch::percpu::current();
-            pc.timer_ap_received.fetch_add(1, Ordering::Release);
-            if crate::smp::is_ap_irq_ready(pc.cpu_id) { crate::scheduler::on_ap_tick(); }
+            crate::scheduler::on_ap_tick();
         }
         VECTOR_APIC_ERROR => {
             apic::handle_error();
@@ -162,7 +151,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
             // защищающий от deadlock против замка, удерживаемого целью IPI.
             apic::eoi();
             IPI_RECEIVED.fetch_add(1, Ordering::Relaxed);
-            crate::arch::percpu::current().ipi_received.fetch_add(1, Ordering::Release);
+            crate::arch::percpu::current().ipi_received.fetch_add(1, Ordering::Relaxed);
             }
             // WP1.1f-b: обработчики без замков и без печати.
             VECTOR_TLB => crate::tlb::on_ipi(),
@@ -181,7 +170,12 @@ pub fn dispatch(frame: &mut TrapFrame) {
                 crate::net::e1000::on_irq();
                 apic::eoi();
             }
-            VECTOR_RESCHED => on_resched_ipi(),
+            VECTOR_RESCHED => {
+                // WP1.1f-c: без замков и без печати — только флаг и счётчик.
+                crate::arch::percpu::current().need_resched.store(true, Ordering::Relaxed);
+                RESCHED_SEEN[(apic::id() as usize) & 31].fetch_add(1, Ordering::Relaxed);
+                apic::eoi();
+            }
         v if v == abi::sys::SYSCALL_VECTOR => crate::syscall::dispatch(frame),
         other => {
             crate::serial_println!("[irq] unexpected vector {:#x} at RIP={:#x}", other, frame.rip);
