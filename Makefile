@@ -184,7 +184,8 @@ gdb:
 unit: $(SO_LIBS)
 	$(CARGO) test -p abi -p fat --target $(HOST)
 	@mkdir -p build
-	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
+	rustc --edition=2024 --crate-name abi --crate-type=rlib abi/src/lib.rs -o build/libcrashdump_abi.rlib
+	rustc --edition=2024 --test --extern abi=build/libcrashdump_abi.rlib tools/crashdump_test.rs -o build/crashdump-test
 	build/crashdump-test
 	python3 -B tools/test_demo.py
 

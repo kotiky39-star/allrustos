@@ -138,8 +138,8 @@ extern "C" fn inputd(_arg: u64) {
                             // F6: файловая операция вне насоса ввода (свой стек задачи).
                             let _ = crate::scheduler::spawn_kernel("mkdir", mkdir_task, 0);
                         }
-                        2 => { let _ = crate::process::spawn_desktop("/bin/settings.elf", &[alloc::string::String::from("settings")], "/"); }
-                        3 => { let _ = crate::process::spawn_desktop("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
+                        2 => { let _ = crate::process::spawn("/bin/settings.elf", &[alloc::string::String::from("settings")], "/"); }
+                        3 => { let _ = crate::process::spawn("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
                         _ => {}
                     }
                     desktop::ctx_close();
@@ -272,10 +272,10 @@ extern "C" fn inputd(_arg: u64) {
                         if let Some(idx) = desktop::pulser_hit(mx, my, screen_w, screen_h) {
                             match idx {
                                 0 => { 
-                                    let _ = crate::process::spawn_desktop("/bin/settings.elf", &[alloc::string::String::from("preset"), alloc::string::String::from("3")], "/");
+                                    let _ = crate::process::spawn("/bin/settings.elf", &[alloc::string::String::from("preset"), alloc::string::String::from("3")], "/");
                                 }
                                 3 => { 
-                                    let _ = crate::process::spawn_desktop("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/");
+                                    let _ = crate::process::spawn("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/");
                                 }
                                 _ => {}
                             }
@@ -291,10 +291,10 @@ extern "C" fn inputd(_arg: u64) {
                     } else if desktop::is_launcher_open() {
                         if let Some(idx) = desktop::launcher_hit(mx, my, screen_h) {
                             match idx {
-                                0 => { let _ = crate::process::spawn_desktop("/bin/notes.elf", &[alloc::string::String::from("notes")], "/"); }
-                                1 => { let _ = crate::process::spawn_desktop("/bin/paint.elf", &[alloc::string::String::from("paint")], "/"); }
-                                2 => { let _ = crate::process::spawn_desktop("/bin/files.elf", &[alloc::string::String::from("files")], "/"); }
-                                3 => { let _ = crate::process::spawn_desktop("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
+                                0 => { let _ = crate::process::spawn("/bin/notes.elf", &[alloc::string::String::from("notes")], "/"); }
+                                1 => { let _ = crate::process::spawn("/bin/paint.elf", &[alloc::string::String::from("paint")], "/"); }
+                                2 => { let _ = crate::process::spawn("/bin/files.elf", &[alloc::string::String::from("files")], "/"); }
+                                3 => { let _ = crate::process::spawn("/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
                                 _ => {}
                             }
                             desktop::close_launcher();
