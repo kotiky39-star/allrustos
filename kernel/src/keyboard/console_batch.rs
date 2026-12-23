@@ -9,8 +9,14 @@ use core::num::NonZeroU64;
 
 use super::decode::KeyEvent;
 
-const MAX_REPORT: usize = 20;
-const MAX_RELEASE: usize = 14;
+const MAX_ORDINARY: u32 = 6;
+const MODIFIER_FIRST: u8 = 0xe0;
+const MODIFIER_COUNT: u32 = 8;
+const MODIFIER_LAST: u8 = MODIFIER_FIRST + MODIFIER_COUNT as u8 - 1;
+const MODIFIER_WORD: usize = (MODIFIER_FIRST / 64) as usize;
+const MODIFIER_MASK: u64 = ((1u64 << MODIFIER_COUNT) - 1) << (MODIFIER_FIRST % 64);
+const MAX_REPORT: usize = (2 * MAX_ORDINARY + MODIFIER_COUNT) as usize;
+const MAX_RELEASE: usize = (MAX_ORDINARY + MODIFIER_COUNT) as usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Source {
@@ -54,6 +60,7 @@ pub(super) enum Refusal {
     UnexpectedEdge,
     RolloverOrdinaryEdge,
     InvalidDisconnect,
+    HeldLimit { ordinary: u32, modifiers: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,7 +161,9 @@ impl<const N: usize> Ingress<N> {
             if edge.event.scancode != 0 {
                 return Err(Refusal::PhysicalScanCode);
             }
-            if batch.kind == Kind::Rollover && !(0xe0..=0xe7).contains(&edge.usage) {
+            if batch.kind == Kind::Rollover
+                && !(MODIFIER_FIRST..=MODIFIER_LAST).contains(&edge.usage)
+            {
                 return Err(Refusal::RolloverOrdinaryEdge);
             }
             if batch.kind == Kind::Disconnect && edge.event.pressed {
@@ -174,6 +183,17 @@ impl<const N: usize> Ingress<N> {
             } else {
                 next.usages[word] &= !bit;
             }
+        }
+
+        // A small report batch may still overcommit across reports. Count
+        // actual usage identities from the staged state (not mapped Key values).
+        let modifiers = (next.usages[MODIFIER_WORD] & MODIFIER_MASK).count_ones();
+        let ordinary = next.usages.into_iter().map(u64::count_ones).sum::<u32>() - modifiers;
+        if ordinary > MAX_ORDINARY || modifiers > MODIFIER_COUNT {
+            return Err(Refusal::HeldLimit {
+                ordinary,
+                modifiers,
+            });
         }
 
         next.uncertain = batch.kind == Kind::Rollover;
@@ -513,6 +533,100 @@ mod tests {
                 &[]
             ),
             Ok(0)
+        );
+    }
+
+    #[test]
+    fn seventh_ordinary_across_reports_is_atomic_and_full_detach_still_fits() {
+        let mut events = [LEGACY; N];
+        let mut state = Ingress::new();
+        let mut len = 0;
+        let s = source(22, 1);
+        let all: [BoundEdge; 14] = core::array::from_fn(|i| {
+            let code = if i < 8 {
+                0xe0 + i as u8
+            } else {
+                4 + (i - 8) as u8
+            };
+            edge(code, true)
+        });
+        assert_eq!(
+            send(
+                &mut state,
+                &mut events,
+                0,
+                &mut len,
+                s,
+                Kind::Snapshot,
+                &all
+            ),
+            Ok(14)
+        );
+        let before = (state, events, len);
+        // A producer can supply individually small batches. The 7th ordinary
+        // key is rejected even with a valid preceding modifier release.
+        let over = [edge(0xe0, false), edge(10, true)];
+        assert_eq!(
+            send(
+                &mut state,
+                &mut events,
+                0,
+                &mut len,
+                s,
+                Kind::Snapshot,
+                &over
+            ),
+            Err(Refusal::HeldLimit {
+                ordinary: 7,
+                modifiers: 7
+            })
+        );
+        assert_eq!((state, events, len), before);
+
+        let replace = [edge(4, false), edge(10, true)];
+        assert_eq!(
+            send(
+                &mut state,
+                &mut events,
+                0,
+                &mut len,
+                s,
+                Kind::Snapshot,
+                &replace
+            ),
+            Ok(2)
+        );
+        for (slot, (usage, pressed)) in [(4, false), (10, true)].into_iter().enumerate() {
+            assert_eq!(events[14 + slot].pressed, pressed);
+            assert_eq!(state.origins[14 + slot], Some(Origin { source: s, usage }));
+        }
+        let release: [BoundEdge; 14] = core::array::from_fn(|i| {
+            let code = if i < 6 {
+                5 + i as u8
+            } else {
+                0xe0 + (i - 6) as u8
+            };
+            edge(code, false)
+        });
+        assert_eq!(
+            send(
+                &mut state,
+                &mut events,
+                0,
+                &mut len,
+                s,
+                Kind::Disconnect,
+                &release
+            ),
+            Ok(14)
+        );
+        assert_eq!(len, 30);
+        assert_eq!(state.held.usages, [0; 4]);
+        assert!(!state.held.open);
+        assert!(
+            events[16..30]
+                .iter()
+                .all(|event| !event.pressed && event.scancode == 0)
         );
     }
 
