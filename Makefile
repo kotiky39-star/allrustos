@@ -263,6 +263,9 @@ wp94-host-test-image: build
 	$(make_test_fat)
 
 test: build check-ovmf unit safety
+ifeq ($(QAH_WP94_RUNTIME_AUDIT),1)
+	@test -z "$(WP94_SMOKE_EXTERNAL_EXTRA)" && test "$(KVM)" = 1 || { echo "WP9.4: runtime audit needs stock KVM=1 and no supplied QEMU_EXTRA" >&2; exit 2; }
+endif
 ifneq ($(WP94_HEAP),)
 	@test -z "$(WP94_SMOKE_EXTERNAL_EXTRA)" || { echo "WP9.4: external QEMU_EXTRA is not qualification" >&2; exit 2; }
 	@test "$(WP94_SMOKE_KVM_FLAG)" = --kvm || { echo "WP9.4: stock KVM=1 is required for native qualification" >&2; exit 2; }

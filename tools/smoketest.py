@@ -151,8 +151,12 @@ class Machine:
             cmd += ["-qmp", f"unix:{qp},server=on,wait=off"]
         else:
             qp = None
-        if wp94_monitor_peer:
-            if not getattr(args, "kvm", False) or args.extra or qp is not None:
+        self._wp94_runtime = getattr(args, "_wp94_runtime", None)
+        if self._wp94_runtime is not None:
+            from wp94_runtime_observation import phase_name
+            self._wp94_phase = phase_name(workdir,disk,netdev,hostfwd)
+        if wp94_monitor_peer or self._wp94_runtime is not None:
+            if qp is not None or (self._wp94_runtime is None and (not getattr(args,"kvm",False) or args.extra)):
                 raise WP94MonitorBlocked("expected the stock typed-KVM main monitor")
             self._open_wp94_monitor(cmd)
         else:
@@ -192,7 +196,10 @@ class Machine:
         if peer is not None:
             self.wp94_main_monitor_peer = peer.check_connected_peer(self.mon, self.proc, birth)
         self.mon.settimeout(0.5)
-        self._drain()
+        if self._wp94_runtime is not None:
+            self._wp94_runtime.begin(self,birth,self._wp94_phase)
+        else:
+            self._drain()
 
     def _drain(self):
         try:
@@ -292,6 +299,8 @@ class Machine:
             self.proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.proc.kill()
+        if self._wp94_runtime is not None:
+            self._wp94_runtime.seal(self)
 
 
 def notes_save_smoke(machine, report):
@@ -824,6 +833,12 @@ def main():
                                total=0, passed=0, failed=0, failures=0, skipped=0, steps=[]), report, indent=2)
             sys.exit(f"BLOCKED: {reason}")
 
+    runtime_switch = os.environ.get("QAH_WP94_RUNTIME_AUDIT","")
+    if runtime_switch not in ("","1"):
+        sys.exit("BLOCKED: WP9.4 runtime observation switch is invalid")
+    if runtime_switch == "1":
+        from wp94_runtime_observation import Audit
+        args._wp94_runtime = Audit(args)
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     if wp94_bind_peer:
         try:
@@ -1315,6 +1330,8 @@ def main():
         summary["wp94_module_heap"] = wp94_evidence
     if wp94_bind_peer:
         summary["wp94_main_monitor_peer"] = machine.wp94_main_monitor_peer
+    if getattr(args, "_wp94_runtime", None) is not None:
+        summary["wp94_runtime"] = args._wp94_runtime.review(summary)
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"test report: {report_path}")
