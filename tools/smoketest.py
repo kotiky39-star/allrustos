@@ -84,8 +84,35 @@ def qemu_extra_args(args):
     return shlex.split(args.extra)
 
 
+class WP94MonitorBlocked(RuntimeError):
+    """The opt-in main monitor did not bind to its owned child."""
+
+
+def reap_unbound_monitor(proc, mon):
+    """Close the untrusted stream and reap only the launcher's Popen child."""
+    try:
+        if mon is not None:
+            mon.close()
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+
+
 class Machine:
-    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000"):
+    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000",
+                 *, wp94_monitor_peer=False):
         self.log_path = os.path.join(workdir, "serial.log")
         self.sock_path = os.path.join(workdir, "monitor.sock")
         # WP6.3: диск можно подключить через AHCI (по умолчанию), virtio-blk или NVMe.
@@ -124,24 +151,48 @@ class Machine:
             cmd += ["-qmp", f"unix:{qp},server=on,wait=off"]
         else:
             qp = None
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        if qp:
+        if wp94_monitor_peer:
+            if not getattr(args, "kvm", False) or args.extra or qp is not None:
+                raise WP94MonitorBlocked("expected the stock typed-KVM main monitor")
+            self._open_wp94_monitor(cmd)
+        else:
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            if qp:
+                try:
+                    self.wp86_qmp = Observer(qp)
+                except Exception:
+                    self.proc.terminate()
+                    self.proc.wait(timeout=5)
+                    raise
+            self._connect_monitor()
+        self.offset = 0
+        self.wp86_slow_profile = args.smp if args.smp in (33, 256) and os.getenv("QAH_WP86_WORK_SEED") else 0
+
+    def _open_wp94_monitor(self, cmd):
+        child = self.mon = None
+        try:
+            import wp94_peer_binding as peer
+            child = self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            birth = peer.record_child(child)
+            self._connect_monitor(peer, birth)
+        except (ImportError, OSError, ValueError, AttributeError) as error:
             try:
-                self.wp86_qmp = Observer(qp)
-            except Exception:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
-                raise
+                reap_unbound_monitor(child, self.mon)
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                raise WP94MonitorBlocked(f"{error}; own-child cleanup unconfirmed: {cleanup_error}") from error
+            raise WP94MonitorBlocked(str(error)) from error
+
+    def _connect_monitor(self, peer=None, birth=None):
         for _ in range(100):
             if os.path.exists(self.sock_path):
                 break
             time.sleep(0.05)
         self.mon = socket.socket(socket.AF_UNIX)
         self.mon.connect(self.sock_path)
+        if peer is not None:
+            self.wp94_main_monitor_peer = peer.check_connected_peer(self.mon, self.proc, birth)
         self.mon.settimeout(0.5)
         self._drain()
-        self.offset = 0
-        self.wp86_slow_profile = args.smp if args.smp in (33, 256) and os.getenv("QAH_WP86_WORK_SEED") else 0
 
     def _drain(self):
         try:
@@ -302,6 +353,7 @@ def main():
         ap.error("--kvm cannot be combined with external --extra")
     wp94 = None
     wp94_evidence = None
+    wp94_bind_peer = False
     if args.wp94_module_heap or args.wp94_heap_witness or args.wp94_host_plan:
         import wp94_live_hook
         try:
@@ -312,6 +364,10 @@ def main():
         except ValueError as error:
             ap.error(str(error))
         if opted_in:
+            peer_mode = os.getenv("QAH_WP94_MONITOR_PEER", "")
+            if peer_mode not in ("", "1"):
+                ap.error("WP9.4: QAH_WP94_MONITOR_PEER must be unset or 1")
+            wp94_bind_peer = peer_mode == "1"
             wp94 = wp94_live_hook.LiveHook()
     n = args.smp
     if n < 2:
@@ -769,7 +825,13 @@ def main():
             sys.exit(f"BLOCKED: {reason}")
 
     workdir = tempfile.mkdtemp(prefix="cos-test-")
-    machine = Machine(args, workdir)
+    if wp94_bind_peer:
+        try:
+            machine = Machine(args, workdir, wp94_monitor_peer=True)
+        except WP94MonitorBlocked as error:
+            sys.exit(f"BLOCKED: WP9.4 main monitor peer: {error}")
+    else:
+        machine = Machine(args, workdir)
     try:
         for name, keys, expect, timeout in steps:
             if not should_run(name):
@@ -1251,6 +1313,8 @@ def main():
     }
     if wp94 is not None:
         summary["wp94_module_heap"] = wp94_evidence
+    if wp94_bind_peer:
+        summary["wp94_main_monitor_peer"] = machine.wp94_main_monitor_peer
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"test report: {report_path}")
