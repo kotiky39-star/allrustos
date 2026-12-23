@@ -10,11 +10,10 @@
 //!   таблиц; CPU, чья `tlb_epoch` отстала, делает полный сброс TLB в [`sync`].
 //!
 //! # Инвариант ранней загрузки (урок 1.1f-a и 1.1f-c)
-//! [`invalidate`] НЕ обращается к per-CPU. Он вызывается из `kernel_map`,
-//! а тот срабатывает уже в `heap::init` — ДО `percpu::init()`, когда GS-база
-//! ещё нулевая и `percpu::current()` разыменовал бы ноль. Свой CPU здесь
-//! синхронизируется обычным `invlpg`, а эпоху догонит в `sync()` при первом
-//! `schedule()` — это уже после инициализации GS.
+//! [`invalidate`] вызывается из heap::init до установки GS. Пока per-CPU
+//! не готов, достаточно локального invlpg: никакие AP не допущены.
+//! После установки GS отправитель помечает свою эпоху и уведомляет
+//! остальные доступные CPU (включая BSP, если отправитель — AP).
 //!
 //! Инварианты: обработчики и `sync` не берут замков и не печатают.
 //! Ожидание ack осталось ТОЛЬКО в самотесте (BSP, замки не удерживаются).
@@ -27,7 +26,14 @@ use crate::arch::{cpu, percpu};
 use crate::interrupts::{apic, VECTOR_TLB, VECTOR_TLB_PROBE};
 use crate::memory::{frame, paging};
 
-const SLOTS: usize = 32;
+const SLOTS: usize = percpu::CPU_SLOTS;
+
+/// Logical slots index all receipts. Hardware IDs are used only at the IPI boundary.
+fn irq_destination(slot: u32) -> Option<u32> {
+    if slot as usize >= SLOTS { return None; }
+    if slot != 0 && !crate::smp::is_ap_irq_ready(slot) { return None; }
+    percpu::apic_for_slot(slot)
+}
 /// Бюджет ожидания ack в самотесте (не в тиках: возможен IF=0).
 const ACK_SPINS: u64 = 50_000_000;
 
@@ -61,8 +67,11 @@ pub fn on_ipi() {
     if addr != 0 {
         cpu::invlpg(addr);
     }
-    percpu::current().tlb_epoch.store(e, Ordering::Release);
-    AP_FLUSHES[(apic::id() as usize) & (SLOTS - 1)].fetch_add(1, Ordering::Relaxed);
+    let pc = percpu::current();
+    pc.tlb_epoch.store(e, Ordering::Release);
+    if let Some(count) = AP_FLUSHES.get(pc.cpu_id as usize) {
+        count.fetch_add(1, Ordering::Relaxed);
+    }
     apic::eoi();
 }
 
@@ -75,14 +84,16 @@ pub fn on_probe_ipi() {
     // SAFETY: TEST_VA отображён самотестом до отправки IPI и остаётся
     // отображённым до ack; читается один фиксированный адрес.
     let v = unsafe { core::ptr::read_volatile(TEST_VA as *const u64) };
-    let i = (apic::id() as usize) & (SLOTS - 1);
-    PROBE_VAL[i].store(v, Ordering::Relaxed);
-    PROBE_ACK[i].store(seq, Ordering::Release);
+    let i = percpu::current().cpu_id as usize;
+    if let Some(ack) = PROBE_ACK.get(i) {
+        PROBE_VAL[i].store(v, Ordering::Relaxed);
+        ack.store(seq, Ordering::Release);
+    }
     apic::eoi();
 }
 
 /// Инвалидировать страницу ядра на всех CPU. Вызывается под KERNEL_MAP_LOCK,
-/// в том числе на ранней загрузке. Подтверждения НЕ ждёт и per-CPU НЕ трогает.
+/// в том числе на ранней загрузке. Подтверждения НЕ ждёт и не читает GS до его инициализации.
 pub fn invalidate(virt: u64) {
     cpu::invlpg(virt);
     REQ_ADDR.store(virt, Ordering::Relaxed);
@@ -92,11 +103,12 @@ pub fn invalidate(virt: u64) {
     // Без этого BSP навсегда отставал от EPOCH, и каждый sync() делал
     // полный сброс TLB (снятие/возврат PGE) вместо дешёвой проверки.
     // До percpu::init GS-база нулевая, поэтому читаем per-CPU только по флагу.
-    if crate::arch::percpu::ready() {
-        percpu::current().tlb_epoch.store(epoch(), Ordering::Release);
-    }
-    for id in 0..SLOTS as u32 {
-        if crate::smp::is_ap_irq_ready(id) {
+    if !percpu::ready() { return; }
+    let pc = percpu::current();
+    pc.tlb_epoch.store(epoch(), Ordering::Release);
+    for slot in 0..SLOTS as u32 {
+        if slot == pc.cpu_id { continue; }
+        if let Some(id) = irq_destination(slot) {
             let _ = apic::send_ipi(id, VECTOR_TLB);
         }
     }
@@ -117,7 +129,7 @@ pub fn sync() {
     }
 }
 
-/// (запросов, инвалидаций на AP, ленивых полных сбросов).
+/// (запросов, удалённых инвалидаций, ленивых полных сбросов).
 pub fn stats() -> (u64, u64, u64) {
     let mut f = 0u64;
     for a in AP_FLUSHES.iter() {
@@ -128,8 +140,10 @@ pub fn stats() -> (u64, u64, u64) {
 
 /// Заставить AP прочитать тестовую страницу. `with_sync` — гонять ли эпоху.
 fn probe(with_sync: bool) -> Option<u64> {
-    let id = (0..SLOTS as u32).find(|&i| crate::smp::is_ap_irq_ready(i))?;
-    let i = (id as usize) & (SLOTS - 1);
+    let me = percpu::current().cpu_id;
+    let (slot, id) = (1..SLOTS as u32).filter(|&s| s != me)
+        .find_map(|s| irq_destination(s).map(|id| (s, id)))?;
+    let i = slot as usize;
     PROBE_SYNC.store(u32::from(with_sync), Ordering::Relaxed);
     let seq = PROBE_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
     if !apic::send_ipi(id, VECTOR_TLB_PROBE) {

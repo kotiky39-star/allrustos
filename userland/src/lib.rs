@@ -9,6 +9,12 @@
 // глобальный аллокатор ниже ([`heap`]).
 extern crate alloc;
 
+mod args;
+pub mod directory;
+pub mod io;
+pub mod text;
+pub use args::{Args, OperandError};
+
 use core::arch::asm;
 use core::fmt::{self, Write};
 
@@ -239,15 +245,7 @@ pub struct Stdout;
 
 impl Write for Stdout {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        let mut data = s.as_bytes();
-        while !data.is_empty() {
-            let n = write(STDOUT, data);
-            if n <= 0 {
-                return Err(fmt::Error);
-            }
-            data = &data[n as usize..];
-        }
-        Ok(())
+        io::write_all_fd(STDOUT, s.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 
@@ -256,8 +254,7 @@ pub struct Stderr;
 
 impl Write for Stderr {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write(STDERR, s.as_bytes());
-        Ok(())
+        io::write_all_fd(STDERR, s.as_bytes()).map_err(|_| fmt::Error)
     }
 }
 
@@ -285,53 +282,6 @@ macro_rules! println {
 #[macro_export]
 macro_rules! eprintln {
     ($($arg:tt)*) => { $crate::_eprint(format_args!("{}\n", format_args!($($arg)*))) };
-}
-
-/// Аргументы командной строки (argv[0] — имя программы).
-#[derive(Clone, Copy)]
-pub struct Args {
-    argc: usize,
-    argv: *const *const u8,
-    index: usize,
-}
-
-impl Args {
-    /// # Safety
-    /// `argv` должен указывать на `argc` указателей на строки, завершённые нулём
-    /// (так их раскладывает ядро на стеке процесса).
-    pub unsafe fn new(argc: usize, argv: *const *const u8) -> Self {
-        Args { argc, argv, index: 0 }
-    }
-
-    /// Количество аргументов.
-    pub fn count(&self) -> usize {
-        self.argc
-    }
-
-    /// Аргумент по индексу.
-    pub fn get(&self, index: usize) -> Option<&'static str> {
-        if index >= self.argc {
-            return None;
-        }
-        // SAFETY: инвариант конструктора — argv[index] указывает на строку с нулём в конце.
-        unsafe {
-            let ptr = *self.argv.add(index);
-            let mut len = 0;
-            while *ptr.add(len) != 0 {
-                len += 1;
-            }
-            core::str::from_utf8(core::slice::from_raw_parts(ptr, len)).ok()
-        }
-    }
-}
-
-impl Iterator for Args {
-    type Item = &'static str;
-    fn next(&mut self) -> Option<&'static str> {
-        let item = self.get(self.index);
-        self.index += 1;
-        item
-    }
 }
 
 /// Объявляет точку входа программы: `entry!(main)`, где `fn main(args: Args) -> i32`.
@@ -363,6 +313,7 @@ pub fn get_event(id: u64) -> u64 {
 
 
 /// E3: рисует текст в окне (шрифт 8x16). fg=0 -> цвет темы по умолчанию.
+/// Draw a UTF-8 line, advancing one 8×16 cell per scalar; complete visible cells only.
 pub fn window_text(id: u64, x: u32, y: u32, text: &[u8], fg: u32) -> i64 {
     let pos = ((y as u64) << 32) | (x as u64 & 0xFFFFFFFF);
     let len_fg = ((fg as u64) << 32) | (text.len() as u64 & 0xFFFFFFFF);
@@ -392,6 +343,23 @@ pub fn clipboard_get(buf: &mut [u8]) -> i64 {
 /// A5: список каталога текстом "D/F\tsize\tname\n"; число байт или -errno.
 pub fn readdir(path: &str, buf: &mut [u8]) -> i64 {
     syscall4(SYS_READDIR, path.as_ptr() as u64, path.len() as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+}
+/// Чтение полного каталога. Ядро не отдаёт пользователю усечённый список.
+fn readdir_complete(path: &str, buf: &mut [u8]) -> i64 {
+    syscall4(SYS_READDIR, path.as_ptr() as u64, path.len() as u64,
+        buf.as_mut_ptr() as u64, READDIR_COMPLETE | buf.len() as u64)
+}
+
+/// Одна строка аргумента, без разбора пробелов и без интерпретации оболочкой.
+pub fn spawn_arg(path: &str, arg: &str) -> io::Result<u64> {
+    io::decode(syscall4(SYS_SPAWN, path.as_ptr() as u64, path.len() as u64,
+        arg.as_ptr() as u64, SPAWN_ONE_ARG | arg.len() as u64))
+}
+
+/// Read an inherited shell variable as UTF-8 bytes (not NUL terminated).
+/// An empty slice queries its length; negative results are syscall errors.
+pub fn getenv(name: &str, out: &mut [u8]) -> i64 {
+    syscall4(SYS_GETENV, name.as_ptr() as u64, name.len() as u64, out.as_mut_ptr() as u64, out.len() as u64)
 }
 /// A5: запустить ELF (args — строка, делится по пробелам). Возвращает pid или -errno.
 pub fn spawn(path: &str, args: &str) -> i64 {
@@ -476,6 +444,11 @@ pub fn recv(fd: u64, buf: &mut [u8]) -> i64 {
 /// Устанавливает обработчик сигнала. `handler` — адрес функции или SIG_DFL/SIG_IGN.
 pub fn sigaction(sig: u32, handler: u64, mask: u64, flags: u64) -> i64 {
     syscall4(SYS_SIGACTION, u64::from(sig), handler, mask, flags)
+}
+
+/// Одноразовый SIGALRM через seconds; ноль отменяет таймер.
+pub fn alarm(seconds: u64) -> i64 {
+    syscall1(SYS_ALARM, seconds)
 }
 
 /// Меняет маску блокировки: how=0 block, 1 unblock, 2 set.

@@ -177,7 +177,7 @@ extern "C" fn inputd(_arg: u64) {
                     window::raise_and_focus(id);
                     desktop::ctx_open(mx, my, id);
                 }
-                None => match crate::deskicons::hit(mx, my, screen_w, screen_h) {
+                None => match crate::deskicons::hit(mx, my, screen_w) {
                     Some(i) => { crate::deskicons::select(Some(i)); desktop::ctx_open(mx, my, crate::deskicons::ICON_CTX); }
                     None => desktop::ctx_open(mx, my, desktop::DESKTOP_CTX),
                 },
@@ -246,7 +246,7 @@ extern "C" fn inputd(_arg: u64) {
                     window::raise_and_focus(id);
                 }
                 None => {
-                    if let Some(i) = crate::deskicons::hit(mx, my, screen_w, screen_h) {
+                    if let Some(i) = crate::deskicons::hit(mx, my, screen_w) {
                         let now_ms = crate::time::uptime_ms();
                         let dbl = last_icon == Some(i) && now_ms.saturating_sub(last_icon_ms) < 400;
                         last_icon = Some(i);
