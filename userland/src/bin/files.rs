@@ -15,6 +15,8 @@ use userland::{
 mod row_icons;
 #[path = "files/view.rs"]
 mod view;
+#[path = "files/refresh_status.rs"]
+mod refresh_status;
 use view::{HEADER, Hit, Layout, PAD, ROW, TOP_Y, Target, View, label};
 
 entry!(main);
@@ -75,9 +77,12 @@ impl Files {
         let right = layout.right;
         let total = self.view.entries.len();
         window_fill(win, 0, 0, self.w as u32, self.h as u32, bg);
-        let (title, ink) = match &self.message {
-            Some(message) => (message.as_str(), theme_color(6)),
-            None => (self.view.cwd.as_str(), theme_color(5)),
+        // The compositor covers the first 40 px. Keep the existing cwd
+        // draw on failed refresh too, so no error descenders leak into row 1.
+        let stale = self.view.is_stale();
+        let (title, ink) = match (&self.message, stale) {
+            (Some(message), false) => (message.as_str(), theme_color(6)),
+            _ => (self.view.cwd.as_str(), theme_color(5)),
         };
         let header = label(title, self.w.saturating_sub(2 * PAD) / 8);
         window_text(win, PAD as u32, HEADER as u32, header.as_bytes(), ink);
@@ -118,6 +123,10 @@ impl Files {
             let offset = (height - thumb) * self.view.top / (total - rows);
             window_fill(win, right as u32, TOP_Y as u32, 6, height as u32, theme_color(7));
             window_fill(win, right as u32, (TOP_Y + offset) as u32, 6, thumb as u32, accent);
+        }
+        if stale {
+            let reason = self.message.as_deref().unwrap_or("directory read failed");
+            refresh_status::draw(win, self.w, self.h, &layout, reason, theme_color(6));
         }
     }
 }
