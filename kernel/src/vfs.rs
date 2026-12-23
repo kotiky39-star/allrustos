@@ -8,6 +8,10 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
+mod root_volume;
+
+pub use root_volume::CloseError as ShutdownError;
+use root_volume::{AccessError, Registry, RootVolume};
 
 use alloc::format;
 use alloc::string::String;
@@ -95,7 +99,14 @@ impl Disk {
 /// Смонтированный том.
 pub type Volume = FatFs<Disk>;
 
-static VOLUME: Mutex<Option<Volume>> = Mutex::new("vfs", None);
+static VOLUME: Mutex<RootVolume<Disk>> = Mutex::new("vfs", RootVolume::NotMounted);
+
+impl Registry<Disk> for Mutex<RootVolume<Disk>> {
+    fn locked<R>(&self, f: impl FnOnce(&mut RootVolume<Disk>) -> R) -> R {
+        let mut guard = self.lock();
+        f(&mut guard)
+    }
+}
 /// WP3.3: копия дескриптора диска для записи дампа при панике — без замка тома.
 static RAW_DISK: Once<Disk> = Once::new();
 // Published once after the ordinary root mount succeeds. Reading it never
@@ -179,7 +190,8 @@ pub fn init() -> Result<(String, String), &'static str> {
         u64::from(stats.free_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
         u64::from(stats.total_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
     );
-    *VOLUME.lock() = Some(fs);
+    let installed = VOLUME.lock().install(fs);
+    installed.map_err(|_uninstalled| "root volume already set")?;
     #[cfg(feature = "volume-inventory")]
     VOLUMES_TEXT.call_once(|| inventory.report(&label));
     Ok((label, text))
@@ -222,10 +234,11 @@ pub fn disk_bench(total: usize) -> Result<(u64, u64), i64> {
 /// Выполняет `f` над томом.
 pub fn with_volume<R>(f: impl FnOnce(&mut Volume) -> Result<R, i64>) -> Result<R, i64> {
     let mut guard = VOLUME.lock();
-    match guard.as_mut() {
-        Some(fs) => f(fs),
-        None => Err(errno::EIO),
-    }
+    let fs = guard.ordinary().map_err(|e| match e {
+        AccessError::NotMounted => errno::EIO,
+        AccessError::Unavailable => errno::EBUSY,
+    })?;
+    f(fs)
 }
 
 /// Абсолютный нормализованный путь из `cwd` и относительного `path`.
@@ -728,10 +741,9 @@ pub fn fsck() -> Result<(u32, u32), i64> {
     with_volume(|fs| fs.fsck().map_err(errno_of))
 }
 
-/// WP6.7: закрытие тома перед выключением — сброс кэша и метка «закрыт чисто».
-pub fn shutdown() -> Result<(), i64> {
-    with_volume(|fs| {
-        fs.sync().map_err(errno_of)?;
-        fs.set_clean(true).map_err(errno_of)
-    })
+/// Отсоединяет смонтированный FAT от обычного ввода-вывода и
+/// подтверждает оба барьера. Неуспех оставляет том в карантине;
+/// повтор этой же команды запускает сохранённый close, но не открывает том.
+pub fn shutdown() -> Result<(), ShutdownError> {
+    root_volume::close_root(&VOLUME, mapped::has_live_file_pages)
 }

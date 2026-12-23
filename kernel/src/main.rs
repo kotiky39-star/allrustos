@@ -18,6 +18,7 @@ mod window;
 mod font;
 mod framebuffer;
 mod gfx;
+mod icons;
 mod deskicons;
 mod input;
 mod theme;

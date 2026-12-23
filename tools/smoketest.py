@@ -19,7 +19,7 @@ import json
 
 from wp86_observer import Observer
 from wp86_wide_verify import work_receipt
-from native_gui_smoke import check_native_visual as check_wp124_guest, mouse_launcher_notes
+from wp124_visual import check_guest as check_wp124_guest
 from boot_health_smoke import STEPS as BOOT_HEALTH_STEPS, check_guest as check_boot_health_guest
 from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as check_assistant_preview
 
@@ -74,6 +74,25 @@ def demo_error(text, n):
         return f"wrong demo completion: {line}"
     return None
 
+
+def launcher_notes_mouse_points(log):
+    """Точки WP12.3 по текущей геометрии панели, лаунчера и Notes."""
+    fb = re.search(r"\bFramebuffer (\d+)x(\d+) stride ", log)
+    if not fb:
+        raise ValueError("нет размеров фреймбуфера в логе")
+    width, height = map(int, fb.groups())
+    if not 640 <= width <= 4096 or not 480 <= height <= 4096:
+        raise ValueError(f"неподдерживаемая геометрия WP12.3: {width}x{height}")
+
+    # desktop.rs: CORE_X=16, CORE_W=48, TASKBAR_HEIGHT=80,
+    # ISLAND_Y=16, ISLAND_H=48, LAUNCHER_H=220, зазор=8,
+    # первая строка Notes на +46 высотой 34. x=40 вне консоли (x>=80).
+    core = (40, height - 40)
+    notes = (40, height - 80 - 220 - 8 + 46 + 17)
+    # notes.rs: окно (200, 100, 400, 300). window.rs: кнопка Close,
+    # локально x=367..390, y=9..32; посылаем в середину.
+    close = (579, 121)
+    return core, notes, close
 
 
 class Machine:
@@ -912,8 +931,20 @@ def main():
             record(mouse_step, True, "gui", notes_ready, skip=True, elapsed=0.0)
         else:
             try:
-                report(mouse_step, mouse_launcher_notes(machine, notes_ready),
-                       notes_ready + "; notes: done")
+                core, notes, close = launcher_notes_mouse_points(machine.text())
+                machine.mouse_move(*core)
+                machine.mouse_click()
+                machine.mouse_move(notes[0] - core[0], notes[1] - core[1])
+                machine.mark()
+                machine.mouse_click()
+                opened = machine.wait_for(notes_ready, 15)
+                closed = False
+                if opened:
+                    machine.mouse_move(close[0] - notes[0], close[1] - notes[1])
+                    machine.mark()
+                    machine.mouse_click()
+                    closed = machine.wait_for("notes: done", 10)
+                report(mouse_step, opened and closed, notes_ready + "; notes: done")
             except (OSError, ValueError) as error:
                 print(f"WP12.3 HMP: {error}")
                 report(mouse_step, False, notes_ready)

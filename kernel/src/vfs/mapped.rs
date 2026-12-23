@@ -64,6 +64,12 @@ pub(super) fn busy(entry: &DirEntry) -> bool {
         .any(|(_, p)| p.strong_count() != 0)
 }
 
+/// Под VOLUME, как и acquire. Даже страница без уже установленной PTE
+/// считается живой, пока создающий вызов держит сильную ссылку.
+pub(super) fn has_live_file_pages() -> bool {
+    PAGES.lock().values().any(|page| page.strong_count() != 0)
+}
+
 pub fn acquire(entry: &DirEntry, offset: u64, len: u64) -> Result<Vec<Arc<FilePage>>, i64> {
     let pos = entry.pos.ok_or(errno::EINVAL)?;
     with_volume(|fs| {

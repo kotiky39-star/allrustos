@@ -17,6 +17,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod durable_close;
+pub use durable_close::{DurableCloseError, DurableCloseFailure};
+
 /// Размер сектора (поддерживаются только 512-байтовые секторы).
 pub const SECTOR_SIZE: usize = 512;
 /// WP6.2: предел одного запроса чтения подряд идущих секторов (128 КиБ).
@@ -1117,12 +1120,15 @@ impl<D: BlockDevice> FatFs<D> {
         if !self.fsinfo_dirty {
             return Ok(());
         }
+        if let Some(lba) = self.fsinfo_lba {
+            let mut info = self.read_meta(lba)?;
+            put32(&mut info, 488, self.free_count.unwrap_or(0xFFFF_FFFF));
+            put32(&mut info, 492, self.next_free);
+            self.write_meta(lba, &info)?;
+        }
+        // Keep a pending FSInfo update available for a later explicit sync.
         self.fsinfo_dirty = false;
-        let Some(lba) = self.fsinfo_lba else { return Ok(()) };
-        let mut info = self.read_meta(lba)?;
-        put32(&mut info, 488, self.free_count.unwrap_or(0xFFFF_FFFF));
-        put32(&mut info, 492, self.next_free);
-        self.write_meta(lba, &info)
+        Ok(())
     }
 
     /// Количество свободных кластеров (при необходимости — полным сканированием FAT).

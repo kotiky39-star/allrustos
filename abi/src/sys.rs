@@ -57,14 +57,7 @@ pub const SYS_WINDOW_RESIZE: u64 = 23;
 pub const SYS_CLIPBOARD_SET: u64 = 24;
 pub const SYS_CLIPBOARD_GET: u64 = 25;
 pub const SYS_READDIR: u64 = 26;
-/// Старший бит buf_len: либо весь каталог, либо EFBIG без частичного ответа.
-pub const READDIR_COMPLETE: u64 = 1 << 63;
-pub const READDIR_MAX: usize = 64 * 1024;
 pub const SYS_SPAWN: u64 = 27;
-/// Старший бит args_len: строка целиком становится argv[1], включая пробелы.
-pub const SPAWN_ONE_ARG: u64 = 1 << 63;
-/// Максимальная длина строки системного вызова в байтах UTF-8.
-pub const MAX_PATH_BYTES: usize = 1024;
 pub const SYS_SETTINGS_SET: u64 = 28;
 pub const SYS_SETTINGS_GET: u64 = 29;
 /// `socket(domain, type, proto) -> fd` (только AF_INET/SOCK_DGRAM).

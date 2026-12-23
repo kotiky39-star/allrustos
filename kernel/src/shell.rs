@@ -113,6 +113,17 @@ macro_rules! errln {
     ($($arg:tt)*) => { err(format_args!($($arg)*)) };
 }
 
+// Only a confirmed close can announce or execute a terminal action.
+fn power_transition(label: &str, announced: &str, action: fn() -> !) {
+    match vfs::shutdown() {
+        Ok(()) => {
+            crate::println!("{}", announced);
+            action();
+        }
+        Err(error) => errln!("{label} cancelled: {error}"),
+    }
+}
+
 fn parse_number(s: &str) -> Option<u64> {
     if let Some(hex) = s.strip_prefix("0x") {
         u64::from_str_radix(hex, 16).ok()
@@ -679,20 +690,8 @@ impl Shell {
                 "COS {} x86_64 - UEFI loader, higher-half kernel, preemptive scheduler, FAT, ELF ring 3 (Rust, no crates)",
                 env!("CARGO_PKG_VERSION")
             ),
-            "reboot" => {
-                if let Err(e) = vfs::shutdown() {
-                    errln!("sync: {}", errno::describe(e));
-                }
-                crate::println!("Rebooting...");
-                acpi::reboot();
-            }
-            "shutdown" | "poweroff" | "halt" => {
-                if let Err(e) = vfs::shutdown() {
-                    errln!("sync: {}", errno::describe(e));
-                }
-                crate::println!("Powering off...");
-                acpi::shutdown();
-            }
+            "reboot" => power_transition("reboot", "Rebooting...", acpi::reboot),
+            "shutdown" | "poweroff" | "halt" => power_transition("shutdown", "Powering off...", acpi::shutdown),
             "exit" | "logout" => errln!("the shell is PID 1 and cannot exit; use 'shutdown' or 'reboot'"),
             _ => return false,
         }
