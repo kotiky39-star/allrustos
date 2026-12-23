@@ -274,7 +274,11 @@ extern "C" fn cos_alloc(nonce: Scope, size: usize, align: usize) -> ModuleAlloca
     };
     let layout = permit.layout();
     // При работе с реальной кучей ядра замок регистра отпущен.
-    let Some(pointer) = heap::module_alloc_existing(layout) else {
+    #[cfg(feature = "wp94-heap-witness")]
+    let pointer = heap::module_alloc_existing(layout, owner.word());
+    #[cfg(not(feature = "wp94-heap-witness"))]
+    let pointer = heap::module_alloc_existing(layout);
+    let Some(pointer) = pointer else {
         let _ = LEDGER.lock().cancel(permit);
         return ModuleAllocation::NONE;
     };
@@ -321,6 +325,8 @@ fn reclaim(owner: Owner) -> Result<Usage, Error> {
 }
 
 fn rollback(owner: Owner) -> Result<Usage, LkmError> {
+    #[cfg(feature = "wp94-heap-witness")]
+    heap::module_witness_phase(owner.word(), heap::ModuleWitnessPhase::Rollback);
     let begun = { LEDGER.lock().begin_exit(owner) };
     begun.map_err(|_| retained("init rollback could not begin"))?;
     reclaim(owner).map_err(|_| retained("init reclaim did not complete"))
@@ -337,7 +343,7 @@ fn unavailable() -> LkmError {
     )
 }
 
-pub(super) fn init(slot: usize, hooks: Hooks) -> Result<Owned, LkmError> {
+pub(super) fn init(slot: usize, hooks: Hooks, _name: &str) -> Result<Owned, LkmError> {
     let begun = { LEDGER.lock().begin_init(slot) };
     let owner = begun.map_err(|e| match e {
         Error::CounterExhausted => {
@@ -345,6 +351,8 @@ pub(super) fn init(slot: usize, hooks: Hooks) -> Result<Owned, LkmError> {
         }
         _ => retained("owner slot not empty"),
     })?;
+    #[cfg(feature = "wp94-heap-witness")]
+    heap::module_witness_arm(slot, owner.word(), _name);
     match invoke(owner, |nonce| {
         // SAFETY: уникальная объявленная RX-функция с C ABI module-heap-v1;
         // загрузчик удерживает образ, но не замок.
@@ -377,6 +385,8 @@ pub(super) fn init(slot: usize, hooks: Hooks) -> Result<Owned, LkmError> {
 }
 
 pub(super) fn call(owned: Owned) -> Result<u64, LkmError> {
+    #[cfg(feature = "wp94-heap-witness")]
+    heap::module_witness_phase(owned.owner.word(), heap::ModuleWitnessPhase::Call);
     invoke(owned.owner, |nonce| {
         // SAFETY: уникальная объявленная RX-функция с C ABI module-heap-v1;
         // до возврата вызывающий удерживает закрепление этого поколения.
@@ -396,6 +406,8 @@ pub(super) fn exit(owned: Owned) -> Result<Usage, LkmError> {
         {
             LEDGER.lock().begin_exit(owned.owner)?;
         }
+        #[cfg(feature = "wp94-heap-witness")]
+        heap::module_witness_phase(owned.owner.word(), heap::ModuleWitnessPhase::Exit);
         // SAFETY: уникальная RX-функция с C ABI module-heap-v1. Выгрузка
         // запретила новые вызовы и проверила отсутствие живых закреплений.
         let f = unsafe {
@@ -407,6 +419,10 @@ pub(super) fn exit(owned: Owned) -> Result<Usage, LkmError> {
         Err(ScopeError::NotEntered) => Err(unavailable()),
         Err(ScopeError::LostContext) => Err(retained("exit callback changed execution context")),
         Ok(Err(_)) => Err(retained("exit accounting did not settle")),
-        Ok(Ok(())) => reclaim(owned.owner).map_err(|_| retained("exit reclaim did not complete")),
+        Ok(Ok(())) => {
+            #[cfg(feature = "wp94-heap-witness")]
+            heap::module_witness_phase(owned.owner.word(), heap::ModuleWitnessPhase::Reclaim);
+            reclaim(owned.owner).map_err(|_| retained("exit reclaim did not complete"))
+        },
     }
 }

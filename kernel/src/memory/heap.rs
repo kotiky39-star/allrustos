@@ -19,6 +19,12 @@ use core::ptr::null_mut;
 use super::{PAGE_SIZE, align_up, frame, paging};
 use crate::sync::{SpinLock, StaticCell};
 
+#[cfg(feature = "wp94-heap-witness")]
+#[path = "heap/witness.rs"]
+mod witness;
+#[cfg(feature = "wp94-heap-witness")]
+pub(crate) use witness::{Boundary as ModuleWitnessBoundary, Phase as ModuleWitnessPhase, Receipt as ModuleWitnessReceipt};
+
 /// Начало виртуального региона кучи.
 pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
 /// Максимальный размер кучи.
@@ -48,6 +54,8 @@ struct Heap {
     allocs: u64,
     frees: u64,
     reallocs_in_place: u64,
+    #[cfg(feature = "wp94-heap-witness")]
+    witness: witness::Observer,
 }
 
 // SAFETY: указатели ведут в собственную память кучи; доступ сериализован замком HEAP.
@@ -65,6 +73,8 @@ static HEAP: SpinLock<Heap> = SpinLock::new(
         allocs: 0,
         frees: 0,
         reallocs_in_place: 0,
+        #[cfg(feature = "wp94-heap-witness")]
+        witness: witness::Observer::new(),
     },
 );
 
@@ -303,7 +313,17 @@ unsafe impl GlobalAlloc for KernelAllocator {
         if in_bump(ptr) {
             return;
         }
+        #[cfg(not(feature = "wp94-heap-witness"))]
         HEAP.lock().list_free(ptr as usize, layout.size());
+        #[cfg(feature = "wp94-heap-witness")]
+        {
+            let mut heap = HEAP.lock();
+            let view = witness::View::of(&heap);
+            let before = heap.witness.before(ptr as usize, layout, view);
+            heap.list_free(ptr as usize, layout.size());
+            let view = witness::View::of(&heap);
+            heap.witness.after(before, view);
+        }
     }
 
     // SAFETY: `ptr` выделен этим аллокатором с `layout` (контракт realloc);
@@ -340,18 +360,44 @@ pub fn init() {
 /// Выделение для ограниченного вызова WP9.4 только из готового free-list.
 /// Этот путь не растит кучу, не использует bump-арену, не меняет страницы и TLB.
 #[cfg(feature = "wp94-module-heap")]
-pub(crate) fn module_alloc_existing(layout: Layout) -> Option<core::ptr::NonNull<u8>> {
+pub(crate) fn module_alloc_existing(
+    layout: Layout,
+    #[cfg(feature = "wp94-heap-witness")] owner: u64,
+) -> Option<core::ptr::NonNull<u8>> {
     let pointer = {
         let mut heap = HEAP.lock();
         if !heap.free_list_ready || layout.size() == 0 {
             return None;
         }
-        core::ptr::NonNull::new(heap.list_alloc(layout.size(), layout.align()))?
+        #[cfg(feature = "wp94-heap-witness")]
+        let before = witness::View::of(&heap);
+        let pointer = core::ptr::NonNull::new(heap.list_alloc(layout.size(), layout.align()))?;
+        #[cfg(feature = "wp94-heap-witness")]
+        {
+            let after = witness::View::of(&heap);
+            heap.witness.alloc(owner, pointer.as_ptr() as usize, layout, before, after);
+        }
+        pointer
     };
     // SAFETY: живой блок ещё не передан модулю и содержит запрошенные байты;
     // публикация возможна только после подтверждения записи в реестре.
     unsafe { pointer.as_ptr().write_bytes(0, layout.size()) };
     Some(pointer)
+}
+
+#[cfg(feature = "wp94-heap-witness")]
+pub(crate) fn module_witness_arm(slot: usize, owner: u64, name: &str) {
+    HEAP.lock().witness.arm(slot, owner, name);
+}
+
+#[cfg(feature = "wp94-heap-witness")]
+pub(crate) fn module_witness_phase(owner: u64, phase: ModuleWitnessPhase) {
+    HEAP.lock().witness.phase(owner, phase);
+}
+
+#[cfg(feature = "wp94-heap-witness")]
+pub(crate) fn module_witness_before_unmap(slot: usize, boundary: ModuleWitnessBoundary) -> Option<ModuleWitnessReceipt> {
+    HEAP.lock().witness.before_unmap(slot, boundary)
 }
 
 /// Статистика кучи.

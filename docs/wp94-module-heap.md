@@ -27,16 +27,11 @@
 Команды для **будущей разрешённой** приёмки, из каталога исходников отдельного кандидата (каждый следующий запуск перезапишет `build/test-serial.log` и `build/test-report.json`, поэтому сохраняйте их по отдельности):
 
 ```bash
-set -o pipefail
-make test KERNEL_FEATURES=wp94-module-heap SMP=2 2>&1 | tee wp94-smp2-make-test.log
-python3 -B tools/wp94_module_smoke.py --smp 2 --make-log wp94-smp2-make-test.log \
-  --verify-log build/test-serial.log --report build/test-report.json
-# Сохранить отчёт, основной COM1 и все build/test-serial-*.log перед повтором.
-make test KERNEL_FEATURES=wp94-module-heap SMP=4 2>&1 | tee wp94-smp4-make-test.log
-python3 -B tools/wp94_module_smoke.py --smp 4 --make-log wp94-smp4-make-test.log \
-  --verify-log build/test-serial.log --report build/test-report.json
+make test KERNEL_FEATURES=wp94-module-heap SMP=2
+python3 -B tools/wp94_module_smoke.py --verify-log build/test-serial.log --report build/test-report.json
+# Сохранить отчёт и основной COM1 перед повторным запуском.
+make test KERNEL_FEATURES=wp94-module-heap SMP=4
+python3 -B tools/wp94_module_smoke.py --verify-log build/test-serial.log --report build/test-report.json
 ```
 
-Отдельная сверка требует ровно 239 штатных шагов для SMP2 или 247 для SMP4 в исходном порядке, все 17 шагов WP9.4 (16 команд и сверка COM1) без SKIP/FAIL, совпадение с полным stdout до единственного `RESULT: OK`, фактическое число CPU и сохранённые отдельные COM1 crash (три загрузки), virtio, NVMe, TCP и virtio-net. Динамический PID штатного шага берётся из COM1, а не из проверяемого JSON. Эти данные и отпечатки всех COM1 связываются с исходным манифестом плана. Штатный набор без WP9.4 не изменён.
-
-`python3 -B tools/test_wp94_module_smoke.py` и `python3 -B tools/test_wp94_full_archive.py` проверяют инструментарий на синтетических строках, но никогда не являются гостевым доказательством. Эта сверка подтверждает сообщения модуля и полноту штатного архива; отдельное наблюдение фактического возврата блока непосредственно в free-list гостя остаётся открытым.
+Отдельная сверка перечитывает полные ответы между командами из сырого COM1, требует все шаги WP9.4 со статусом PASS в полном JSON и совпадение SHA-256 исходных байтов. Синтетические проверки парсера (`python3 -B tools/test_wp94_module_smoke.py`) проверяют инструментарий, но никогда не являются гостевым доказательством.

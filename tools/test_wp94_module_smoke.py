@@ -1,4 +1,5 @@
 """Хост-проверки парсера. Синтетическая стенограмма никогда не считается гостевой."""
+from copy import deepcopy
 import re
 import unittest
 
@@ -38,6 +39,13 @@ def altered(index, output):
     return archive(result)
 
 
+def report_for_control(raw):
+    steps = [{"name": smoke.label(s), "status": "PASS"} for s in smoke.STEPS]
+    steps += [{"name": smoke.REPLAY, "status": "PASS"}, {"name": "ordinary test", "status": "PASS"}]
+    return {"ok": True, "failed": 0, "failures": 0, "only": "", "steps": steps,
+            "total": len(steps), "passed": len(steps), "skipped": 0,
+            "wp94_module_heap": smoke.verify_serial(raw)}
+
 
 class SerialModel:
     """Устройство COM1 для проверки самого тестового драйвера, не гостевой ОС."""
@@ -66,7 +74,8 @@ class SerialModel:
 
 class WP94Parser(unittest.TestCase):
     def test_complete_commands_strict_serial_round_trip(self):
-        result = smoke.verify_serial(archive())
+        raw = archive()
+        result = smoke.verify_report(raw, report_for_control(raw))
         self.assertEqual((result["steps"], result["live_requested_bytes"], result["frame_baseline"]), (16, 74, 0))
 
     def test_wrong_live_heap_or_count_or_table_header(self):
@@ -109,6 +118,21 @@ class WP94Parser(unittest.TestCase):
                       raw + b"\nKERNEL PANIC\n"):
             with self.subTest(size=len(value)), self.assertRaises(ValueError):
                 smoke.verify_serial(value)
+
+    def test_report_bound_to_raw_bytes_and_full_success(self):
+        raw = archive()
+        good = report_for_control(raw)
+        with self.assertRaises(ValueError):
+            smoke.verify_report(raw + b"\r\n", good)
+        for key, value in (("only", "lkm"), ("failed", 1), ("failures", 1), ("passed", 0), ("wp94_module_heap", None)):
+            diff = deepcopy(good)
+            diff[key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                smoke.verify_report(raw, diff)
+        incomplete = deepcopy(good)
+        incomplete["steps"][4]["name"] = incomplete["steps"][3]["name"]
+        with self.assertRaises(ValueError):
+            smoke.verify_report(raw, incomplete)
 
     def test_driver_verifies_each_command_and_restores_offset(self):
         machine = SerialModel()

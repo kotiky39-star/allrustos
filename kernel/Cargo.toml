@@ -17,6 +17,8 @@ wp86-scale = []
 volume-inventory = []
 # WP9.4: включаемый вариант для приёмки, обычный ABI модулей не меняется.
 wp94-module-heap = []
+# Только приёмка возврата блоков через реальный free-list WP9.4.
+wp94-heap-witness = ["wp94-module-heap"]
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
 wp87-witness = ["wp87-exact"]

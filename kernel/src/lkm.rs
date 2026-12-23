@@ -383,6 +383,8 @@ fn link_and_init(data: &[u8], slot: usize, name: String, path: &str) -> Result<M
     }
     let fail = |code: i64, detail: String| {
         // Страницы образа уже сняты (откат link_image) или снимаются здесь.
+        #[cfg(feature = "wp94-heap-witness")]
+        module_backing_before_unmap(slot, crate::memory::heap::ModuleWitnessBoundary::InitRollback);
         unmap_image(base, base + SLOT_SIZE);
         release_table(slot);
         Err(LkmError::with_detail(code, detail))
@@ -400,7 +402,7 @@ fn link_and_init(data: &[u8], slot: usize, name: String, path: &str) -> Result<M
     #[cfg(feature = "wp94-module-heap")]
     match heap_owner::hooks(&so, imports_heap.get(), imports_legacy.get()) {
         Ok(Some(hooks)) => {
-            let owned = match heap_owner::init(slot, hooks) {
+            let owned = match heap_owner::init(slot, hooks, &name) {
                 Ok(owned) => owned,
                 Err(e) if e.slot_retained => return Err(e),
                 Err(e) => return fail(e.code, e.detail),
@@ -468,6 +470,8 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
         let exit_fn = unsafe { core::mem::transmute::<usize, extern "C" fn()>(exit as usize) };
         exit_fn();
     }
+    #[cfg(feature = "wp94-heap-witness")]
+    module_backing_before_unmap(slot, crate::memory::heap::ModuleWitnessBoundary::Unload);
     let pages = unmap_image(module.so.start, module.so.end);
     let tables = release_table(slot);
     let base = slot_base(slot);
@@ -483,6 +487,14 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
         #[cfg(feature = "wp94-module-heap")]
         reclaimed_heap_bytes,
     })
+}
+
+#[cfg(feature = "wp94-heap-witness")]
+fn module_backing_before_unmap(slot: usize, boundary: crate::memory::heap::ModuleWitnessBoundary) {
+    // Записанный под HEAP снимок печатается после отпускания замка.
+    if let Some(receipt) = crate::memory::heap::module_witness_before_unmap(slot, boundary) {
+        receipt.emit();
+    }
 }
 
 /// Закрепляет модуль и возвращает адрес его экспорта `symbol`: пока закреплён
