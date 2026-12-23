@@ -202,7 +202,7 @@ fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Res
 pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
     scheduler::spawn_user_with_foreground(prepare_task(path, args, cwd, files)?, foreground)
 }
-
+#[cfg(not(feature = "wp116-boot-elf-pair"))]
 /// Boot installs a real shell first, so even an init failure leaves a
 /// known adopter for the desktop tasks it already owns.
 pub(crate) fn start_gui_init() -> Result<Pid, i64> {
@@ -627,3 +627,8 @@ pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
         vmas:VmaList::new(),libs:Vec::new(),
     },slot)
 }
+
+#[cfg(feature = "wp116-boot-elf-pair")]
+mod wp116_boot_pair;
+#[cfg(feature = "wp116-boot-elf-pair")]
+pub(crate) use wp116_boot_pair::start_gui_init;

@@ -124,6 +124,22 @@ kernel:
 		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE)),--features "$(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE))")
 	$(call check_soft_float,$(KERNEL_ELF))
 
+# Only this opt-in feature stages the byte-pinned payloads before kernel build.
+WP116_COMMA := ,
+ifneq ($(filter wp116-boot-elf-pair,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
+kernel: wp116-boot-elf-inputs
+endif
+
+.PHONY: wp116-boot-elf-inputs
+wp116-boot-elf-inputs:
+	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin init
+	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin statusd --features wp116-statusd-protocol
+	@mkdir -p build/wp116-boot-elf-pair
+	cp $(USER_DIR)/init build/wp116-boot-elf-pair/init.elf.tmp
+	cp $(USER_DIR)/statusd build/wp116-boot-elf-pair/statusd.elf.tmp
+	mv build/wp116-boot-elf-pair/init.elf.tmp build/wp116-boot-elf-pair/init.elf
+	mv build/wp116-boot-elf-pair/statusd.elf.tmp build/wp116-boot-elf-pair/statusd.elf
+
 stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
 

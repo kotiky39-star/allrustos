@@ -8,6 +8,8 @@ license.workspace = true
 [features]
 # Только для отрицательной проверки задержки вне вызова в pmsleep.
 wp87-edge-wide = []
+# Only the isolated, explicitly requested ring-3 status worker.
+wp116-statusd-protocol = ["dep:qah-status-v1"]
 
 [lib]
 test = false
@@ -45,6 +47,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../abi" }
+qah-status-v1 = { path = "services/status-v1", optional = true }
 
 [[bin]]
 name = "eventdemo"
@@ -101,5 +104,12 @@ workspace = true
 
 [[bin]]
 name = "pmsleep"
+test = false
+bench = false
+
+[[bin]]
+name = "statusd"
+path = "services/statusd.rs"
+required-features = ["wp116-statusd-protocol"]
 test = false
 bench = false

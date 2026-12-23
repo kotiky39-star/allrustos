@@ -15,6 +15,8 @@ bench = false
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
+# Build-only embedded init/statusd pairing, not service launch.
+wp116-boot-elf-pair = []
 # Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
 wp87-exact = []
 wp87-witness = ["wp87-exact"]

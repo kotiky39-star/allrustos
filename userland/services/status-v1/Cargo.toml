@@ -1,0 +1,13 @@
+[package]
+name = "qah-status-v1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "status_v1.rs"
+test = false
+bench = false
+
+[lints]
+workspace = true
