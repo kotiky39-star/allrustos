@@ -7,19 +7,8 @@ use userland::{Args, entry, println};
 
 entry!(main);
 
-fn parse(s: &str) -> Option<u64> {
-    let mut v: u64 = 0;
-    for b in s.bytes() {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        v = v.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(v)
-}
-
 fn main(args: Args) -> i32 {
-    let seconds = args.get(1).and_then(parse).unwrap_or(10);
+    let seconds = args.decimal_u64(1).unwrap_or(10);
     // В фоне диагностические строки могут вклиниться в вывод других задач.
     // Явный --quiet меняет только вывод, сохраняя длительность и вычисления.
     let quiet = args.get(2) == Some("--quiet");

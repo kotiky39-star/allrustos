@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Только для отрицательной проверки задержки вне вызова в pmsleep.
+wp87-edge-wide = []
+
 [lib]
 test = false
 bench = false
@@ -77,5 +81,25 @@ name = "slot-preview"
 test = false
 bench = false
 
+[[bin]]
+name = "boot-health"
+test = false
+bench = false
+
+[[bin]]
+name = "cert-inspect"
+test = false
+bench = false
+
+[[bin]]
+name = "assistant-preview"
+test = false
+bench = false
+
 [lints]
 workspace = true
+
+[[bin]]
+name = "pmsleep"
+test = false
+bench = false

@@ -36,10 +36,14 @@ mod nvme;
 mod panic;
 mod pipe;
 mod process;
+mod environment;
 mod rtc;
 mod scheduler;
 mod serial;
 mod shell;
+mod shell_jobs;
+mod shell_syntax;
+mod alarm;
 mod signal;
 mod smp;
 mod sysinfo;
@@ -49,6 +53,8 @@ mod syscall;
 mod time;
 mod tlb;
 mod tty;
+#[path = "console/utf8.rs"]
+mod utf8;
 mod vfs;
 mod vma;
 mod virtio;
@@ -67,6 +73,8 @@ struct BootStack([u8; BOOT_STACK_SIZE]);
 
 static BOOT_STACK: StaticCell<BootStack> = StaticCell::new(BootStack([0; BOOT_STACK_SIZE]));
 static BOOT_INFO: Once<BootInfo> = Once::new();
+#[cfg(feature = "wp163-boot-origin")]
+static BOOT_SOURCE: Once<abi::boot_source::BootSourceObservation> = Once::new();
 
 /// Копия BootInfo, переданной загрузчиком.
 pub fn boot_info() -> &'static BootInfo {
@@ -106,9 +114,43 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     // SAFETY: загрузчик передаёт физический адрес BootInfo в EfiLoaderData;
     // его таблицы страниц отображают всю физическую память в HHDM.
     let raw = unsafe { core::ptr::read((HHDM_BASE + boot_info_phys) as *const BootInfo) };
-    if raw.magic != BOOT_INFO_MAGIC {
+    let extended = cfg!(feature = "wp163-boot-origin")
+        && raw.magic == abi::boot_source::BOOT_INFO_WITH_SOURCE_MAGIC;
+    if raw.magic != BOOT_INFO_MAGIC && !extended {
         serial_println!("[cos] invalid BootInfo magic {:#x}, halting", raw.magic);
         cpu::halt_forever();
+    }
+
+    #[cfg(feature = "wp163-boot-origin")]
+    {
+        use abi::boot_source::{BOOT_SOURCE_OFFSET, BootSourceObservation, BootSourceWire};
+        let source = BOOT_SOURCE.call_once(|| {
+            if extended && !boot_info_phys.is_multiple_of(4096) {
+                return BootSourceObservation::Malformed;
+            }
+            abi::boot_source::decode_handoff(raw.magic, || {
+                let base = (HHDM_BASE + boot_info_phys) as *const u8;
+                // SAFETY: замыкание вызывается только для COSBOOT2 после
+                // проверки выравнивания выделенной страницы. ABI гарантирует
+                // размещение байтового хвоста внутри этой страницы.
+                unsafe { core::ptr::read(base.add(BOOT_SOURCE_OFFSET).cast::<BootSourceWire>()) }
+            })
+        });
+        match source {
+            BootSourceObservation::FirmwarePath(route) => serial_println!(
+                "[cos] boot-source: efi-path-observed bytes={} physical-device=unknown active-slot=unknown",
+                route.as_bytes().len(),
+            ),
+            BootSourceObservation::Legacy => serial_println!(
+                "[cos] boot-source: legacy-no-observation physical-device=unknown active-slot=unknown"
+            ),
+            BootSourceObservation::Unknown(why) => serial_println!(
+                "[cos] boot-source: unobserved {:?} physical-device=unknown active-slot=unknown", why
+            ),
+            BootSourceObservation::Malformed => serial_println!(
+                "[cos] boot-source: invalid-observation physical-device=unknown active-slot=unknown"
+            ),
+        }
     }
 
     let info = BOOT_INFO.call_once(|| raw);

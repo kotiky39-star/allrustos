@@ -19,12 +19,12 @@ use core::sync::atomic::Ordering;
 use abi::sys::errno;
 
 use crate::arch::{cpu, percpu};
-use crate::keyboard::{self, Key};
+use crate::keyboard::{self, Key, line::{ShellLine, common_prefix}};
 use crate::scheduler::{self, Pid, TaskKind};
+use crate::shell_jobs::{Jobs, StartError, State as JobState};
 use crate::{acpi, console, desktop, interrupts, memory, process, rtc, time, tty, vfs};
 
 const HISTORY_MAX: usize = 32;
-const MAX_LINE: usize = 200;
 
 /// Встроенные команды и их описание (для help и автодополнения).
 const COMMANDS: &[(&str, &str)] = &[
@@ -39,6 +39,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mkdir", "mkdir <dir...>: create directories"),
     ("cd", "cd [dir]: change directory"),
     ("pwd", "print the current directory"),
+    ("export", "export NAME=VALUE to new processes"),
+    ("unset", "remove variable from future children"),
+    ("env", "list exported variables"),
     ("hexdump", "hexdump <file> [bytes]: hex view of a file"),
     ("df", "file system usage"),
     ("sync", "flush cached writes to disk"),
@@ -52,11 +55,16 @@ const COMMANDS: &[(&str, &str)] = &[
     ("mouse", "mouse <50..400>: pointer sensitivity in percent"),
     ("theme", "theme <dark|light>: switch Orbita theme (diagnostic)"),
     ("accent", "accent <aurora|ochre|indigo|magenta>: switch Orbita accent"),
-    ("notes", "open notes window (text editor demo)"),
+    ("notes", "notes [file]: open a text editor window"),
     ("ps", "list tasks and processes"),
+    ("jobs", "list shell background jobs; jobs -c clears completed"),
     ("kill", "kill <pid...>: terminate processes"),
     ("run", "run <program> [args]: start an ELF program"),
     ("sleep", "sleep <ms>: pause the shell"),
+    #[cfg(feature="wp87-witness")]
+    ("pmsleepcheck", "pmsleepcheck <slot> <ticket>: measure SYS_SLEEP"),
+    #[cfg(feature="wp87-witness")]
+    ("idleirqcheck", "idleirqcheck <slot> <ticket>: inspect idle AP"),
     ("cpuinfo", "CPU, APIC, timer and interrupt counters"),
     ("colors", "ANSI color test"),
     ("wp86check", "verify a real pinned task on every online CPU"),
@@ -88,6 +96,7 @@ struct Shell {
     cwd: String,
     history: Vec<String>,
     capture: Option<String>,
+    jobs: Jobs,
 }
 
 macro_rules! out {
@@ -107,60 +116,11 @@ macro_rules! errln {
     ($($arg:tt)*) => { err(format_args!($($arg)*)) };
 }
 
-/// Разбивает строку на слова с учётом кавычек и экранирования.
-fn tokenize(line: &str) -> Result<Vec<String>, &'static str> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => current.push(c),
-            (None, '"' | '\'') => {
-                quote = Some(c);
-                in_token = true;
-            }
-            (None, '\\') => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                    in_token = true;
-                }
-            }
-            (None, c) if c.is_whitespace() => {
-                if in_token {
-                    tokens.push(core::mem::take(&mut current));
-                    in_token = false;
-                }
-            }
-            (None, c) => {
-                current.push(c);
-                in_token = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("unterminated quote");
-    }
-    if in_token {
-        tokens.push(current);
-    }
-    Ok(tokens)
-}
-
 fn parse_number(s: &str) -> Option<u64> {
     if let Some(hex) = s.strip_prefix("0x") {
         u64::from_str_radix(hex, 16).ok()
     } else {
         s.parse().ok()
-    }
-}
-
-/// Выводит курсор на `n` позиций влево (CSI 0 D означало бы 1 — не шлём).
-fn cursor_left(n: usize) {
-    if n > 0 {
-        crate::print!("\x1b[{}D", n);
     }
 }
 
@@ -272,7 +232,7 @@ extern "C" fn bench_ticket_thread(_arg: u64) {
 
 impl Shell {
     fn new() -> Self {
-        Shell { cwd: String::from("/"), history: Vec::new(), capture: None }
+        Shell { cwd: String::from("/"), history: Vec::new(), capture: None, jobs: Jobs::new() }
     }
 
     /// Вывод команды: в консоль или в буфер перенаправления.
@@ -298,105 +258,42 @@ impl Shell {
     // Редактор строки.
     // ------------------------------------------------------------------
 
-    fn replace_line(buf: &mut Vec<u8>, cursor: &mut usize, new: &[u8]) {
-        cursor_left(*cursor);
-        crate::print!("\x1b[K");
-        console::write_bytes(new);
-        buf.clear();
-        buf.extend_from_slice(new);
-        *cursor = buf.len();
-    }
-
     /// Читает строку; None — ввод отменён Ctrl+C.
     fn read_line(&mut self) -> Option<String> {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut cursor = 0usize;
+        let mut line = ShellLine::default();
         let mut hist = self.history.len();
-        let mut draft: Vec<u8> = Vec::new();
+        let mut draft = String::new();
         loop {
-            let event = keyboard::read_key();
-            match event.key {
+            match keyboard::read_key().key {
                 Key::Enter => {
                     crate::print!("\n");
                     break;
                 }
-                Key::Char(3) => {
+                Key::Char('\x03') => {
                     crate::print!("^C\n");
                     return None;
                 }
-                Key::Char(12) => {
+                Key::Char('\x0c') => {
                     console::clear();
                     self.prompt();
-                    console::write_bytes(&buf);
-                    cursor_left(buf.len() - cursor);
-                }
-                Key::Char(1) | Key::Home => {
-                    cursor_left(cursor);
-                    cursor = 0;
-                }
-                Key::Char(5) | Key::End => {
-                    if buf.len() > cursor {
-                        crate::print!("\x1b[{}C", buf.len() - cursor);
-                    }
-                    cursor = buf.len();
-                }
-                Key::Char(0x15) => {
-                    let tail = buf.split_off(cursor);
-                    cursor_left(cursor);
-                    crate::print!("\x1b[K");
-                    console::write_bytes(&tail);
-                    cursor_left(tail.len());
-                    buf = tail;
-                    cursor = 0;
-                }
-                Key::Char(c) if (0x20..0x7F).contains(&c) => {
-                    if buf.len() < MAX_LINE {
-                        buf.insert(cursor, c);
-                        console::write_bytes(&buf[cursor..]);
-                        cursor += 1;
-                        cursor_left(buf.len() - cursor);
-                    }
-                }
-                Key::Backspace if cursor > 0 => {
-                    cursor -= 1;
-                    buf.remove(cursor);
-                    crate::print!("\x08");
-                    console::write_bytes(&buf[cursor..]);
-                    crate::print!(" ");
-                    cursor_left(buf.len() - cursor + 1);
-                }
-                Key::Delete if cursor < buf.len() => {
-                    buf.remove(cursor);
-                    console::write_bytes(&buf[cursor..]);
-                    crate::print!(" ");
-                    cursor_left(buf.len() - cursor + 1);
-                }
-                Key::Left if cursor > 0 => {
-                    cursor -= 1;
-                    crate::print!("\x1b[D");
-                }
-                Key::Right if cursor < buf.len() => {
-                    cursor += 1;
-                    crate::print!("\x1b[C");
+                    line.redraw(console::print_fmt);
                 }
                 Key::Up if hist > 0 => {
                     if hist == self.history.len() {
-                        draft = buf.clone();
+                        draft = String::from(line.text());
                     }
                     hist -= 1;
-                    let line = self.history[hist].clone();
-                    Self::replace_line(&mut buf, &mut cursor, line.as_bytes());
+                    line.replace(&self.history[hist], console::print_fmt);
                 }
                 Key::Down if hist < self.history.len() => {
                     hist += 1;
-                    let line = if hist == self.history.len() { draft.clone() } else { self.history[hist].clone().into_bytes() };
-                    Self::replace_line(&mut buf, &mut cursor, &line);
+                    line.replace(self.history.get(hist).unwrap_or(&draft), console::print_fmt);
                 }
-                Key::Tab => self.complete(&mut buf, &mut cursor),
-                _ => {}
+                Key::Tab => self.complete(&mut line),
+                key => line.edit(key, console::print_fmt),
             }
         }
-        let line = String::from_utf8(buf).ok()?;
+        let line = line.finish();
         let trimmed = line.trim();
         if !trimmed.is_empty() && self.history.last().map(|s| s.as_str()) != Some(trimmed) {
             if self.history.len() == HISTORY_MAX {
@@ -408,14 +305,15 @@ impl Shell {
     }
 
     /// Автодополнение слова под курсором.
-    fn complete(&mut self, buf: &mut Vec<u8>, cursor: &mut usize) {
-        let start = buf[..*cursor].iter().rposition(|&b| b == b' ').map(|p| p + 1).unwrap_or(0);
-        let word = String::from_utf8_lossy(&buf[start..*cursor]).into_owned();
-        let first_word = !buf[..start].iter().any(|&b| b != b' ');
+    fn complete(&mut self, line: &mut ShellLine) {
+        let prefix = line.before();
+        let start = prefix.rfind(' ').map_or(0, |p| p + 1);
+        let word = &prefix[start..];
+        let first_word = prefix[..start].trim().is_empty();
         let mut candidates: Vec<String> = Vec::new();
         let (dir_part, name_part) = match word.rfind('/') {
             Some(p) => (String::from(&word[..=p]), String::from(&word[p + 1..])),
-            None => (String::new(), word.clone()),
+            None => (String::new(), String::from(word)),
         };
         if first_word && dir_part.is_empty() {
             for (name, _) in COMMANDS {
@@ -443,22 +341,15 @@ impl Shell {
         if candidates.is_empty() {
             return;
         }
-        let mut common = candidates[0].clone();
-        for c in &candidates[1..] {
-            let len = common.bytes().zip(c.bytes()).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
-            common.truncate(len);
+        let mut common = candidates[0].as_str();
+        for candidate in &candidates[1..] {
+            common = common_prefix(common, candidate);
         }
         if candidates.len() > 1 {
-            common = String::from(common.trim_end_matches([' ', '/']));
+            common = common.trim_end_matches([' ', '/']);
         }
         if common.len() > name_part.len() {
-            let suffix = &common.as_bytes()[name_part.len()..];
-            for (i, &b) in suffix.iter().enumerate() {
-                buf.insert(*cursor + i, b);
-            }
-            console::write_bytes(&buf[*cursor..]);
-            *cursor += suffix.len();
-            cursor_left(buf.len() - *cursor);
+            line.insert(&common[name_part.len()..], console::print_fmt);
         } else if candidates.len() > 1 {
             crate::print!("\n");
             for c in &candidates {
@@ -466,8 +357,7 @@ impl Shell {
             }
             crate::print!("\n");
             self.prompt();
-            console::write_bytes(buf);
-            cursor_left(buf.len() - *cursor);
+            line.redraw(console::print_fmt);
         }
     }
 
@@ -477,56 +367,47 @@ impl Shell {
 
     fn reap_background(&mut self) {
         while let Some((pid, code)) = process::try_wait() {
+            self.jobs.reaped(pid, code);
             crate::println!("\x1b[2m[{}] done, exit code {}\x1b[0m", pid, code);
         }
     }
 
     fn execute(&mut self, line: &str) {
-        let mut tokens = match tokenize(line) {
-            Ok(t) => t,
+        use crate::shell_syntax::Command;
+        // Hold one immutable environment snapshot, never the scheduler lock,
+        // while expanding both standalone commands and every pipeline stage.
+        let env = scheduler::with_current(|task| task.env.clone());
+        let (tokens, redirect, background) = match crate::shell_syntax::parse(line, &env) {
+            Ok(Command::Empty) => return,
+            Ok(Command::Pipeline(stages)) => return self.run_pipeline(stages),
+            Ok(Command::Simple { argv, redirect, background }) => (argv, redirect, background),
             Err(e) => return errln!("shell: {}", e),
         };
-        if tokens.is_empty() {
+        let cmd = tokens[0].as_str();
+        let args: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+        if cmd == "run" {
+            if redirect.is_some() {
+                return errln!("shell: output redirection works for built-in commands only");
+            }
+            match args.split_first() {
+                Some((prog, rest)) => self.run_program(prog, rest, background),
+                None => errln!("usage: run <program> [args]"),
+            }
             return;
         }
-        let mut background = false;
-        if tokens.last().map(|t| t.as_str()) == Some("&") {
-            tokens.pop();
-            background = true;
-        } else if let Some(last) = tokens.last_mut()
-            && last.len() > 1
-            && last.ends_with('&')
-        {
-            last.pop();
-            background = true;
-        }
-        let mut redirect: Option<(String, bool)> = None;
-        if let Some(pos) = tokens.iter().position(|t| t == ">" || t == ">>") {
-            let Some(file) = tokens.get(pos + 1).cloned() else {
-                return errln!("shell: missing file name after {}", tokens[pos]);
-            };
-            redirect = Some((file, tokens[pos] == ">>"));
-            tokens.truncate(pos);
-        }
-        if tokens.is_empty() {
-            return;
-        }
-        let cmd = tokens[0].clone();
-        let args: Vec<&str> = tokens[1..].iter().map(|s| s.as_str()).collect();
         if redirect.is_some() {
             self.capture = Some(String::new());
         }
-        let builtin = self.builtin(&cmd, &args);
+        let builtin = self.builtin(cmd, &args);
         let captured = self.capture.take();
-        if let (Some((file, append)), Some(text)) = (redirect, captured) {
+        if let (Some(output), Some(text)) = (redirect, captured) {
             if !builtin {
                 errln!("shell: output redirection works for built-in commands only");
-            } else if let Err(e) = vfs::write_file(&self.cwd, &file, text.as_bytes(), append) {
-                errln!("shell: {}: {}", file, errno::describe(e));
+            } else if let Err(e) = vfs::write_file(&self.cwd, &output.filename, text.as_bytes(), output.append) {
+                errln!("shell: {}: {}", output.filename, errno::describe(e));
             }
-        }
-        if !builtin {
-            self.run_program(&cmd, &args, background);
+        } else if !builtin {
+            self.run_program(cmd, &args, background);
         }
     }
 
@@ -540,10 +421,69 @@ impl Shell {
         candidates.into_iter().find(|p| vfs::stat("/", p).is_ok_and(|e| !e.is_dir()))
     }
 
+    fn run_pipeline(&mut self, stages: Vec<Vec<String>>) {
+        // Resolve every stage before any stage may start. Pipeline commands are ring-3
+        // executables; an ordinary standalone ls still uses the existing builtin.
+        let mut commands = Vec::with_capacity(stages.len());
+        for mut args in stages {
+            let Some(path) = self.find_program(&args[0]) else {
+                return errln!("{}: executable not found for pipeline", args[0]);
+            };
+            args[0] = process::program_name(&path);
+            commands.push((path, args));
+        }
+        let mut output = None;
+        let mut pids = Vec::with_capacity(commands.len());
+        tty::flush();
+        // Start consumers first. Each endpoint moves straight into its owner's
+        // descriptor table: the shell never retains a spare writer that hides EOF.
+        for (index, (path, args)) in commands.into_iter().enumerate().rev() {
+            let mut files = vfs::FileTable::new_std();
+            if let Some(end) = output.take() {
+                files.set(1, vfs::Handle::Pipe(end)).expect("stdout slot");
+            }
+            if index != 0 {
+                let (read, write) = crate::pipe::create();
+                files.set(0, vfs::Handle::Pipe(read)).expect("stdin slot");
+                output = Some(write);
+            }
+            match process::spawn_with_files(&path, &args, &self.cwd, files, index == 0) {
+                Ok(pid) => pids.push(pid),
+                Err(e) => {
+                    drop(output);
+                    for &pid in &pids {
+                        let _ = process::kill(pid);
+                    }
+                    for pid in pids {
+                        let _ = process::wait(Some(pid));
+                    }
+                    return errln!("{}: {}", args[0], errno::describe(e));
+                }
+            }
+        }
+        for pid in pids.into_iter().rev() {
+            match process::wait(Some(pid)) {
+                Ok((_, 0)) | Ok((_, abi::sys::EXIT_INTERRUPTED)) => {}
+                Ok((_, code)) => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
+                Err(e) => errln!("wait: {}", errno::describe(e)),
+            }
+        }
+        scheduler::set_foreground(0);
+    }
+
     fn run_program(&mut self, name: &str, args: &[&str], background: bool) {
         let Some(path) = self.find_program(name) else {
             return errln!("{}: command not found (try 'help' or 'ls /bin')", name);
         };
+        if background {
+            // Children may exit while read_line waits at the prompt.
+            self.reap_background();
+            match self.jobs.reserve_start() {
+                Ok(()) => {}
+                Err(StartError::Limit) => return errln!("jobs: background job limit or ID limit reached"),
+                Err(StartError::NoMemory) => return errln!("jobs: cannot reserve a background job"),
+            }
+        }
         let mut argv = vec![process::program_name(&path)];
         argv.extend(args.iter().map(|a| String::from(*a)));
         let pid = match process::spawn(&path, &argv, &self.cwd) {
@@ -552,6 +492,7 @@ impl Shell {
         };
         if background {
             crate::println!("[{}] {} started in background", pid, argv[0]);
+            self.jobs.started(pid, argv.remove(0));
             return;
         }
         tty::flush();
@@ -562,6 +503,18 @@ impl Shell {
             Ok((_, 0)) | Ok((_, abi::sys::EXIT_INTERRUPTED)) => {}
             Ok((_, code)) => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
             Err(e) => errln!("wait: {}", errno::describe(e)),
+        }
+    }
+
+    fn change_env(&self, name: &str, value: Option<&str>) {
+        let current = scheduler::with_current(|task| task.env.clone());
+        match crate::environment::updated(current, name, value) {
+            Ok(next) => {
+                // Release the prior snapshot outside SCHED.
+                let old = scheduler::with_current(|task| core::mem::replace(&mut task.env, next));
+                drop(old);
+            }
+            Err(e) => errln!("environment: {}", errno::describe(e)),
         }
     }
 
@@ -578,6 +531,25 @@ impl Shell {
             "mkdir" => self.for_each_path("mkdir", args, vfs::mkdir),
             "cd" => self.cmd_cd(args),
             "pwd" => outln!(self, "{}", self.cwd.clone()),
+            "export" => match args {
+                [assignment] => match assignment.split_once('=') {
+                    Some((name, value)) => self.change_env(name, Some(value)),
+                    None => errln!("usage: export NAME=VALUE"),
+                },
+                _ => errln!("usage: export NAME=VALUE"),
+            },
+            "unset" => match args {
+                [name] => self.change_env(name, None),
+                _ => errln!("usage: unset NAME"),
+            },
+            "env" => {
+                if !args.is_empty() { errln!("usage: env"); }
+                else if let Some(vars) = scheduler::with_current(|task| task.env.clone()) {
+                    for (name, value) in vars.iter() {
+                        outln!(self, "{}={}", name, value);
+                    }
+                }
+            },
             "hexdump" | "xxd" => self.cmd_hexdump(args),
             "df" => self.cmd_df(),
             "sync" => self.cmd_sync(),
@@ -589,26 +561,30 @@ impl Shell {
                 outln!(self, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} (RTC)", t.year, t.month, t.day, t.hour, t.minute, t.second);
             }
             "meminfo" | "free" => self.cmd_meminfo(),
-            "notes" => self.cmd_notes(),
+            "notes" => self.cmd_notes(args),
             "sysinfo" => self.cmd_sysinfo(),
             "screenshot" => self.cmd_screenshot(args),
             "mouse" => self.cmd_mouse(args),
             "theme" => self.cmd_theme(args),
             "accent" => self.cmd_accent(args),
             "ps" => self.cmd_ps(),
+            "jobs" => self.cmd_jobs(args),
             "kill" => self.cmd_kill(args),
-            "run" => match args.split_first() {
-                Some((prog, rest)) => {
-                    let background = rest.last() == Some(&"&");
-                    let rest = if background { &rest[..rest.len() - 1] } else { rest };
-                    self.run_program(prog, rest, background);
-                }
-                None => errln!("usage: run <program> [args]"),
-            },
             "sleep" => match args.first().and_then(|a| parse_number(a)) {
                 Some(ms) => time::sleep_ms(ms),
                 None => errln!("usage: sleep <milliseconds>"),
             },
+            #[cfg(feature="wp87-witness")]
+            "pmsleepcheck"|"idleirqcheck" => {
+                let result = match args {
+                    [slot,ticket] => match (slot.parse::<u32>(),ticket.parse::<u32>()) {
+                        (Ok(s), Ok(t)) => crate::time::audit::run(s,t,cmd=="idleirqcheck"),
+                        _ => Err("invalid argument"),
+                    },
+                    _ => Err("expected slot and ticket"),
+                };
+                if let Err(why)=result {crate::serial_println!("wp87: UNOBSERVED {}",why);}
+            }
             "cpuinfo" => self.cmd_cpuinfo(),
             "colors" => self.cmd_colors(),
             "wp86check" => self.cmd_wp86check(args),
@@ -675,8 +651,9 @@ impl Shell {
             .unwrap_or_default();
         outln!(self, "{}Programs in /bin (ring 3):{} {}", bold, reset, programs.join(" "));
         outln!(self, "Run a program by name; append '&' to run it in the background.");
-        outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+L clears.");
+        outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+L clears. Alt+Shift: EN/RU.");
         outln!(self, "Redirect built-in output with '> file' or '>> file'.");
+        outln!(self, "Use $NAME for an exported value. Single quotes and backslash preserve literals.");
     }
 
     fn cmd_ls(&mut self, args: &[&str]) {
@@ -857,10 +834,11 @@ impl Shell {
         }
     }
 
-    /// WP6.1: сброс отложенных записей кэша данных на диск.
+    /// Явный барьер записи на устройстве после сброса кэша FAT.
     fn cmd_sync(&mut self) {
         match vfs::sync() {
-            Ok(()) => outln!(self, "sync: done"),
+            Ok(()) => outln!(self, "sync: done (device flush)"),
+            Err(errno::ENOSYS) => errln!("sync: device flush unsupported; durability unconfirmed"),
             Err(e) => errln!("sync: {}", errno::describe(e)),
         }
     }
@@ -897,8 +875,11 @@ impl Shell {
     }
 
     /// C3c: открыть окно notes (записная книжка, принимает ввод с клавиатуры).
-    fn cmd_notes(&mut self) {
-        self.run_program("notes", &[], true);
+    fn cmd_notes(&mut self, args: &[&str]) {
+        if args.len() > 1 {
+            return errln!("usage: notes [file]");
+        }
+        self.run_program("notes", args, true);
     }
 
     /// C3a: снимок системы в отдельном окне (read-only, без своей задачи).
@@ -1082,6 +1063,32 @@ impl Shell {
         }
     }
 
+    fn cmd_jobs(&mut self, args: &[&str]) {
+        if !matches!(args, [] | ["-c"]) {
+            return errln!("usage: jobs [-c]");
+        }
+        self.reap_background();
+        if args == ["-c"] {
+            let removed = self.jobs.clear_completed();
+            outln!(self, "jobs: cleared {} completed", removed);
+            return;
+        }
+        if self.jobs.rows().is_empty() {
+            outln!(self, "jobs: no background jobs");
+            return;
+        }
+        // Format without subscribing to scheduler state and before borrowing
+        // the shell emitter (which can collect a redirected listing).
+        let mut listing = String::new();
+        for job in self.jobs.rows() {
+            let _ = match job.state {
+                JobState::Running => writeln!(listing, "%{} pid={} running {}", job.id, job.pid, job.name),
+                JobState::Done(code) => writeln!(listing, "%{} pid={} done({}) {}", job.id, job.pid, code, job.name),
+            };
+        }
+        out!(self, "{}", listing);
+    }
+
     fn cmd_ps(&mut self) {
         let ticks = time::ticks().max(1);
         let tasks = scheduler::snapshot();
@@ -1141,15 +1148,20 @@ impl Shell {
             let ids: Vec<String> = a.cpus.as_slice().iter().map(|id| alloc::format!("{}", id)).collect();
             outln!(self, "MADT APIC IDs: {}{}", ids.join(", "), if a.cpus.truncated { " (truncated)" } else { "" });
         }
-        outln!(
-            self,
-            "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
-            interrupts::apic::id(),
-            cpus,
-            crate::smp::online_cpus(),
-            interrupts::timer_source(),
-            time::HZ
-        );
+        if time::tickless() {
+            outln!(self, "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: TSC-deadline, tickless",
+                    interrupts::apic::id(), cpus, crate::smp::online_cpus());
+        } else {
+            outln!(
+                self,
+                "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
+                interrupts::apic::id(),
+                cpus,
+                crate::smp::online_cpus(),
+                interrupts::timer_source(),
+                time::HZ
+            );
+        }
         let pc = percpu::current();
         outln!(
             self,

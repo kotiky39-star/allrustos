@@ -15,6 +15,8 @@
 mod con;
 mod efi;
 mod paging;
+#[cfg(feature = "wp163-boot-origin")]
+mod source_probe;
 
 use core::convert::Infallible;
 use core::ffi::c_void;
@@ -127,7 +129,13 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     );
 
     // Чтение и загрузка ядра.
+    #[cfg(feature = "wp163-boot-origin")]
+    let source_before = source_probe::capture(bs, image, device);
     let (file_ptr, file_size) = read_file(bs, image, device, KERNEL_PATH)?;
+    #[cfg(feature = "wp163-boot-origin")]
+    let boot_source = abi::boot_source::BootSourceWire::observed_read(
+        source_before, source_probe::capture(bs, image, device),
+    );
     // SAFETY: буфер выделен AllocatePool и заполнен ровно `file_size` байтами.
     let file = unsafe { core::slice::from_raw_parts(file_ptr, file_size) };
     let kernel = load_kernel(bs, file)?;
@@ -229,10 +237,18 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         efi_system_table: st as u64,
         loader_pml4: tables.pml4(),
     };
-    // SAFETY: страница BootInfo выделена выше (4 КиБ >= size_of::<BootInfo>()),
-    // тождественно отображена и принадлежит нам (EfiLoaderData).
+    #[cfg(not(feature = "wp163-boot-origin"))]
+    // SAFETY: исходная страница BootInfo выделена выше, тождественно отображена
+    // и принадлежит нам (EfiLoaderData). Выключенный вариант сохраняет COSBOOT1.
     unsafe {
         core::ptr::write(boot_info_phys as *mut BootInfo, boot_info);
+    }
+    #[cfg(feature = "wp163-boot-origin")]
+    // SAFETY: та же выделенная и тождественно отображённая страница вмещает
+    // BootInfoWithSource (проверено ABI); указателей UEFI в расширении нет.
+    unsafe {
+        let packet = abi::boot_source::BootInfoWithSource::new(boot_info, boot_source);
+        core::ptr::write(boot_info_phys as *mut abi::boot_source::BootInfoWithSource, packet);
     }
     // SAFETY: таблицы отображают текущий код (identity), ядро и HHDM; точка входа
     // проверена в `load_kernel`; BootInfo заполнена.
