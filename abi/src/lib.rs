@@ -21,5 +21,3 @@ pub mod ordinary_stop;
 pub mod terminal_stop;
 pub mod stop_wait;
 pub mod ap_admission;
-
-pub mod pm_sleep_plan;

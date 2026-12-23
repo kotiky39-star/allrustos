@@ -123,9 +123,6 @@ class Machine:
         netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
         net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
                     if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
-        # Отдельной консоли WP8.7 не нужны виртуальная сеть и порты хоста.
-        if netdev is None:
-            net_args = ["-nic", "none"]
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
                "-cpu", "qemu64,+smep,+smap"] + shlex.split(args.firmware) + disk_args + net_args + [
             "-no-reboot", "-display", "none",
@@ -306,24 +303,8 @@ def main():
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
-    ap.add_argument("--wp94-module-heap", action="store_true",
-                    help="обязательные проверки модулей WP9.4 в образе wp94-module-heap")
-    ap.add_argument("--wp94-heap-witness", action="store_true",
-                    help="требовать наблюдение реального свободного диапазона WP9.4 до снятия образа")
     args = ap.parse_args()
-    if args.wp94_heap_witness and not args.wp94_module_heap:
-        ap.error("--wp94-heap-witness требует --wp94-module-heap")
-    if args.wp94_module_heap and args.only and "lkm" not in {part.strip() for part in args.only.split(",")}:
-        ap.error("--wp94-module-heap требует полный набор либо lkm в --only")
     n = args.smp
-    if args.wp94_module_heap and not args.only:
-        if not args.wp94_heap_witness:
-            ap.error("полный WP9.4 требует --wp94-heap-witness")
-        if n not in (2, 4) or args.volume_inventory or any(os.getenv(key) for key in
-                ("QAH_WP86_WORK_SEED", "QAH_WP86_OBSERVE_POWEROFF", "QAH_WP87_MATRIX")):
-            ap.error("полный WP9.4: только SMP2/SMP4 без дополнительных экспериментальных профилей")
-        if not args.keep_log.endswith(".log") or args.keep_log.count(".log") != 1:
-            ap.error("полный WP9.4 требует однозначное окончание пути COM1 .log")
     if n < 2:
         ap.error("SMP tests require at least two CPUs")
     wp86_seed = None
@@ -778,19 +759,6 @@ def main():
                                total=0, passed=0, failed=0, failures=0, skipped=0, steps=[]), report, indent=2)
             sys.exit(f"BLOCKED: {reason}")
 
-    # WP8.7 дополняет только запрошенную полную матрицу. Обычный прогон без
-    # переменной окружения сохраняет исходные фазы и исходные критерии.
-    wp87 = None
-    if config := os.getenv("QAH_WP87_MATRIX"):
-        from wp87_regression import before_smoke
-        wp87 = before_smoke(args, config)
-
-    wp94 = None
-    wp94_attempted = False
-    wp94_evidence = None
-    wp94_raw = None
-    if args.wp94_module_heap:
-        import wp94_module_smoke as wp94
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir)
     try:
@@ -856,11 +824,6 @@ def main():
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
-            # Штатный набор LKM проверяется первым, его последний отклонённый
-            # insmod должен завершиться. Флаг WP9.4 добавляет, но не заменяет тесты.
-            if wp94 is not None and name == "insmod non-module" and ok:
-                wp94_attempted = True
-                wp94.check_guest(machine, record, require_backing=args.wp94_heap_witness)
             if name == "boot to shell prompt" and not ok:
                 break
         if should_run("ctrl-c"):
@@ -1006,27 +969,10 @@ def main():
         machine.stop()
         try:
             with open(machine.log_path, "rb") as src, open(args.keep_log, "wb") as dst:
-                raw = src.read()
-                dst.write(raw)
-            if wp94 is not None:
-                with open(args.keep_log, "rb") as saved:
-                    wp94_raw = saved.read()
-                if wp94_raw != raw:
-                    wp94_raw = None
+                dst.write(src.read())
             print(f"serial log: {args.keep_log}")
         except OSError:
             pass
-    if wp94 is not None:
-        if not wp94_attempted:
-            wp94.unavailable(record, "штатный этап LKM не доведён до проверки WP9.4")
-        try:
-            if wp94_raw is None:
-                raise ValueError("байты основного журнала COM1 не сохранены")
-            wp94_evidence = wp94.verify_serial(wp94_raw, require_backing=args.wp94_heap_witness)
-        except ValueError as error:
-            record(wp94.REPLAY, False, "lkm", str(error))
-        else:
-            record(wp94.REPLAY, True, "lkm", "строки команд и ответов подтверждены по сохранённому COM1")
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
 
@@ -1279,23 +1225,6 @@ def main():
     if should_run("virtio-net"):
         virtio_net_phase()
 
-    if wp87 is not None:
-        from wp87_regression import after_smoke
-        try:
-            after_smoke(wp87, record)
-        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
-            record("WP8.7 evidence incomplete", False, "smp", str(error))
-
-    wp94_profile = None
-    if wp94 is not None and not args.only:
-        from wp94_full_archive import prove, read_phases
-        try:
-            if wp94_raw is None or wp94_evidence is None:
-                raise ValueError("нет сверенного основного COM1 WP9.4")
-            labels = [wp94.label(step) for step in wp94.STEPS]
-            wp94_profile = prove(n, results, wp94_raw, read_phases(args.keep_log), labels, wp94.REPLAY)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            record("WP9.4: full archive incomplete", False, "lkm", str(error))
     failures = sum(r["status"] == "FAIL" for r in results)
     print("RESULT:", "OK" if failures == 0 else f"{failures} failure(s)")
     report_path = args.report
@@ -1310,10 +1239,6 @@ def main():
         "skipped": sum(1 for r in results if r["status"] == "SKIP"),
         "steps": results,
     }
-    if wp94 is not None:
-        summary["wp94_module_heap"] = wp94_evidence
-        if not args.only:
-            summary["wp94_full_profile"] = wp94_profile
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"test report: {report_path}")

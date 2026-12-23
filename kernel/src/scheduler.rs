@@ -153,20 +153,7 @@ pub struct Task {
     /// WP5.8: лимит пользовательских страниц (0 — без лимита).
     pub mem_limit: usize,
     slice: u32,
-    native_wake: NativeWake,
-    #[cfg(feature="wp87-exact")]
-    sleep_tsc: u64,
-    #[cfg(feature="wp87-exact")]
-    run: deadline::policy::Run,
 }
-
-mod sleep_wake;
-#[cfg(feature="wp87-exact")]
-mod deadline;
-#[cfg(feature="wp87-exact")]
-pub(crate) use deadline::{on_deadline,sleep_precise,may_halt};
-pub(crate) use sleep_wake::Outcome as SleepOutcome;
-use sleep_wake::Wake as NativeWake;
 
 /// Снимок задачи для `ps`.
 #[derive(Clone, Debug)]
@@ -309,17 +296,7 @@ pub fn set_affinity(pid: Pid, mask: CpuSet) -> Result<CpuSet, i64> {
             // Спящая задача ещё не в очереди; следующее пробуждение должно
             // поставить её сразу на допустимый CPU, не на прежний.
             TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
-            | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..) => {
-                task.home_cpu = new;
-                #[cfg(feature="wp87-exact")]
-                if crate::time::precise::active()
-                    && (task.alarm.deadline().is_some()
-                        || matches!(task.state, TaskState::Sleeping(_) | TaskState::BlockedOnUntil(..)))
-                {
-                    crate::smp::reschedule_cpu(old);
-                    crate::smp::reschedule_cpu(new);
-                }
-            }
+            | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..) => task.home_cpu = new,
             // Выполняющуюся задачу переносим после освобождения её стека.
             TaskState::Running | TaskState::Zombie(_) => {}
         }
@@ -508,11 +485,6 @@ pub fn init() {
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
-        native_wake: NativeWake::Off,
-        #[cfg(feature="wp87-exact")]
-        sleep_tsc: 0,
-        #[cfg(feature="wp87-exact")]
-        run: deadline::policy::Run::default(),
     };
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
@@ -520,8 +492,6 @@ pub fn init() {
         idle_count: 1, foreground: 0 });
     percpu::current().current_pid.store(IDLE_PID, Ordering::Relaxed);
     percpu::current().idle_pid.store(IDLE_PID, Ordering::Relaxed);
-    #[cfg(feature="wp87-exact")]
-    crate::time::precise::before_tasks();
 }
 
 /// WP1.1f-d: создаёт idle-задачу для AP `id` (у каждого CPU своя).
@@ -566,11 +536,6 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
-        native_wake: NativeWake::Off,
-        #[cfg(feature="wp87-exact")]
-        sleep_tsc: 0,
-        #[cfg(feature="wp87-exact")]
-        run: deadline::policy::Run::default(),
     };
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
@@ -590,7 +555,7 @@ pub fn is_running() -> bool {
     SCHED.lock().is_some()
 }
 
-fn insert_task(mut task: Task, foreground: bool, _measure: bool) -> Result<Pid, i64> {
+fn insert_task(mut task: Task, foreground: bool) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
     if sched.tasks.len() - sched.idle_count >= MAX_NONIDLE_TASKS {
@@ -604,8 +569,6 @@ fn insert_task(mut task: Task, foreground: bool, _measure: bool) -> Result<Pid, 
     let home = task.home_cpu;
     let affinity = task.affinity;
     if home as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
-    #[cfg(feature="wp87-witness")]
-    if _measure && !crate::time::audit::bind(pid,home) {return Err(EINVAL);}
     sched.tasks.insert(pid, Box::new(task));
     if foreground {
         sched.foreground = pid;
@@ -625,10 +588,6 @@ fn insert_task(mut task: Task, foreground: bool, _measure: bool) -> Result<Pid, 
 /// Создаёт задачу ядра, выполняющую `entry(arg)`. Стартует на текущем CPU,
 /// но WP8.2 допускает миграцию балансировщиком (affinity = все онлайн CPU).
 pub fn spawn_kernel(name: &str, entry: extern "C" fn(u64), arg: u64) -> Result<Pid, i64> {
-    #[cfg(feature="wp87-exact")]
-    if crate::time::precise::fenced() {
-        return spawn_kernel_on(0,CpuSet::BSP,name,entry,arg);
-    }
     spawn_kernel_on(percpu::current().cpu_id, online_mask(), name, entry, arg)
 }
 
@@ -676,12 +635,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
-        native_wake: NativeWake::Off,
-        #[cfg(feature="wp87-exact")]
-        sleep_tsc: 0,
-        #[cfg(feature="wp87-exact")]
-        run: deadline::policy::Run::default(),
-    }, false, false)
+    }, false)
 }
 
 /// Параметры нового пользовательского процесса.
@@ -707,16 +661,6 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
 /// When opening the terminal for a pipeline's first task, publish the
 /// foreground PID before the ready task can reach ring 3 on another CPU.
 pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Result<Pid, i64> {
-    spawn_user_inner(spec, foreground, None)
-}
-
-#[cfg(feature="wp87-witness")]
-pub(crate) fn spawn_pinned_measurement(spec: UserTaskSpec,slot:u32)->Result<Pid,i64>{
-    if !online_mask().contains(slot){return Err(EINVAL);}
-    spawn_user_inner(spec, false, Some(slot))
-}
-
-fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, pin: Option<u32>) -> Result<Pid, i64> {
     let stack = KernelStack::new().ok_or(ENOMEM)?;
     let top = stack.top();
     let frame_addr = top - size_of::<TrapFrame>() as u64;
@@ -729,8 +673,8 @@ fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, pin: Option<u32>) -> R
         name: spec.name,
         kind: TaskKind::User,
         state: TaskState::Ready,
-        home_cpu: pin.unwrap_or_else(||percpu::current().cpu_id),
-        affinity: if let Some(slot)=pin {slot_bit(slot).ok_or(EINVAL)?} else {online_mask()},
+        home_cpu: percpu::current().cpu_id,
+        affinity: online_mask(),
         exited: false,
         is_idle: false,
         context: Arc::new(AtomicU64::new(context)),
@@ -756,20 +700,13 @@ fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, pin: Option<u32>) -> R
         rss_peak: 0,
         mem_limit: DEFAULT_MEM_LIMIT_PAGES,
         slice: TIME_SLICE,
-        native_wake: NativeWake::Off,
-        #[cfg(feature="wp87-exact")]
-        sleep_tsc: 0,
-        #[cfg(feature="wp87-exact")]
-        run: deadline::policy::Run::default(),
-    }, foreground, pin.is_some())
+    }, foreground)
 }
 
 /// Пустой AP не ждёт в общей очереди ради попытки забрать чужую задачу.
 /// Смена контекста, обработка выхода и локальная очередь требуют обычного
 /// захвата. При занятом SCHED запрос сохраняется до следующего тика или IPI.
 fn lock_for_schedule(cpu: usize, idle: bool) -> Option<SpinLockGuard<'static, Option<Scheduler>>> {
-    #[cfg(feature="wp87-exact")]
-    if crate::time::precise::active() {return Some(SCHED.lock());}
     if cpu != 0 && idle && PENDING_EXIT[cpu].load(Ordering::Relaxed) == 0 && ready::len(cpu) == 0 {
         SCHED.try_lock()
     } else {
@@ -779,16 +716,12 @@ fn lock_for_schedule(cpu: usize, idle: bool) -> Option<SpinLockGuard<'static, Op
 
 /// Выбирает следующую задачу и переключается на неё.
 pub fn schedule() {
-    #[cfg(feature="wp87-exact")]
-    if crate::time::precise::fenced(){return;}
     let irq = cpu::irq_save();
     crate::tlb::sync();
     let pc = percpu::current();
     let cpu_id = pc.cpu_id as usize;
     let idle = pc.current_pid.load(Ordering::Relaxed) == pc.idle_pid.load(Ordering::Relaxed);
     let mut wake_parent: Option<Pid> = None;
-    #[cfg(feature="wp87-exact")]
-    let mut program = None;
     let switch = {
         let Some(mut guard) = lock_for_schedule(cpu_id, idle) else {
             cpu::irq_restore(irq);
@@ -820,7 +753,7 @@ pub fn schedule() {
                     ready::with_queue(t.home_cpu as usize, |q| q.retain(|&p| p != prev_pid));
                 }
                 let next_pid = sched.pick_next(cpu_id);
-                let change = if next_pid == prev_pid {
+                if next_pid == prev_pid {
                     if let Some(task) = sched.tasks.get_mut(&prev_pid) {
                         task.slice = TIME_SLICE;
                     }
@@ -828,8 +761,6 @@ pub fn schedule() {
                 } else {
                     let fs_base = cpu::read_fs_base();
                     let prev = sched.tasks.get_mut(&prev_pid).expect("current task vanished");
-                    #[cfg(feature="wp87-witness")]
-                    if matches!(prev.state,TaskState::Sleeping(_)){crate::time::audit::switched(prev_pid);}
                     prev.fs_base = fs_base;
                     if prev.state == TaskState::Running {
                         prev.state = TaskState::Ready;
@@ -842,10 +773,6 @@ pub fn schedule() {
                                 prev.home_cpu = prev.affinity.iter().next().expect("пустая маска задачи");
                             }
                             ready::with_queue(prev.home_cpu as usize, |q| q.push_back(prev_pid));
-                            #[cfg(feature="wp87-exact")]
-                            if crate::time::precise::active() && prev.home_cpu!=pc.cpu_id {
-                                crate::smp::reschedule_cpu(prev.home_cpu);
-                            }
                         }
                     } else if matches!(prev.state, TaskState::Zombie(_)) {
                         // WP8.2: стек зомби освободится только после switch;
@@ -872,22 +799,12 @@ pub fn schedule() {
                     }
                     let pc = percpu::current();
                     pc.current_pid.store(next_pid, Ordering::Relaxed);
-                    #[cfg(feature="wp87-witness")]
-                    pc.context_switches.fetch_add(1, Ordering::Release);
-                    #[cfg(not(feature="wp87-witness"))]
                     pc.context_switches.fetch_add(1, Ordering::Relaxed);
                     Some((save, load))
-                };
-                #[cfg(feature="wp87-exact")]
-                if crate::time::precise::active() {
-                    program=Some(deadline::enter(sched,pc.cpu_id,prev_pid,next_pid));
                 }
-                change
             }
         }
     };
-    #[cfg(feature="wp87-exact")]
-    if let Some(target)=program {crate::time::precise::arm(target);}
     if let Some(parent) = wake_parent {
         wake_task(parent, TaskState::BlockedWait);
     }
@@ -905,22 +822,6 @@ pub fn yield_now() {
     schedule();
 }
 
-/// Обрабатывает одноразовый SIGALRM под SCHED в обоих режимах таймера.
-/// Замаскированный или игнорируемый сигнал остаётся ожидающим, не прерывая ожидания.
-fn alarm_interrupt(task: &mut Task, tick: u64) -> bool {
-    if matches!(task.state, TaskState::Zombie(_)) || !task.alarm.take_expired(tick) {
-        return false;
-    }
-    let bit = 1u64 << (signal::SIGALRM - 1);
-    task.pending |= bit;
-    signal::effective(bit, task.blocked, &task.actions) != 0
-        && matches!(
-            task.state,
-            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
-                | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
-        )
-}
-
 /// Вызывается из обработчика таймера (системный тик, живёт на BSP).
 pub fn on_tick(now: u64) {
     let mut guard = SCHED.lock();
@@ -928,24 +829,25 @@ pub fn on_tick(now: u64) {
     // WP1.1f-d: проспавшиеся кладём в runqueue своего CPU; чужой CPU пнём IPI.
     let mut wakes: Vec<u32> = Vec::new();
     for task in sched.tasks.values_mut() {
-        let alarm = alarm_interrupt(task, now);
+        let alarm_due = !matches!(task.state, TaskState::Zombie(_)) && task.alarm.take_expired(now);
+        let mut alarm_deliverable = false;
+        if alarm_due {
+            let bit = 1u64 << (signal::SIGALRM - 1);
+            task.pending |= bit;
+            alarm_deliverable = signal::effective(bit, task.blocked, &task.actions) != 0;
+        }
         let ready = match task.state {
             TaskState::Sleeping(until) => now >= until,
             // WP7.5: ожидание с таймаутом истекло (poll, recvfrom).
             TaskState::BlockedOnUntil(_, deadline) => now >= deadline,
             _ => false,
         };
-        let interrupted = alarm && !ready;
+        let interrupted = alarm_deliverable && matches!(
+            task.state,
+            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
+                | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
+        );
         if ready || interrupted {
-            if matches!(task.state, TaskState::Sleeping(_)) {
-                if ready {
-                    #[cfg(feature="wp87-witness")]
-                    crate::time::audit::expired(task.pid, percpu::current().cpu_id, 0, 0, 0);
-                    task.native_wake.expired();
-                } else {
-                    task.native_wake.signal(true);
-                }
-            }
             task.state = TaskState::Ready;
             let home = task.home_cpu;
             if enqueue_wake(task.pid, home, false) {
@@ -1007,8 +909,6 @@ pub fn on_ap_tick() {
 
 /// Хвост прерывания: отложенное переключение, доставка kill и сигналов.
 pub fn on_trap_exit(frame: &mut TrapFrame) {
-    #[cfg(feature="wp87-exact")]
-    if crate::time::precise::fenced(){return;}
     let slot = percpu::current().cpu_id;
     if slot != 0 && !crate::smp::is_ap_irq_ready(slot) { return; }
     // WP1.1f-d: guard `cpu_id == 0` снят — у каждого CPU свой idle и свой
@@ -1106,44 +1006,6 @@ pub fn sleep_until(tick: u64) {
         block_current(TaskState::Sleeping(tick));
     }
     cpu::irq_restore(irq);
-}
-
-/// Системный сон в обоих режимах. Проверка сигнала, публикация ожидания и
-/// выбор причины пробуждения выполняются под одним замком SCHED.
-pub(crate) fn sleep_native(tick: u64, #[cfg(feature="wp87-exact")] absolute: u64) -> SleepOutcome {
-    let irq = cpu::irq_save();
-    let outcome = {
-        let mut guard = SCHED.lock();
-        if let Some(sched) = guard.as_mut() {
-            let pid = percpu::current().current_pid.load(Ordering::Relaxed);
-            if let Some(task) = sched.tasks.get_mut(&pid) {
-                let interrupted =
-                    task.killed || task.is_idle || signal::effective(task.pending, task.blocked, &task.actions) != 0;
-                let due = crate::time::ticks() >= tick;
-                #[cfg(feature="wp87-exact")]
-                let due = if absolute!=0 {crate::time::precise::tsc()>=absolute} else {due};
-                let result = task.native_wake.begin(interrupted, due);
-                if result.is_none() {
-                    #[cfg(feature="wp87-exact")]
-                    {task.sleep_tsc=absolute;}
-                    task.state = TaskState::Sleeping(tick);
-                    #[cfg(feature="wp87-witness")]
-                    crate::time::audit::waiting(pid);
-                }
-                result
-            } else {
-                Some(SleepOutcome::Interrupted)
-            }
-        } else {
-            Some(SleepOutcome::Interrupted)
-        }
-    };
-    let result = outcome.unwrap_or_else(|| {
-        schedule();
-        with_current(|task| task.native_wake.finish())
-    });
-    cpu::irq_restore(irq);
-    result
 }
 
 /// Ждёт события клавиатуры (вызывается с запрещёнными прерываниями).
@@ -1378,21 +1240,12 @@ pub fn request_signal(pid: Pid, sig: u32) -> Option<TaskKind> {
             return None;
         }
         task.pending |= 1u64 << (sig.saturating_sub(1));
-        if matches!(task.state, TaskState::Sleeping(_)) && task.native_wake == NativeWake::Waiting {
-            let actionable = task.killed || signal::effective(task.pending, task.blocked, &task.actions) != 0;
-            if !task.native_wake.signal(actionable) {
-                // Сохраняем сигнал до снятия маски, без пробуждения или IPI.
-                return Some(task.kind);
-            }
-        }
         was_blocked = matches!(
             task.state,
             TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
         );
         home = task.home_cpu;
         if was_blocked {
-            #[cfg(feature="wp87-exact")]
-            {task.sleep_tsc=0;}
             enqueue_wake(pid, home, false);
             task.state = TaskState::Ready;
         }
@@ -1438,17 +1291,12 @@ pub fn request_kill(pid: Pid, code: i32) -> Option<TaskKind> {
             task.state,
             TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
         );
-        if matches!(task.state, TaskState::Sleeping(_)) {
-            task.native_wake.signal(true);
-        }
         if !task.killed {
             task.killed = true;
             task.kill_code = code;
         }
         home = task.home_cpu;
         if was_blocked {
-            #[cfg(feature="wp87-exact")]
-            {task.sleep_tsc=0;}
             enqueue_wake(pid, home, false);
             task.state = TaskState::Ready;
         }
@@ -1492,7 +1340,7 @@ pub fn snapshot() -> Vec<TaskInfo> {
             name: t.name.clone(),
             kind: t.kind,
             state: t.state,
-            cpu_ticks: if t.is_idle && t.home_cpu != 0 && !crate::time::tickless() {
+            cpu_ticks: if t.is_idle && t.home_cpu != 0 {
                 AP_IDLE_TICKS[t.home_cpu as usize].load(Ordering::Relaxed)
             } else {
                 t.cpu_ticks
@@ -1518,10 +1366,4 @@ impl Task {
     pub fn take_resources(&mut self) -> (Option<Arc<AddressSpace>>, FileTable) {
         (self.space.take(), core::mem::replace(&mut self.files, FileTable::empty()))
     }
-}
-
-#[cfg(feature="wp87-exact")]
-pub(crate) fn boot_idle_only()->bool{
-    let g=SCHED.lock();
-    g.as_ref().is_some_and(|s|s.tasks.len()==s.idle_count && s.tasks.values().all(|t|t.is_idle))
 }

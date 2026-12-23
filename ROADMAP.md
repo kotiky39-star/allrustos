@@ -1813,13 +1813,11 @@ WPx.y: <что сделано, кратко>
 | `0x41` | `VECTOR_TLB` | TLB shootdown | WP1.1f-b |
 | `0x42` | `VECTOR_TLB_PROBE` | Probe самотеста TLB | WP1.1f-b |
 | `0x43` | `VECTOR_RESCHED` | Запрос перепланирования | WP1.1f-c |
-| `0x44` | `VECTOR_TIMER_AP` | Периодический таймер AP или TSC-deadline на локальном CPU | WP1.1f-d, WP8.7 |
+| `0x44` | `VECTOR_TIMER_AP` | Таймер AP | WP1.1f-d |
 | `0x45` | `VECTOR_STOP` | `stop_machine` и остановка CPU при панике | WP3.2, WP3.3 |
 | `0x46` | `VECTOR_AHCI` | MSI контроллера AHCI | WP8.1, WP8.4 |
 | `0x47` | `VECTOR_E1000` | MSI сетевого контроллера | WP7.4, WP8.4 |
-| `0x48`–`0x49` | — | Свободно (MSI устройств) | — |
-| `0x4A` | `VECTOR_DEADLINE_TRIAL` | Проверка TSC-deadline до запуска задач | WP8.7 |
-| `0x4B`–`0x7F` | — | Свободно (MSI устройств) | — |
+| `0x48`–`0x7F` | — | Свободно (MSI устройств) | — |
 | `0x80` | `SYSCALL_VECTOR` | Системный вызов (DPL 3) | WP0.4 |
 | `0xFF` | `VECTOR_SPURIOUS` | Ложное прерывание LAPIC | WP0.3 |
 
@@ -1856,7 +1854,6 @@ WPx.y: <что сделано, кратко>
 | Что | Значение |
 |---|---|
 | Экспорты ядра (`lkm::KERNEL_EXPORTS`) | `cos_log(ptr, len)`, `cos_log_u64(ptr, len, value)`, `cos_uptime_ms() -> u64` |
-| Дополнительные экспорты WP9.4 (`wp94-module-heap`, обычный ABI не изменён) | `cos_alloc(scope: u64, size: usize, align: usize) -> ModuleAllocation`, `cos_free(scope: u64, token: u64) -> i32`; только для доверенного синхронного модуля с ABI `cos_module_{init,call,exit}_heap_v1`. Контракт и ограничения: [docs/wp94-module-heap.md](docs/wp94-module-heap.md). |
 | Обязательный экспорт модуля | `cos_module_init() -> i32` (0 — успех, иначе откат) |
 | Необязательный экспорт модуля | `cos_module_exit()` |
 | Вызов из shell (`modcall`) | `extern "C" fn() -> u64` |
