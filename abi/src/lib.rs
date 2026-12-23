@@ -13,11 +13,10 @@ pub mod elf;
 pub mod net;
 pub mod sys;
 
-// WP13.2: passive USB configuration descriptor formats.
-pub mod usb;
+pub mod cpuset;
+pub mod ordinary_stop;
+pub mod terminal_stop;
+pub mod stop_wait;
+pub mod ap_admission;
 
-// WP13.2: passive xHCI ring geometry and ownership bookkeeping.
-pub mod xhci_ring;
-
-// WP13.2: passive xHCI capability image and numeric configuration plan.
-pub mod xhci_config;
+pub mod pm_sleep_plan;
