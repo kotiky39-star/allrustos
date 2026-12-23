@@ -1015,6 +1015,17 @@ pub enum Reap {
 /// Забирает зомби-потомка (`filter` = конкретный PID или любой);
 /// если таких нет, но есть живые потомки и `block`, переводит текущую задачу в BlockedWait.
 pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
+    reap_child_by_policy(filter, block, false)
+}
+
+/// Only the permanent desktop owner uses the variant that can sleep when
+/// it has no children. A future valid child wakes it through the ordinary
+/// exit/switch-off-stack path, under the same scheduler lock discipline.
+pub(crate) fn reap_desktop_child() -> Reap {
+    reap_child_by_policy(None, true, true)
+}
+
+fn reap_child_by_policy(filter: Option<Pid>, block: bool, wait_for_future: bool) -> Reap {
     let mut guard = SCHED.lock();
     let Some(sched) = guard.as_mut() else { return Reap::NoChildren };
     let parent = percpu::current().current_pid.load(Ordering::Relaxed);
@@ -1029,7 +1040,7 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
         let TaskState::Zombie(code) = task.state else { unreachable!() };
         return Reap::Done(pid, code, task);
     }
-    if !sched.tasks.values().any(|t| matches(t)) {
+    if !wait_for_future && !sched.tasks.values().any(|t| matches(t)) {
         return Reap::NoChildren;
     }
     if block {

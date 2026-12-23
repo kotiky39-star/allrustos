@@ -27,6 +27,16 @@ use crate::vma::VmaList;
 /// композитора и ввода и получает другой PID — сироты уходили не той задаче.
 /// Задаётся при запуске оболочки ([`set_shell_pid`]); 0 — ещё не запущена.
 static SHELL_PID: AtomicU32 = AtomicU32::new(0);
+/// Boot-owned reaper for launches from the system UI, not a user-settable PID.
+static DESKTOP_OWNER_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Register once before inputd starts. The task is a permanent kernel owner,
+/// with the same kill protection as the other kernel tasks.
+pub(crate) fn set_desktop_owner(pid: Pid) {
+    assert_ne!(pid, IDLE_PID);
+    assert!(matches!(scheduler::task_kind(pid), Some(scheduler::TaskKind::Kernel)));
+    assert!(DESKTOP_OWNER_PID.compare_exchange(0, pid, Ordering::Release, Ordering::Relaxed).is_ok());
+}
 
 /// Запоминает PID оболочки (вызывается из `main` сразу после её создания).
 pub fn set_shell_pid(pid: Pid) {
@@ -179,10 +189,24 @@ fn prepare_image(path: &str, args: &[String]) -> Result<(Arc<AddressSpace>, Trap
 /// Загружает ELF `path` (абсолютный путь) и создаёт процесс в ring 3.
 /// `args[0]` — имя программы.
 pub fn spawn(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
+    spawn_with_parent(path, args, cwd, scheduler::current_pid())
+}
+
+/// Only trusted kernel desktop callers use this entry; no syscall takes
+/// a caller-supplied parent. Missing owner fails before touching the ELF.
+pub(crate) fn spawn_desktop(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
+    let owner = DESKTOP_OWNER_PID.load(Ordering::Acquire);
+    if owner == IDLE_PID {
+        return Err(errno::EAGAIN);
+    }
+    spawn_with_parent(path, args, cwd, owner)
+}
+
+fn spawn_with_parent(path: &str, args: &[String], cwd: &str, parent: Pid) -> Result<Pid, i64> {
     let (space, frame) = prepare_image(path, args)?;
     scheduler::spawn_user(UserTaskSpec {
         name: program_name(path),
-        parent: scheduler::current_pid(),
+        parent,
         space,
         frame,
         files: FileTable::new_std(),
@@ -349,6 +373,29 @@ pub fn thread_exit() -> ! {
     cpu::disable_interrupts();
     loop {
         scheduler::schedule();
+    }
+}
+
+/// Transitional kernel owner: no polling and no global sweep. The scheduler
+/// refuses to transfer the Task until its old CPU has left its kernel stack.
+pub(crate) extern "C" fn desktop_reaper(_arg: u64) {
+    assert_eq!(scheduler::current_pid(), DESKTOP_OWNER_PID.load(Ordering::Acquire));
+    loop {
+        let irq = cpu::irq_save();
+        match scheduler::reap_desktop_child() {
+            Reap::Done(_, _, task) => {
+                cpu::irq_restore(irq);
+                drop(task);
+            }
+            Reap::Blocked => {
+                scheduler::schedule();
+                cpu::irq_restore(irq);
+            }
+            Reap::NoChildren => {
+                cpu::irq_restore(irq);
+                unreachable!("desktop owner registered without scheduler")
+            }
+        }
     }
 }
 

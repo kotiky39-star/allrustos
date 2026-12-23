@@ -302,6 +302,9 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
 
     // Запускаем композитор (он перехватит фреймбуфер и нарисует обои + панель задач + курсор)
     compositor::start();
+    let desktop_owner = scheduler::spawn_kernel("desktop-reaper", process::desktop_reaper, 0)
+        .expect("cannot start desktop child owner");
+    process::set_desktop_owner(desktop_owner);
     input::start();
 deskicons::start();
 
