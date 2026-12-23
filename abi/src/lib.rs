@@ -15,3 +15,6 @@ pub mod sys;
 
 // WP13.2: passive USB configuration descriptor formats.
 pub mod usb;
+
+// WP13.2: passive xHCI ring geometry and ownership bookkeeping.
+pub mod xhci_ring;
