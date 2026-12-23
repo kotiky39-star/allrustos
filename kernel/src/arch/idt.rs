@@ -10,11 +10,9 @@
 
 use core::arch::global_asm;
 use core::mem::size_of;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::gdt;
 use crate::sync::StaticCell;
-use super::idt_store::ApIdts;
 
 /// Сохранённое состояние прерванного кода. Раскладка совпадает с порядком
 /// `push` в `isr_common` и с кадром, который кладёт процессор.
@@ -146,7 +144,7 @@ pub fn trap_exit_address() -> u64 {
 /// Дескриптор шлюза IDT.
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub(super) struct IdtEntry {
+struct IdtEntry {
     offset_low: u16,
     selector: u16,
     ist: u8,
@@ -175,7 +173,6 @@ impl IdtEntry {
     }
 }
 
-static BSP_IDT_READY: AtomicBool = AtomicBool::new(false);
 static IDT: StaticCell<[IdtEntry; 256]> = StaticCell::new([IdtEntry::missing(); 256]);
 
 #[repr(C, packed)]
@@ -205,7 +202,6 @@ pub fn init() {
         let pointer = IdtPointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: idt.as_ptr() as u64 };
         core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
-    BSP_IDT_READY.store(true, Ordering::Release);
 }
 
 /// Единая точка входа из ассемблерной заглушки.
@@ -227,27 +223,22 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
     crate::interrupts::on_trap_exit(frame);
 }
 
-const _: () = assert!(size_of::<[IdtEntry; 256]>() == 4096);
-
-pub(super) fn reserve_private_idts(count: usize) -> Result<ApIdts<IdtEntry>, &'static str> {
-    if !BSP_IDT_READY.load(Ordering::Acquire) { return Err("BSP IDT is not initialized"); }
-    // SAFETY: BSP_IDT_READY was released after the only write to the BSP
-    // table; AP reservations clone the proven, now immutable gate template.
-    let source = unsafe { &*IDT.get() };
-    ApIdts::from_template(count, source).map_err(|_| "insufficient memory for AP IDT")
-}
-
-pub fn init_ap(slot: u32) -> bool {
-    let Some(table) = super::ap_tables::idt(slot) else { return false; };
-    let expected = IdtPointer { limit: 4095, base: table.as_ptr() as u64 };
-    let mut actual = IdtPointer { limit: 0, base: 0 };
-    // SAFETY: AP entry with IF=0, table initialized by BSP before INIT/SIPI
-    // and fixed for the kernel lifetime. SIDT writes one packed pointer.
+/// Per-CPU копии IDT для AP (слот по APIC ID-1). Записи ссылаются на
+/// KERNEL_CS=0x08, присутствующий в каждом per-CPU GDT.
+static AP_IDTS: StaticCell<[[IdtEntry; 256]; crate::arch::gdt::MAX_CPUS - 1]> =
+    StaticCell::new([[IdtEntry::missing(); 256]; crate::arch::gdt::MAX_CPUS - 1]);
+/// AP: копирует IDT BSP в собственный слот и загружает IDTR на текущем CPU.
+pub fn init_ap(cpu_id: u32) {
+    let i = cpu_id as usize;
+    if i == 0 || i >= crate::arch::gdt::MAX_CPUS { return; }
+    // SAFETY: вызывается на AP с запрещёнными прерываниями; слот принадлежит AP.
     unsafe {
-        core::arch::asm!("lidt [{}]", in(reg) &expected, options(readonly, nostack, preserves_flags));
-        core::arch::asm!("sidt [{}]", in(reg) &mut actual, options(nostack, preserves_flags));
+        let src = IDT.get() as *const IdtEntry;
+        let dst = (AP_IDTS.get() as *mut [IdtEntry; 256]).add(i - 1) as *mut IdtEntry;
+        core::ptr::copy_nonoverlapping(src, dst, 256);
+        let pointer = IdtPointer { limit: (size_of::<[IdtEntry; 256]>() - 1) as u16, base: dst as u64 };
+        core::arch::asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
-    actual.limit == expected.limit && actual.base == expected.base
 }
 /// Limit IDTR текущего процессора (самопроверка загрузки IDT).
 pub fn current_idtr_limit() -> u16 {

@@ -98,8 +98,6 @@ impl FatError {
 /// Результат операций драйвера.
 pub type Result<T> = core::result::Result<T, FatError>;
 
-pub mod volume_inventory;
-
 /// Блочное устройство с 512-байтовыми секторами.
 pub trait BlockDevice {
     /// Читает один сектор.
@@ -119,24 +117,6 @@ pub trait BlockDevice {
     /// Текущее время для меток файлов.
     fn timestamp(&self) -> FatTimestamp {
         FatTimestamp::new(2026, 1, 1, 0, 0, 0)
-    }
-}
-
-/// Опциональная способность подтвердить запись за пределами кэша устройства.
-/// Не даём единой реализации по умолчанию: видимость при чтении с контроллера
-/// или отсутствие поддержки команды не равнозначны устойчивой записи.
-pub trait DurableBlockDevice: BlockDevice {
-    /// Успех только после завершения барьера для предыдущих записей.
-    fn flush_persistent(&mut self) -> Result<()>;
-}
-
-impl<D: DurableBlockDevice> FatFs<D> {
-    /// Сбросить кэш FAT, затем дождаться барьера устройства, даже если на
-    /// уровне FAT больше нет грязных секторов: метаданные пишутся сквозным
-    /// образом, а после ошибки FLUSH возможен повтор без новых записей.
-    pub fn sync_durable(&mut self) -> Result<()> {
-        self.sync()?;
-        self.dev.flush_persistent()
     }
 }
 
@@ -537,26 +517,8 @@ fn split_parent(path: &str) -> Result<(String, String)> {
 impl<D: BlockDevice> FatFs<D> {
     /// Монтирует том: ищет BPB в секторе 0 или в первом FAT-разделе MBR.
     pub fn mount(mut dev: D) -> Result<Self> {
-        let mut first = [0u8; SECTOR_SIZE];
-        dev.read_sector(0, &mut first)?;
-        Self::mount_after_first(dev, first).map(|(fs, _)| fs)
-    }
-
-    /// Capture layout only from the same LBA0 that the ordinary mount reads.
-    /// No secondary-sector reads, recovery, or write policy are added here.
-    pub fn mount_with_inventory(
-        mut dev: D, device_blocks: Option<u64>,
-    ) -> Result<(Self, volume_inventory::Inventory)> {
-        let mut first = [0u8; SECTOR_SIZE];
-        dev.read_sector(0, &mut first)?;
-        let (fs, root_blocks) = Self::mount_after_first(dev, first)?;
-        let inventory = volume_inventory::Inventory::from_boot_sector(
-            &first, fs.fat_type, fs.part_start, u64::from(root_blocks), device_blocks,
-        );
-        Ok((fs, inventory))
-    }
-
-    fn mount_after_first(mut dev: D, mut sector: [u8; SECTOR_SIZE]) -> Result<(Self, u32)> {
+        let mut sector = [0u8; SECTOR_SIZE];
+        dev.read_sector(0, &mut sector)?;
         let mut part_start = 0u64;
         if !looks_like_vbr(&sector) {
             if sector[510] != 0x55 || sector[511] != 0xAA {
@@ -667,7 +629,7 @@ impl<D: BlockDevice> FatFs<D> {
                 }
             }
         }
-        Ok((fs, total))
+        Ok(fs)
     }
 
     /// Тип файловой системы.
@@ -1314,10 +1276,18 @@ impl<D: BlockDevice> FatFs<D> {
                 return Err(FatError::NotADirectory);
             }
             let entries = self.read_dir(&current)?;
-            let found = entries
-                .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(comp) || e.short_name_string().eq_ignore_ascii_case(comp))
-                .ok_or(FatError::NotFound)?;
+            // The name exposed by READDIR is authoritative: an earlier 8.3
+            // alias on external media must not shadow the visible full name.
+            let mut names = entries.iter().filter(|e| e.name.eq_ignore_ascii_case(comp));
+            let found = if let Some(first) = names.next() {
+                if names.next().is_some() { return Err(FatError::InvalidName); }
+                first.clone()
+            } else {
+                let mut aliases = entries.into_iter().filter(|e| e.short_name_string().eq_ignore_ascii_case(comp));
+                let first = aliases.next().ok_or(FatError::NotFound)?;
+                if aliases.next().is_some() { return Err(FatError::InvalidName); }
+                first
+            };
             stack.push(found);
         }
         stack.pop().ok_or(FatError::InvalidPath)
