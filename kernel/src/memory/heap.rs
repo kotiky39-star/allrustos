@@ -282,6 +282,22 @@ impl Heap {
 /// Глобальный аллокатор ядра.
 pub struct KernelAllocator;
 
+/// WP9.4 scoped fixture: use only existing free-list storage. Do not map
+/// pages, send TLB IPIs, grow, or allocate from boot bump storage in a callback.
+#[cfg(feature = "wp94-scoped-alloc")]
+pub(crate) fn scoped_alloc_existing(layout: Layout) -> Option<core::ptr::NonNull<u8>> {
+    if layout.size() == 0 { return None; }
+    let pointer = {
+        let mut heap = HEAP.lock();
+        if !heap.free_list_ready { return None; }
+        core::ptr::NonNull::new(heap.list_alloc(layout.size(), layout.align()))?
+    };
+    // SAFETY: list_alloc returned unique storage for this layout. No pointer
+    // has been published, and the HEAP guard is gone before zeroing it.
+    unsafe { core::ptr::write_bytes(pointer.as_ptr(), 0, layout.size()) };
+    Some(pointer)
+}
+
 // SAFETY: реализация соблюдает контракт GlobalAlloc: возвращает выровненные
 // неперекрывающиеся блоки не меньше запрошенного размера или null; все
 // операции сериализованы замком HEAP.

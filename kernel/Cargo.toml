@@ -14,6 +14,7 @@ bench = false
 [features]
 # Local WP9.4 lease qualification; allocator exports are intentionally unavailable.
 wp94-owner = []
+wp94-scoped-alloc = ["wp94-owner"]
 
 [dependencies]
 abi = { path = "../abi" }

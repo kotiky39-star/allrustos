@@ -1274,7 +1274,7 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
             return;
         };
         match crate::lkm::unload(name) {
-            Ok(u) => outln!(
+            Ok(u) => { outln!(
                 self,
                 "lkm: {} unloaded: freed {} frames ({} pages + {} page table), {} frames leaked, slot {}; module frames in use: {}",
                 name,
@@ -1284,7 +1284,12 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
                 u.leaked,
                 if u.slot_clear { "clear" } else { "NOT CLEAR" },
                 crate::lkm::frames_in_use()
-            ),
+            );
+                #[cfg(feature = "wp94-scoped-alloc")]
+                if let Some(leak) = u.heap_leaked {
+                    outln!(self, "lkm: heap leaked {} bytes in {} allocations; freed on unload", leak.bytes, leak.blocks);
+                }
+            }
             Err(e) => Self::lkm_error("rmmod", name, &e),
         }
     }
@@ -1304,6 +1309,10 @@ if let Some(a) = acpi::info() { let ids: Vec<String> = a.cpu_ids[..(a.cpu_count 
                 m.imports,
                 m.users
             );
+            #[cfg(feature = "wp94-scoped-alloc")]
+            if let Some(used) = crate::lkm::scoped_heap_usage(&m.name) {
+                outln!(self, "  {} heap: {} bytes in {} allocations", m.name, used.bytes, used.blocks);
+            }
         }
         outln!(self, "{} module(s), {} frames held by modules", modules.len(), crate::lkm::frames_in_use());
     }

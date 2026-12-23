@@ -12,5 +12,6 @@ pub mod boot;
 pub mod elf;
 // Kernel-side WP9.4 bookkeeping contract; no public C ABI yet.
 pub mod module_heap;
+pub mod module_alloc_v2;
 pub mod net;
 pub mod sys;

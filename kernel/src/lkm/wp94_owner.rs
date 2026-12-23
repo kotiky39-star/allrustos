@@ -5,10 +5,18 @@ use crate::ld::{self, LoadedSo};
 use crate::memory::{PAGE_SIZE, paging, paging::flags};
 use crate::sync::SpinLock;
 use abi::elf::Elf64Sym;
-use abi::module_heap::{Error, Ledger, Owner};
+use abi::module_heap::{Error, Ledger, Owner, Usage};
 use abi::sys::errno;
 use alloc::string::String;
+#[cfg(not(feature = "wp94-scoped-alloc"))]
 use core::convert::Infallible;
+
+#[cfg(feature = "wp94-scoped-alloc")]
+pub(super) mod scoped;
+#[cfg(feature = "wp94-scoped-alloc")]
+type NativeLedger = Ledger<scoped::Backing, MAX_MODULES, 8>;
+#[cfg(not(feature = "wp94-scoped-alloc"))]
+type NativeLedger = Ledger<Infallible, MAX_MODULES, 0>;
 
 pub(super) const CALL: &str = "cos_module_call_owned_v1";
 const HOOKS: [&[u8]; 5] = [
@@ -23,6 +31,8 @@ pub(super) struct Hooks {
     pub init: u64,
     pub exit: u64,
     pub call: u64,
+    #[cfg(feature = "wp94-scoped-alloc")]
+    pub scoped: bool,
 }
 
 fn failure(detail: &str) -> LkmError {
@@ -87,22 +97,78 @@ pub(super) fn select(
         init: a.0,
         exit: b.0,
         call: c.0,
+        #[cfg(feature = "wp94-scoped-alloc")]
+        scoped: false,
     }))
 }
 
-pub(super) fn hooks(so: &LoadedSo) -> Result<Option<Hooks>, LkmError> {
-    select(ld::declared_symbols(&KernelSpace, so, HOOKS)?, so)
+pub(super) fn hooks(so: &LoadedSo, data: &[u8]) -> Result<Option<Hooks>, LkmError> {
+    #[cfg(feature = "wp94-scoped-alloc")]
+    {
+        let [a, b, c, d, e, f, g, h] = ld::declared_symbols(
+            &KernelSpace,
+            so,
+            [
+                HOOKS[0],
+                HOOKS[1],
+                HOOKS[2],
+                HOOKS[3],
+                HOOKS[4],
+                b"cos_module_init_scoped_v2",
+                b"cos_module_exit_scoped_v2",
+                scoped::CALL.as_bytes(),
+            ],
+        )?;
+        if f.is_some() || g.is_some() || h.is_some() {
+            if [a, b, c, d, e].iter().any(Option::is_some) || data != scoped::REFERENCE {
+                return Err(failure(
+                    "scoped-v2 requires the exact embedded qualification module and no mixed hooks",
+                ));
+            }
+            let mut selected = select([None, None, f, g, h], so)?
+                .ok_or_else(|| failure("missing scoped-v2 hooks"))?;
+            selected.scoped = true;
+            return Ok(Some(selected));
+        }
+        select([a, b, c, d, e], so)
+    }
+    #[cfg(not(feature = "wp94-scoped-alloc"))]
+    {
+        let _ = data;
+        select(ld::declared_symbols(&KernelSpace, so, HOOKS)?, so)
+    }
+}
+
+#[cfg(feature = "wp94-scoped-alloc")]
+pub(super) fn scope_error(error: scoped::ScopeError) -> LkmError {
+    let detail = match error {
+        scoped::ScopeError::Rejected => "scoped-v2 cannot enter the synchronous callback context",
+        scoped::ScopeError::Poisoned => "scoped-v2 callback context changed; retained module state",
+    };
+    LkmError {
+        code: errno::EBUSY,
+        detail: String::from(detail),
+    }
+}
+
+#[cfg(feature = "wp94-scoped-alloc")]
+pub(super) fn usage(owner: Owner) -> Option<Usage> {
+    BOOK.lock().ledger.usage(owner).ok()
 }
 
 struct Book {
-    ledger: Ledger<Infallible, MAX_MODULES, 0>,
+    ledger: NativeLedger,
     owners: [Option<Owner>; MAX_MODULES],
 }
 
 static BOOK: SpinLock<Book> = SpinLock::new(
     "lkm-owner",
     Book {
-        ledger: Ledger::new(0),
+        ledger: Ledger::new(if cfg!(feature = "wp94-scoped-alloc") {
+            4096
+        } else {
+            0
+        }),
         owners: [None; MAX_MODULES],
     },
 );
@@ -145,7 +211,7 @@ pub(super) fn exit(owner: Owner) -> Result<(), LkmError> {
     result.map_err(ledger_error)
 }
 
-pub(super) fn reclaim(slot: usize, owner: Owner) -> Result<(), LkmError> {
+pub(super) fn reclaim(slot: usize, owner: Owner) -> Result<Usage, LkmError> {
     let result = {
         let mut book = BOOK.lock();
         if book.owners[slot] != Some(owner) {
@@ -165,5 +231,5 @@ pub(super) fn reclaim(slot: usize, owner: Owner) -> Result<(), LkmError> {
         }
         result
     };
-    result.map(|_| ()).map_err(ledger_error)
+    result.map_err(ledger_error)
 }

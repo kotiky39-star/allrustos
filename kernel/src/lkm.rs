@@ -148,6 +148,8 @@ struct Module {
     exit: Option<u64>,
     #[cfg(feature = "wp94-owner")]
     owned: Option<(Owner, u64)>,
+    #[cfg(feature = "wp94-scoped-alloc")]
+    scoped: bool,
     /// Активные вызовы из ядра (`modcall`): пока > 0, выгрузка запрещена.
     users: u32,
 }
@@ -230,6 +232,8 @@ pub struct UnloadInfo {
     pub leaked: u64,
     /// В слоте не осталось ни отображений, ни таблицы PT.
     pub slot_clear: bool,
+    #[cfg(feature = "wp94-scoped-alloc")]
+    pub heap_leaked: Option<abi::module_heap::Usage>,
 }
 
 /// Готовит область модулей: PD создаётся один раз и общая для всех слотов.
@@ -357,32 +361,63 @@ fn link_and_init(data: &[u8], slot: usize, name: String, path: &str) -> Result<M
         }
     };
     #[cfg(feature = "wp94-owner")]
-    let selected = match wp94_owner::hooks(&so) {
+    let selected = match wp94_owner::hooks(&so, data) {
         Ok(v) => v,
         Err(e) => return fail(e.code, e.detail),
     };
     #[cfg(feature = "wp94-owner")]
     if let Some(h) = selected {
+        #[cfg(feature = "wp94-scoped-alloc")]
+        if h.scoped && name != wp94_owner::scoped::NAME {
+            return fail(errno::ENOEXEC, String::from("scoped-v2 qualification fixture must retain its fixed module name"));
+        }
         let owner = match wp94_owner::start(slot) {
             Ok(owner) => owner,
             Err(e) if wp94_owner::occupied(slot) => return Err(e),
             Err(e) => return fail(e.code, e.detail),
         };
-        // SAFETY: local trusted module explicitly declared owner-v1, with
-        // distinct global function hooks mapped supervisor RX by this loader.
-        let init = unsafe { core::mem::transmute::<usize, extern "C" fn(u64) -> i32>(h.init as usize) };
-        let rc = init(owner.word());
+        let legacy_v1_init = || {
+            // SAFETY: local trusted module explicitly declared owner-v1, with
+            // distinct global function hooks mapped supervisor RX by this loader.
+            let init = unsafe { core::mem::transmute::<usize, extern "C" fn(u64) -> i32>(h.init as usize) };
+            init(owner.word())
+        };
+        #[cfg(feature = "wp94-scoped-alloc")]
+        let rc = if h.scoped {
+            // SAFETY: this leased, not-yet-published module has its approved
+            // exact embedded bytes and a validated synchronous v2 init hook.
+            match unsafe { wp94_owner::scoped::init(owner, h.init) } {
+                Ok(rc) => rc,
+                Err(e @ wp94_owner::scoped::ScopeError::Poisoned) => return Err(wp94_owner::scope_error(e)),
+                Err(e) => {
+                    wp94_owner::exit(owner)?;
+                    wp94_owner::reclaim(slot, owner)?;
+                    let e = wp94_owner::scope_error(e);
+                    return fail(e.code, e.detail);
+                }
+            }
+        } else { legacy_v1_init() };
+        #[cfg(not(feature = "wp94-scoped-alloc"))]
+        let rc = legacy_v1_init();
         if rc != 0 {
             // Like legacy init failure, no exit hook. If lifecycle is uncertain
             // keep mappings and the reservation instead of reusing either.
             wp94_owner::exit(owner)?;
-            wp94_owner::reclaim(slot, owner)?;
+            let reclaimed = wp94_owner::reclaim(slot, owner)?;
+            #[cfg(feature = "wp94-scoped-alloc")]
+            if h.scoped {
+                return fail(errno::EIO, format!(
+                    "cos_module_init_scoped_v2 returned {}; reclaimed {} bytes in {} allocations",
+                    rc, reclaimed.bytes, reclaimed.blocks));
+            }
+            let _ = reclaimed;
             return fail(errno::EIO, format!("cos_module_init_owned_v1 returned {}", rc));
         }
         wp94_owner::live(owner)?;
         let frames = so.pages + 1;
         return Ok(Module { name, so, frames, imports: imports.get(), exit: Some(h.exit),
-                           users: 0, owned: Some((owner, h.call)) });
+                           users: 0, owned: Some((owner, h.call)),
+                           #[cfg(feature = "wp94-scoped-alloc")] scoped: h.scoped, });
     }
     let Some(init) = ld::find_symbol(&KernelSpace, &so, b"cos_module_init") else {
         return fail(errno::ENOEXEC, String::from("no cos_module_init export"));
@@ -397,11 +432,16 @@ fn link_and_init(data: &[u8], slot: usize, name: String, path: &str) -> Result<M
     }
     let frames = so.pages + 1;
     Ok(Module { name, so, frames, imports: imports.get(), exit, users: 0,
-                #[cfg(feature = "wp94-owner")] owned: None, })
+                #[cfg(feature = "wp94-owner")] owned: None,
+                #[cfg(feature = "wp94-scoped-alloc")] scoped: false, })
 }
 
 /// rmmod: вызывает `cos_module_exit` и освобождает страницы и PT слота.
 pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
+    // Sample before SLOTS::lock saves/disables IF. An unsupported caller must
+    // not mark the only qualification instance busy before declining exit.
+    #[cfg(feature = "wp94-scoped-alloc")]
+    let scoped_exit_allowed = crate::arch::cpu::interrupts_enabled();
     let claim = busy(name);
     let (slot, module) = {
         let mut slots = SLOTS.lock();
@@ -414,6 +454,10 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
         {
             return Err(LkmError { code: errno::EBUSY, detail: format!("{} user(s): active calls or live patches", m.users) });
         }
+        #[cfg(feature = "wp94-scoped-alloc")]
+        if matches!(&slots[i], Slot::Live(m) if m.scoped) && !scoped_exit_allowed {
+            return Err(wp94_owner::scope_error(wp94_owner::scoped::ScopeError::Rejected));
+        }
         match core::mem::replace(&mut slots[i], claim) {
             Slot::Live(m) => (i, m),
             _ => unreachable!("slot state checked under the lock"),
@@ -421,15 +465,31 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
     };
     #[cfg(feature = "wp94-owner")]
     let owned_exit = module.owned.map(|(owner, _)| owner);
+    #[cfg(feature = "wp94-scoped-alloc")]
+    let mut heap_leaked = None;
     #[cfg(feature = "wp94-owner")]
     if let Some(owner) = owned_exit {
         wp94_owner::exit(owner)?;
         let addr = module.exit.ok_or(LkmError { code: errno::ENOEXEC, detail: String::from("owner-v1 exit missing; slot retained") })?;
-        // SAFETY: the owner-v1 exit was validated before init; the module is
-        // no longer callable and the mapping is retained until reclaim completes.
-        let exit = unsafe { core::mem::transmute::<usize, extern "C" fn(u64)>(addr as usize) };
-        exit(owner.word());
-        wp94_owner::reclaim(slot, owner)?;
+        #[cfg(feature = "wp94-scoped-alloc")]
+        let scoped = module.scoped;
+        #[cfg(not(feature = "wp94-scoped-alloc"))]
+        let scoped = false;
+        if !scoped {
+            // SAFETY: validated v1 hook remains mapped after all calls have left.
+            let exit = unsafe { core::mem::transmute::<usize, extern "C" fn(u64)>(addr as usize) };
+            exit(owner.word());
+        }
+        #[cfg(feature = "wp94-scoped-alloc")]
+        if scoped {
+            // SAFETY: this exact v2 fixture remains mapped with no users and
+            // has entered owner exit. Alloc is denied; free is still allowed.
+            unsafe { wp94_owner::scoped::exit(owner, addr) }.map_err(wp94_owner::scope_error)?;
+        }
+        let reclaimed = wp94_owner::reclaim(slot, owner)?;
+        #[cfg(feature = "wp94-scoped-alloc")]
+        if scoped { heap_leaked = Some(reclaimed); }
+        let _ = reclaimed;
     }
     #[cfg(feature = "wp94-owner")]
     let call_legacy_exit = owned_exit.is_none();
@@ -450,7 +510,8 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
         page += PAGE_SIZE;
     }
     SLOTS.lock()[slot] = Slot::Free;
-    Ok(UnloadInfo { pages, tables, leaked: module.frames.saturating_sub(pages + tables), slot_clear })
+    Ok(UnloadInfo { pages, tables, leaked: module.frames.saturating_sub(pages + tables), slot_clear,
+                    #[cfg(feature = "wp94-scoped-alloc")] heap_leaked })
 }
 
 /// Закрепляет модуль и возвращает адрес его экспорта `symbol`: пока закреплён
@@ -488,7 +549,10 @@ pub fn unpin(name: &str) {
 }
 
 #[cfg(feature = "wp94-owner")]
-struct OwnedCall { slot: usize, owner: Owner, address: u64 }
+struct OwnedCall {
+    slot: usize, owner: Owner, address: u64,
+    #[cfg(feature = "wp94-scoped-alloc")] scoped: bool,
+}
 
 #[cfg(feature = "wp94-owner")]
 impl Drop for OwnedCall {
@@ -511,14 +575,30 @@ fn acquire_owned(name: &str) -> Result<OwnedCall, LkmError> {
     }).ok_or(errno::ENOENT)?;
     let (owner, address) = module.owned.ok_or(LkmError { code: errno::EPERM, detail: String::from("module did not opt in to owner-v1") })?;
     module.users = module.users.checked_add(1).ok_or(errno::EAGAIN)?;
-    Ok(OwnedCall { slot, owner, address })
+    Ok(OwnedCall { slot, owner, address,
+                   #[cfg(feature = "wp94-scoped-alloc")] scoped: module.scoped })
 }
 
 /// modcall: вызывает экспорт модуля `extern "C" fn() -> u64` (модуль закреплён на время вызова).
 pub fn call(name: &str, symbol: &str) -> Result<u64, LkmError> {
+    #[cfg(feature = "wp94-scoped-alloc")]
+    if symbol == wp94_owner::scoped::CALL {
+        let lease = acquire_owned(name)?;
+        if !lease.scoped { return Err(wp94_owner::scope_error(wp94_owner::scoped::ScopeError::Rejected)); }
+        // SAFETY: exact admitted fixture, v2 call and generation pinned atomically.
+        let result = unsafe { wp94_owner::scoped::call(lease.owner, lease.address) };
+        if let Err(wp94_owner::scoped::ScopeError::Poisoned) = result {
+            // Do not unpin on a context violation: retained frame lifetime is unknown.
+            core::mem::forget(lease);
+        }
+        return result.map_err(wp94_owner::scope_error);
+    }
+
     #[cfg(feature = "wp94-owner")]
     if symbol == wp94_owner::CALL {
         let lease = acquire_owned(name)?;
+        #[cfg(feature = "wp94-scoped-alloc")]
+        if lease.scoped { return Err(wp94_owner::scope_error(wp94_owner::scoped::ScopeError::Rejected)); }
         // SAFETY: exact sanctioned owner-v1 hook, validated at admission.
         // The generation-bound RAII pin prevents unmapping across the callback.
         let call = unsafe { core::mem::transmute::<usize, extern "C" fn(u64) -> u64>(lease.address as usize) };
@@ -544,4 +624,16 @@ pub fn list() -> Vec<ModInfo> {
             _ => None,
         })
         .collect()
+}
+
+#[cfg(feature = "wp94-scoped-alloc")]
+pub fn scoped_heap_usage(name: &str) -> Option<abi::module_heap::Usage> {
+    let owner = {
+        let slots = SLOTS.lock();
+        slots.iter().find_map(|s| match s {
+            Slot::Live(m) if m.name == name && m.scoped => m.owned.map(|(owner, _)| owner),
+            _ => None,
+        })
+    }?;
+    wp94_owner::usage(owner)
 }
