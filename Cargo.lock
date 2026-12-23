@@ -26,10 +26,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "qah-status-v1"
-version = "0.1.0"
-
-[[package]]
 name = "uefi-stub"
 version = "0.1.0"
 dependencies = [
@@ -41,5 +37,4 @@ name = "userland"
 version = "0.1.0"
 dependencies = [
  "abi",
- "qah-status-v1",
 ]
