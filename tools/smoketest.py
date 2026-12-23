@@ -284,7 +284,24 @@ def main():
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
+    ap.add_argument("--wp94-module-heap", action="store_true")
+    ap.add_argument("--wp94-heap-witness", action="store_true")
+    ap.add_argument("--wp94-host-plan", action="store_true",
+                    help="print scoped WP9.4 planning metadata and exit without starting QEMU")
     args = ap.parse_args()
+    wp94 = None
+    wp94_evidence = None
+    if args.wp94_module_heap or args.wp94_heap_witness or args.wp94_host_plan:
+        import wp94_live_hook
+        try:
+            opted_in = wp94_live_hook.mode(args)
+            if args.wp94_host_plan:
+                print(json.dumps(wp94_live_hook.host_plan(opted_in, args.smp), ensure_ascii=False))
+                return
+        except ValueError as error:
+            ap.error(str(error))
+        if opted_in:
+            wp94 = wp94_live_hook.LiveHook()
     n = args.smp
     if n < 2:
         ap.error("SMP tests require at least two CPUs")
@@ -805,6 +822,8 @@ def main():
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
+            if wp94 is not None and name == wp94_live_hook.ANCHOR and ok and not skip:
+                wp94.capture(machine, record)
             if name == "boot to shell prompt" and not ok:
                 break
         if should_run("ctrl-c"):
@@ -936,12 +955,21 @@ def main():
                 record(name, True, "gui", marker, skip=True, elapsed=0.0)
     finally:
         machine.stop()
-        try:
-            with open(machine.log_path, "rb") as src, open(args.keep_log, "wb") as dst:
-                dst.write(src.read())
-            print(f"serial log: {args.keep_log}")
-        except OSError:
-            pass
+        if wp94 is None:
+            try:
+                with open(machine.log_path, "rb") as src, open(args.keep_log, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {args.keep_log}")
+            except OSError:
+                pass
+        else:
+            try:
+                wp94.archive(machine, args.keep_log)
+                print(f"serial log: {args.keep_log}")
+            except (OSError, ValueError) as error:
+                wp94.archive_failure = str(error)
+    if wp94 is not None:
+        wp94_evidence = wp94.replay(machine, args.keep_log, record)
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
 
@@ -1194,6 +1222,8 @@ def main():
     if should_run("virtio-net"):
         virtio_net_phase()
 
+    if wp94 is not None and any(r["status"] == "SKIP" for r in results):
+        record("WP9.4: full qualification forbids skipped steps", False, "lkm")
     failures = sum(r["status"] == "FAIL" for r in results)
     print("RESULT:", "OK" if failures == 0 else f"{failures} failure(s)")
     report_path = args.report
@@ -1208,6 +1238,8 @@ def main():
         "skipped": sum(1 for r in results if r["status"] == "SKIP"),
         "steps": results,
     }
+    if wp94 is not None:
+        summary["wp94_module_heap"] = wp94_evidence
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2)
     print(f"test report: {report_path}")

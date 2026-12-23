@@ -259,7 +259,7 @@ wp94-host-test-image: build
 
 test: build check-ovmf unit safety
 	$(make_test_fat)
-	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)
+	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),) $(VOLUME_SMOKE)$(if $(WP94_HEAP), --wp94-module-heap,)$(if $(WP94_WITNESS), --wp94-heap-witness,)
 
 backup:
 	tools/backup.sh $(or $(LABEL),manual)
