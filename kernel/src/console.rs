@@ -20,6 +20,10 @@ use crate::window::{self, WindowId, TITLE_H};
 use crate::serial;
 use crate::sync::{SpinLock, StaticCell};
 
+#[path = "console/utf8.rs"]
+mod utf8;
+use utf8::{Decode, Decoder};
+
 const MAX_COLS: usize = 256;
 const MAX_ROWS: usize = 128;
 const STATUS_ROWS: usize = 1;
@@ -48,21 +52,24 @@ enum Color {
 
 #[derive(Clone, Copy)]
 struct Cell {
-    ch: u8,
+    ch: char,
     fg: u32,
     bg: u32,
 }
 
-const BLANK: Cell = Cell { ch: b' ', fg: DEFAULT_FG, bg: DEFAULT_BG };
+// Storing scalars uses the former padding: unchanged .bss size per cell.
+const _: () = assert!(core::mem::size_of::<Cell>() == 12);
+
+const BLANK: Cell = Cell { ch: ' ', fg: DEFAULT_FG, bg: DEFAULT_BG };
 
 /// Буфер ячеек (нули -> .bss; заполняется при init).
 static CELLS: StaticCell<[Cell; MAX_COLS * MAX_ROWS]> =
-    StaticCell::new([Cell { ch: 0, fg: 0, bg: 0 }; MAX_COLS * MAX_ROWS]);
+    StaticCell::new([Cell { ch: '\0', fg: 0, bg: 0 }; MAX_COLS * MAX_ROWS]);
 /// B7: кольцевой буфер завершённых строк (scrollback). Фиксированный .bss,
 /// чтобы не аллоцировать под спинлоком с запрещёнными IRQ.
 const HIST_LINES: usize = 256;
 static HIST: StaticCell<[Cell; MAX_COLS * HIST_LINES]> =
-    StaticCell::new([Cell { ch: 0, fg: 0, bg: 0 }; MAX_COLS * HIST_LINES]);
+    StaticCell::new([Cell { ch: '\0', fg: 0, bg: 0 }; MAX_COLS * HIST_LINES]);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -92,7 +99,7 @@ pub struct Console {
     cursor_enabled: bool,
     cursor_drawn: bool,
     blink_on: bool,
-    utf8_skip: u8,
+    utf8: Decoder,
     /// B7: указатель на кольцевой буфер истории.
     hist: *mut Cell,
     hist_head: usize,
@@ -150,7 +157,7 @@ impl Console {
             cursor_enabled: true,
             cursor_drawn: false,
             blink_on: true,
-            utf8_skip: 0,
+            utf8: Decoder::new(),
             hist: HIST.get() as *mut Cell,
             hist_head: 0,
             hist_len: 0,
@@ -196,7 +203,7 @@ impl Console {
         let c = self.cell(x, y);
         // B7: при просмотре истории живой вывод в поверхность не идёт.
         if self.view == 0 {
-            self.target.draw_glyph(x * GLYPH_WIDTH, self.top + y * GLYPH_HEIGHT, font::glyph(c.ch), c.fg, c.bg);
+            self.target.draw_glyph(x * GLYPH_WIDTH, self.top + y * GLYPH_HEIGHT, font::glyph_char(c.ch), c.fg, c.bg);
         }
     }
 
@@ -224,7 +231,7 @@ impl Console {
         let (_, bg) = self.colors();
         for pos in from..to.min(self.cols * self.rows) {
             let (x, y) = (pos % self.cols, pos / self.cols);
-            self.set_cell(x, y, Cell { ch: b' ', fg: DEFAULT_FG, bg });
+            self.set_cell(x, y, Cell { ch: ' ', fg: DEFAULT_FG, bg });
             self.draw_cell(x, y);
         }
     }
@@ -233,7 +240,7 @@ impl Console {
         let (_, bg) = self.colors();
         for y in 0..self.rows {
             for x in 0..self.cols {
-                self.set_cell(x, y, Cell { ch: b' ', fg: DEFAULT_FG, bg });
+                self.set_cell(x, y, Cell { ch: ' ', fg: DEFAULT_FG, bg });
             }
         }
         if self.view == 0 {
@@ -253,7 +260,7 @@ impl Console {
         let (_, bg) = self.colors();
         let last = self.rows - 1;
         for x in 0..MAX_COLS {
-            self.set_cell(x, last, Cell { ch: b' ', fg: DEFAULT_FG, bg });
+            self.set_cell(x, last, Cell { ch: ' ', fg: DEFAULT_FG, bg });
         }
         if self.view == 0 {
             self.target.fill_rect(0, self.top + last * GLYPH_HEIGHT, self.target.width(), GLYPH_HEIGHT, bg);
@@ -308,8 +315,8 @@ impl Console {
             for x in 0..self.cols {
                 // SAFETY: slot < HIST_LINES, x < cols <= MAX_COLS.
                 let c = unsafe { *self.hist.add(slot * MAX_COLS + x) };
-                if c.ch != b' ' || c.bg != DEFAULT_BG {
-                    self.target.draw_glyph(x * GLYPH_WIDTH, self.top + r * GLYPH_HEIGHT, font::glyph(c.ch), c.fg, c.bg);
+                if c.ch != ' ' || c.bg != DEFAULT_BG {
+                    self.target.draw_glyph(x * GLYPH_WIDTH, self.top + r * GLYPH_HEIGHT, font::glyph_char(c.ch), c.fg, c.bg);
                 }
             }
         }
@@ -320,13 +327,13 @@ impl Console {
         for y in 0..self.rows {
             for x in 0..self.cols {
                 let c = self.cell(x, y);
-                if c.ch != b' ' || c.bg != DEFAULT_BG {
-                    self.target.draw_glyph(x * GLYPH_WIDTH, self.top + y * GLYPH_HEIGHT, font::glyph(c.ch), c.fg, c.bg);
+                if c.ch != ' ' || c.bg != DEFAULT_BG {
+                    self.target.draw_glyph(x * GLYPH_WIDTH, self.top + y * GLYPH_HEIGHT, font::glyph_char(c.ch), c.fg, c.bg);
                 }
             }
         }
     }
-    fn put(&mut self, ch: u8) {
+    fn put(&mut self, ch: char) {
         if self.x >= self.cols {
             self.newline();
         }
@@ -453,41 +460,34 @@ impl Console {
     fn write_byte(&mut self, b: u8) {
         match self.state {
             State::Normal => {
-                if self.utf8_skip > 0 && (0x80..0xC0).contains(&b) {
-                    self.utf8_skip -= 1;
-                    return;
-                }
-                self.utf8_skip = 0;
-                match b {
-                    0x1B => self.state = State::Escape,
-                    b'\n' => self.newline(),
-                    b'\r' => self.x = 0,
-                    0x08 => {
+                let c = loop {
+                    match self.utf8.push(b) {
+                        Decode::Pending => return,
+                        Decode::Scalar(c) => break c,
+                        Decode::Invalid => break '\u{FFFD}',
+                        // A bad continuation does not consume an ASCII control
+                        // or the first byte of a new character. The decoder
+                        // has reset, so the same byte can only retry once.
+                        Decode::Reprocess => self.put('\u{FFFD}'),
+                    }
+                };
+                match c {
+                    '\u{1B}' => self.state = State::Escape,
+                    '\n' => self.newline(),
+                    '\r' => self.x = 0,
+                    '\u{08}' => {
                         if self.x >= self.cols {
                             self.x = self.cols - 1;
                         }
                         self.x = self.x.saturating_sub(1);
                     }
-                    b'\t' => {
+                    '\t' => {
                         let next = ((self.x / TAB_WIDTH) + 1) * TAB_WIDTH;
                         while self.x < next.min(self.cols) {
-                            self.put(b' ');
+                            self.put(' ');
                         }
                     }
-                    0x07 | 0x00 => {}
-                    0x20..=0x7E => self.put(b),
-                    0xC0..=0xDF => {
-                        self.utf8_skip = 1;
-                        self.put(0x80);
-                    }
-                    0xE0..=0xEF => {
-                        self.utf8_skip = 2;
-                        self.put(0x80);
-                    }
-                    0xF0..=0xF7 => {
-                        self.utf8_skip = 3;
-                        self.put(0x80);
-                    }
+                    ' '..='~' | '\u{80}'..='\u{10FFFF}' => self.put(c),
                     _ => {}
                 }
             }
@@ -644,6 +644,7 @@ pub fn write_bytes(bytes: &[u8]) {
 pub fn clear() {
     if let Some(c) = CONSOLE.lock().as_mut() {
         c.hide_cursor();
+        c.utf8 = Decoder::new();
         c.clear_screen();
         c.x = 0;
         c.y = 0;
@@ -679,13 +680,13 @@ fn paint_status(surface: &mut Surface, left: &str, right: &str) {
     let width = surface.width();
     surface.fill_rect(0, 0, width, GLYPH_HEIGHT * STATUS_ROWS, STATUS_BG);
     let cols = width / GLYPH_WIDTH;
-    for (i, b) in left.bytes().take(cols.saturating_sub(2)).enumerate() {
-        surface.draw_glyph((i + 1) * GLYPH_WIDTH, 0, font::glyph(b), STATUS_FG, STATUS_BG);
+    for (i, c) in left.chars().take(cols.saturating_sub(2)).enumerate() {
+        surface.draw_glyph((i + 1) * GLYPH_WIDTH, 0, font::glyph_char(c), STATUS_FG, STATUS_BG);
     }
-    let start = cols.saturating_sub(right.len() + 1);
-    for (i, b) in right.bytes().enumerate() {
+    let start = cols.saturating_sub(right.chars().count() + 1);
+    for (i, c) in right.chars().take(cols).enumerate() {
         if start + i < cols {
-            surface.draw_glyph((start + i) * GLYPH_WIDTH, 0, font::glyph(b), STATUS_FG, STATUS_BG);
+            surface.draw_glyph((start + i) * GLYPH_WIDTH, 0, font::glyph_char(c), STATUS_FG, STATUS_BG);
         }
     }
 }

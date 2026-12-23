@@ -8,7 +8,7 @@
 //!
 //! Байты с COM1 тоже превращаются в события (режим `make run-nographic`).
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch::cpu;
 use crate::arch::port::Port;
@@ -412,6 +412,75 @@ pub fn on_irq() {
     }
 }
 
+// Физические клавиши PS/2 set 1. Ctrl-команды, Alt-сочетания и COM1
+// не преобразуются; CapsLock применяется только к буквам.
+pub(crate) fn text_char(event: KeyEvent, ascii: u8, russian: bool) -> char {
+    if !russian || event.modifiers.ctrl || event.modifiers.alt || event.extended {
+        return char::from(ascii);
+    }
+    let code = event.scancode;
+    let letter = match code {
+        0x10..=0x1B => "йцукенгшщзхъ".chars().nth((code - 0x10) as usize),
+        0x1E..=0x28 => "фывапролджэ".chars().nth((code - 0x1E) as usize),
+        0x2C..=0x34 => "ячсмитьбю".chars().nth((code - 0x2C) as usize),
+        0x29 => Some('ё'),
+        _ => None,
+    };
+    if let Some(ch) = letter {
+        return if event.modifiers.shift ^ event.modifiers.caps_lock {
+            ch.to_uppercase().next().unwrap_or(ch)
+        } else {
+            ch
+        };
+    }
+    match (code, event.modifiers.shift) {
+        (0x03, true) => '"',
+        (0x04, true) => '№',
+        (0x05, true) => ';',
+        (0x07, true) => ':',
+        (0x08, true) => '?',
+        (0x2B, true) => '/',
+        (0x35, false) if ascii == b'/' => '.',
+        (0x35, true) if ascii == b'?' => ',',
+        _ => char::from(ascii),
+    }
+}
+
+// Separate from the canonical TTY. Accessed during an actual GUI enqueue
+// under the same WINDOWS lock as focus and the event queue.
+static GUI_RUSSIAN: AtomicBool = AtomicBool::new(false);
+
+fn gui_packet(event: KeyEvent) -> u64 {
+    use abi::sys::{EV_KEY, key_event};
+    if event.tty_layout_toggle {
+        GUI_RUSSIAN.fetch_xor(true, Ordering::Relaxed);
+    }
+    let ch = match event.key {
+        Key::Char(c) => c,
+        Key::Enter => 13,
+        Key::Backspace => 8,
+        Key::Tab => 9,
+        Key::Escape => 27,
+        _ => 0,
+    };
+    let legacy = (EV_KEY << 56)
+        | ((event.scancode as u64) << 16)
+        | ((event.modifiers.alt as u64) << 11)
+        | ((event.modifiers.shift as u64) << 10)
+        | ((event.modifiers.ctrl as u64) << 9)
+        | ((event.pressed as u64) << 8)
+        | (ch as u64);
+    if event.pressed && matches!(event.key, Key::Char(c) if c.is_ascii_graphic())
+        && GUI_RUSSIAN.load(Ordering::Relaxed)
+    {
+        let translated = text_char(event, ch, true);
+        if translated != char::from(ch) {
+            return key_event::with_scalar(legacy, translated);
+        }
+    }
+    legacy
+}
+
 /// Доставка клавиши. Порядок: глобальный Ctrl+C -> окно userland в фокусе
 /// (EV_KEY в его очередь) -> глобальная очередь для shell/tty.
 fn deliver(event: KeyEvent) {
@@ -433,26 +502,10 @@ fn deliver(event: KeyEvent) {
     if event.pressed && event.key == Key::Char(3) && crate::process::interrupt_foreground() {
         return;
     }
-    // E2b: фокус на userland-окне -> клавиша в его очередь, shell не будим.
-    if let Some(fid) = window::focused_id() {
-        if window::with_window(fid, |w| w.owner_pid).unwrap_or(0) != 0 {
-            let ch = match event.key {
-                Key::Char(c) => c,
-                Key::Enter => 13,
-                Key::Backspace => 8,
-                Key::Tab => 9,
-                Key::Escape => 27,
-                _ => 0,
-            };
-            window::post_event(fid, (abi::sys::EV_KEY << 56)
-                | ((event.scancode as u64) << 16)
-                | ((event.modifiers.alt as u64) << 11)
-                | ((event.modifiers.shift as u64) << 10)
-                | ((event.modifiers.ctrl as u64) << 9)
-                | ((event.pressed as u64) << 8)
-                | (ch as u64));
-            return;
-        }
+    // E2b: Decide focus, layout transition and enqueue as one operation.
+    // No target means the original event still goes to canonical TTY/shell.
+    if window::post_focused_key(|| gui_packet(event)) {
+        return;
     }
     EVENTS.fetch_add(1, Ordering::Relaxed);
     if !KEYBOARD.lock().queue.push(event) {

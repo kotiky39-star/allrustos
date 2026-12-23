@@ -2,8 +2,9 @@
 #![no_std]
 #![no_main]
 use userland::{create_window, window_fill, window_text, window_resize, destroy_window,
-    println, entry, Args, get_event, sleep_ms, error_text, clipboard_set, clipboard_get,
+    println, entry, Args, get_text_event, key_text, sleep_ms, error_text, clipboard_set, clipboard_get,
     open, read, write, close, theme_color};
+use userland::text as utf8;
 use userland::open_flags::{O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC};
 entry!(main);
 
@@ -43,8 +44,11 @@ fn len() -> usize { unsafe { *core::ptr::addr_of!(LEN) } }
 fn set_len(v: usize) { unsafe { *core::ptr::addr_of_mut!(LEN) = v; } }
 // SAFETY: один поток; addr_of!(POS) не создаёт ссылку, POS — Copy-статик этой же программы.
 fn pos() -> usize { unsafe { *core::ptr::addr_of!(POS) } }
-// SAFETY: один поток; POS меняется только здесь и в main, значение всегда <= len().
-fn set_pos(v: usize) { unsafe { *core::ptr::addr_of_mut!(POS) = v; } }
+fn set_pos(v: usize) {
+    let v = utf8::floor(bytes(), v);
+    // SAFETY: один поток; после нормализации v <= len() и не внутри UTF-8 скаляра.
+    unsafe { *core::ptr::addr_of_mut!(POS) = v; }
+}
 // SAFETY: один поток; CUR_W читается как Copy-статик, addr_of! ссылку не образует.
 fn cw() -> usize { unsafe { *core::ptr::addr_of!(CUR_W) as usize } }
 // SAFETY: один поток; CUR_H читается как Copy-статик, addr_of! ссылку не образует.
@@ -78,22 +82,27 @@ fn set_sel(a: usize, b: usize) {
         *core::ptr::addr_of_mut!(HAS_SEL) = a != b;
     }
 }
-// SAFETY: bp() — начало статического BUF[CAP]; все вызовы at() идут с i < len() <= CAP.
-fn at(i: usize) -> u8 { unsafe { *bp().add(i) } }
+fn bytes() -> &'static [u8] {
+    // SAFETY: один поток, len() <= CAP. Временный срез используется только
+    // для чтения и не сохраняется при удалении/вставке в статический буфер.
+    unsafe { core::slice::from_raw_parts(bp(), len()) }
+}
 fn vis_rows() -> usize { ((chh().saturating_sub(TOP_Y + 24)) / LINE_H).max(1) }
 
-/// B8: ширина визуальной строки в символах.
+/// B8: ширина визуальной строки в ячейках, индексы буфера остаются байтовыми.
 fn mc() -> usize { (cw().saturating_sub(TEXT_X + 8) / 8).max(1) }
-fn line_start(p: usize) -> usize { let mut i = p; while i > 0 { if at(i - 1) == b'\n' { break; } i -= 1; } i }
-fn line_end_from(s: usize) -> usize { let n = len(); let mut i = s; while i < n && at(i) != b'\n' { i += 1; } i }
-///.Visual rows одной логической строки (+1 — фантомная строка для каретки).
-fn rows_in(l: usize) -> usize { l / mc() + 1 }
+fn line_end_from(s: usize) -> usize {
+    let doc = bytes();
+    doc[s..].iter().position(|&b| b == b'\n').map_or(doc.len(), |i| s + i)
+}
+/// Пустая следующая строка ещё нужна для каретки после точно заполненной.
+fn rows_in(s: usize, e: usize) -> usize { utf8::cells(&bytes()[s..e]) / mc() + 1 }
 fn row_of(p: usize) -> usize {
     let m = mc(); let mut r = 0; let mut s = 0; let n = len();
     loop {
         let e = line_end_from(s);
-        if p <= e { return r + (p - s) / m; }
-        r += rows_in(e - s);
+        if p <= e { return r + utf8::cells(&bytes()[s..p]) / m; }
+        r += rows_in(s, e);
         if e >= n { return r; }
         s = e + 1;
     }
@@ -102,29 +111,34 @@ fn start_of_row(v: usize) -> usize {
     let m = mc(); let mut r = 0; let mut s = 0; let n = len();
     loop {
         let e = line_end_from(s);
-        let rows = rows_in(e - s);
-        if v < r + rows { return s + (v - r) * m; }
+        let rows = rows_in(s, e);
+        if v < r + rows { return s + utf8::advance(&bytes()[s..e], (v - r) * m); }
         r += rows;
         if e >= n { return n; }
         s = e + 1;
     }
 }
-fn row_end(s: usize) -> usize { let e = line_end_from(line_start(s)); (s + mc()).min(e) }
+fn row_end(s: usize) -> usize {
+    s + utf8::advance(&bytes()[s..line_end_from(s)], mc())
+}
 fn total_rows() -> usize {
     let mut r = 0; let mut s = 0; let n = len();
-    loop { let e = line_end_from(s); r += rows_in(e - s); if e >= n { return r; } s = e + 1; }
+    loop { let e = line_end_from(s); r += rows_in(s, e); if e >= n { return r; } s = e + 1; }
 }
-fn insert_at(p: usize, b: u8) -> bool {
-    let n = len(); if n >= CAP || p > n { return false; }
-    // SAFETY: выше проверено n < CAP и p <= n, поэтому индексы (p..=n) внутри BUF[CAP].
-    unsafe { let mut i = n; while i > p { *bp().add(i) = *bp().add(i - 1); i -= 1; } *bp().add(p) = b; }
-    set_len(n + 1); true
+fn byte_at_column(s: usize, e: usize, col: usize) -> usize {
+    s + utf8::advance(&bytes()[s..e], col)
 }
-fn remove_at(p: usize) -> bool {
-    let n = len(); if p >= n { return false; }
-    // SAFETY: проверено p < n <= CAP; цикл пишет только в индексы p..n-1 внутри BUF[CAP].
-    unsafe { let mut i = p; while i + 1 < n { *bp().add(i) = *bp().add(i + 1); i += 1; } }
-    set_len(n - 1); true
+fn insert_at(p: usize, added: &[u8]) -> bool {
+    let n = len();
+    if p > n || added.len() > CAP - n { return false; }
+    // SAFETY: p <= n and n + added.len() <= CAP; copy() supports overlapping
+    // document ranges. Added bytes come from a key or the separate clipboard buffer.
+    unsafe {
+        core::ptr::copy(bp().add(p), bp().add(p + added.len()), n - p);
+        core::ptr::copy_nonoverlapping(added.as_ptr(), bp().add(p), added.len());
+    }
+    set_len(n + added.len());
+    true
 }
 fn delete_range(a: usize, b: usize) {
     let n = len(); if a >= b || b > n { return; }
@@ -227,7 +241,7 @@ fn index_at(x: i32, y: i32) -> usize {
     let s = start_of_row(v);
     let e = row_end(s);
     let col = if x < TEXT_X as i32 { 0 } else { ((x - TEXT_X as i32) as usize) / 8 };
-    s + col.min(e - s)
+    byte_at_column(s, e, col)
 }
 fn redraw(win: u64, follow: bool) {
     let (w, h) = (cw(), chh());
@@ -267,22 +281,14 @@ fn redraw(win: u64, follow: bool) {
         if v >= total { break; }
         let s = start_of_row(v);
         let e = row_end(s);
-        let mut i = s;
         let mut x = TEXT_X;
-        while i < e {
-            let selected = has_sel() && i >= sa && i < sb;
-            let mut j = i + 1;
-            while j < e && (has_sel() && j >= sa && j < sb) == selected { j += 1; }
-            // SAFETY: i и j лежат в [s, e], а e = row_end(s) <= len() <= CAP,
-            // значит bp().add(i) с длиной j - i внутри статического BUF[CAP].
-            let slice = unsafe { core::slice::from_raw_parts(bp().add(i), j - i) };
+        utf8::runs(bytes(), s, e, (sa, sb), |line, cells, selected| {
             let fg = if selected { text | REV } else { text };
-            window_text(win, x as u32, y as u32, slice, fg);
-            x += (j - i) * 8;
-            i = j;
-        }
+            window_text(win, x as u32, y as u32, line, fg);
+            x += cells * 8;
+        });
         if cr == v {
-            let col = (p - s).min(m);
+            let col = utf8::cells(&bytes()[s..p]).min(m);
             window_fill(win, (TEXT_X + col * 8) as u32, (y + LINE_H - 2) as u32, 8, 2, caret);
         }
         y += LINE_H;
@@ -321,7 +327,7 @@ fn redraw(win: u64, follow: bool) {
         for &b in b"Ln " { lb[k] = b; k += 1; }
         k += utoa(vr + 1, &mut lb[k..]);
         for &b in b"  Col " { lb[k] = b; k += 1; }
-        k += utoa(p - start_of_row(vr) + 1, &mut lb[k..]);
+        k += utoa(utf8::cells(&bytes()[start_of_row(vr)..p]) + 1, &mut lb[k..]);
         let lx = w.saturating_sub(k * 8 + 16);
         window_text(win, lx as u32, by as u32, &lb[..k], dim);
     }
@@ -336,7 +342,7 @@ fn main(args: Args) -> i32 {
     redraw(win, true);
     println!("notes: drag=select, Ctrl+A/C/V/X, Ctrl+S/O, wheel, Esc quits");
     loop {
-        let ev = get_event(win);
+        let ev = get_text_event(win as u32);
         if (ev as i64) < 0 { break; }
         let kind = ev >> 56;
         if kind == 0 { sleep_ms(20); continue; }
@@ -415,8 +421,11 @@ fn main(args: Args) -> i32 {
                     if r > 0 {
                         delete_sel_if_any();
                         let mut p = pos();
-                        for &b in &tmp[..r as usize] {
-                            if b == b'\n' || b == b'\t' || (0x20..0x7F).contains(&b) { if insert_at(p, b) { p += 1; } }
+                        for (raw, scalar) in utf8::scalars(&tmp[..(r as usize).min(CAP)]) {
+                            if scalar.is_some_and(|c| c == '\n' || c == '\t' || !c.is_control()) {
+                                if !insert_at(p, raw) { break; }
+                                p += raw.len();
+                            }
                         }
                         set_pos(p);
                     }
@@ -441,31 +450,42 @@ fn main(args: Args) -> i32 {
             let mut dirty = true;
             if c == 8 {
                 if delete_sel_if_any() { p = pos(); }
-                else if p > 0 && remove_at(p - 1) { p -= 1; }
+                else if p > 0 {
+                    let before = utf8::previous(bytes(), p);
+                    delete_range(before, p);
+                    p = before;
+                }
             } else if c == 13 {
                 delete_sel_if_any(); p = pos();
-                if insert_at(p, b'\n') { p += 1; }
-            } else if (0x20..0x7F).contains(&c) {
+                if insert_at(p, b"\n") { p += 1; }
+            } else if let Some(ch) = key_text(ev).or_else(|| (0x20..0x7F).contains(&c).then_some(char::from(c))) {
                 delete_sel_if_any(); p = pos();
-                if insert_at(p, c) { p += 1; }
+                let mut encoded = [0; 4];
+                let raw = ch.encode_utf8(&mut encoded).as_bytes();
+                if insert_at(p, raw) { p += raw.len(); }
             } else if c == 0 {
                 // SAFETY: один поток; SEL_A читается только при has_sel(), адрес через addr_of!.
                 let a = if has_sel() { unsafe { *core::ptr::addr_of!(SEL_A) } } else { p };
-                let m = mc();
                 match sc {
-                    0x4B => { if p > 0 { p -= 1; } }
-                    0x4D => { if p < n { p += 1; } }
-                    0x47 => { let ls = line_start(p); p = ls + ((p - ls) / m) * m; }
-                    0x4F => { let ls = line_start(p); let rs = ls + ((p - ls) / m) * m; p = row_end(rs); }
+                    0x4B => { p = utf8::previous(bytes(), p); }
+                    0x4D => { if p < n { p += utf8::advance(&bytes()[p..], 1); } }
+                    0x47 => { p = start_of_row(row_of(p)); }
+                    0x4F => { p = row_end(start_of_row(row_of(p))); }
                     0x48 => {
                         let v = row_of(p);
-                        if v > 0 { let s = start_of_row(v - 1); let e = row_end(s); let col = (p - start_of_row(v)).min(e - s); p = s + col; }
+                        if v > 0 { let s = start_of_row(v - 1); let e = row_end(s); let col = utf8::cells(&bytes()[start_of_row(v)..p]); p = byte_at_column(s, e, col); }
                     }
                     0x50 => {
                         let v = row_of(p);
-                        if v + 1 < total_rows() { let s = start_of_row(v + 1); let e = row_end(s); let col = (p - start_of_row(v)).min(e - s); p = s + col; }
+                        if v + 1 < total_rows() { let s = start_of_row(v + 1); let e = row_end(s); let col = utf8::cells(&bytes()[start_of_row(v)..p]); p = byte_at_column(s, e, col); }
                     }
-                    0x53 => { if !delete_sel_if_any() { let _ = remove_at(p); } p = pos(); }
+                    0x53 => {
+                        if !delete_sel_if_any() {
+                            let after = p + utf8::advance(&bytes()[p..], 1);
+                            delete_range(p, after);
+                        }
+                        p = pos();
+                    }
                     _ => { dirty = false; }
                 }
                 if matches!(sc, 0x4B | 0x4D | 0x47 | 0x4F | 0x48 | 0x50) {

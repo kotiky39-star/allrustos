@@ -224,11 +224,11 @@ impl Surface {
     }
 
     /// Глиф 8×16 (цвета 0xRRGGBB), с отсечением.
-    pub fn draw_glyph(&mut self, x: usize, y: usize, glyph: &[u8; GLYPH_HEIGHT], fg: u32, bg: u32) {        self.dirty = self.dirty.union(Rect { x, y, w: 8, h: 16 });
-
-        if x + GLYPH_WIDTH > self.width || y + GLYPH_HEIGHT > self.height {
+    pub fn draw_glyph(&mut self, x: usize, y: usize, glyph: &[u8; GLYPH_HEIGHT], fg: u32, bg: u32) {
+        if self.width.saturating_sub(x) < GLYPH_WIDTH || self.height.saturating_sub(y) < GLYPH_HEIGHT {
             return;
         }
+        self.dirty = self.dirty.union(Rect { x, y, w: GLYPH_WIDTH, h: GLYPH_HEIGHT });
         let fg = self.format.encode(fg);
         let bg = self.format.encode(bg);
         self.generation += 1;
@@ -240,11 +240,48 @@ impl Surface {
         }
     }
 
-    /// ASCII-символ встроенным шрифтом 8×16.
-    pub fn draw_char(&mut self, x: usize, y: usize, c: u8, fg: u32, bg: u32) {        self.dirty = self.dirty.union(Rect { x, y, w: 8, h: 16 });
+    /// Blend one complete title glyph into the existing opaque surface.
+    /// No damage is recorded for clipped, empty, or unchanged masks.
+    pub(crate) fn draw_title_coverage(&mut self, x: usize, y: usize, w: usize, h: usize, mask: &[u8], rgb: u32) {
+        if w == 0 || h == 0 || self.width.saturating_sub(x) < w || self.height.saturating_sub(y) < h
+            || w.checked_mul(h) != Some(mask.len()) { return; }
+        let color = self.format.encode(rgb);
+        let mut changed = false;
+        for dy in 0..h {
+            let at = (y + dy) * self.width + x;
+            for dx in 0..w {
+                let alpha = mask[dy * w + dx];
+                if alpha == 0 { continue; }
+                let pixel = &mut self.pixels[at + dx];
+                let value = alpha_blend(*pixel, color, u32::from(alpha));
+                if *pixel != value {
+                    *pixel = value;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.dirty = self.dirty.union(Rect { x, y, w, h });
+            self.generation += 1;
+        }
+    }
 
+    /// ASCII-символ встроенным шрифтом 8×16.
+    pub fn draw_char(&mut self, x: usize, y: usize, c: u8, fg: u32, bg: u32) {
         let glyph = crate::font::glyph(c);
         self.draw_glyph(x, y, glyph, fg, bg);
+    }
+
+    /// Native app line: one scalar advances 8 px, unsupported scalars use
+    /// one fallback cell. Clip whole cells without marking unpainted damage.
+    pub(crate) fn draw_window_text(&mut self, x: usize, y: usize, s: &str, fg: u32, bg: u32) {
+        if self.height.saturating_sub(y) < GLYPH_HEIGHT {
+            return;
+        }
+        let cells = self.width.saturating_sub(x) / GLYPH_WIDTH;
+        for (i, ch) in s.chars().take(cells).enumerate() {
+            self.draw_glyph(x + i * GLYPH_WIDTH, y, crate::font::glyph_char(ch), fg, bg);
+        }
     }
 
     /// Копирование прямоугольника из `src` с отсечением по обеим поверхностям.

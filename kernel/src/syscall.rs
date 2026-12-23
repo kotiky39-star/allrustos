@@ -384,7 +384,7 @@ fn sys_get_event(arg: u64) -> SysResult {
         Some(o) if o == pid => {}
         _ => return Err(errno::EINVAL),
     }
-    Ok(window::pop_event(id).unwrap_or(0))
+    Ok(abi::sys::key_event::view(arg, window::pop_event(id).unwrap_or(0)))
 }
 
 
@@ -408,9 +408,7 @@ fn sys_window_text(id: u64, pos: u64, ptr: u64, len_fg: u64) -> SysResult {
         _ => return Err(errno::EPERM),
     }
     window::with_surface_mut(id as u32, |surface| {
-        for (j, b) in s.bytes().enumerate() {
-            surface.draw_char(x.saturating_add(j * 8), y, b, fg, bg);
-        }
+        surface.draw_window_text(x, y, &s, fg, bg);
     })
     .ok_or(errno::EINVAL)?;
     window::bump();

@@ -13,47 +13,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use abi::sys::errno;
 
-use crate::keyboard::{self, Key, KeyEvent};
+use crate::keyboard::{self, Key, text_char};
 use crate::scheduler;
 use crate::sync::SpinLock;
 
 const MAX_LINE: usize = 1024;
 // Раскладка канонического TTY; ABI событий GUI и редактор shell не меняются.
 static RUSSIAN: AtomicBool = AtomicBool::new(false);
-
-// Физические клавиши PS/2 set 1. Ctrl-команды, Alt-сочетания и COM1
-// не преобразуются; CapsLock применяется только к буквам.
-fn text_char(event: KeyEvent, ascii: u8, russian: bool) -> char {
-    if !russian || event.modifiers.ctrl || event.modifiers.alt || event.extended {
-        return char::from(ascii);
-    }
-    let code = event.scancode;
-    let letter = match code {
-        0x10..=0x1B => "йцукенгшщзхъ".chars().nth((code - 0x10) as usize),
-        0x1E..=0x28 => "фывапролджэ".chars().nth((code - 0x1E) as usize),
-        0x2C..=0x34 => "ячсмитьбю".chars().nth((code - 0x2C) as usize),
-        0x29 => Some('ё'),
-        _ => None,
-    };
-    if let Some(ch) = letter {
-        return if event.modifiers.shift ^ event.modifiers.caps_lock {
-            ch.to_uppercase().next().unwrap_or(ch)
-        } else {
-            ch
-        };
-    }
-    match (code, event.modifiers.shift) {
-        (0x03, true) => '"',
-        (0x04, true) => '№',
-        (0x05, true) => ';',
-        (0x07, true) => ':',
-        (0x08, true) => '?',
-        (0x2B, true) => '/',
-        (0x35, false) if ascii == b'/' => '.',
-        (0x35, true) if ascii == b'?' => ',',
-        _ => char::from(ascii),
-    }
-}
 
 fn erase_character(line: &mut Vec<u8>) -> bool {
     let Some(last) = line.pop() else { return false };

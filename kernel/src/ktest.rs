@@ -26,6 +26,7 @@ static TESTS: &[TestEntry] = &[
     TestEntry { name: "gfxs",     run: wrap_gfx_shadow },
     TestEntry { name: "theme",    run: wrap_theme },
     TestEntry { name: "wallpaper",run: wrap_wallpaper },
+    TestEntry { name: "font",     run: wrap_font },
     TestEntry { name: "msi",      run: wrap_msi },
     TestEntry { name: "pci",      run: wrap_pci },
     TestEntry { name: "tlb",      run: wrap_tlb },
@@ -82,6 +83,12 @@ fn wrap_gfx_shadow() -> TestResult {
 fn wrap_theme() -> TestResult {
     crate::theme::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
+fn wrap_font() -> TestResult {
+    crate::font::self_test().map_err(|s| s.to_string())?;
+    crate::desktop::title_font_self_test().map_err(|s| s.to_string())?;
+    Ok("Console and Onest glyph banks passed".to_string())
+}
+
 fn wrap_wallpaper() -> TestResult {
     crate::desktop::wallpaper_self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }

@@ -15,6 +15,9 @@ use core::fmt::{self, Write};
 pub use abi::sys::{errno, open_flags, seek};
 use abi::sys::*;
 
+/// UTF-8 cell layout for native fixed-grid editors.
+pub mod text;
+
 /// Системный вызов без аргументов.
 #[inline(always)]
 pub fn syscall0(number: u64) -> i64 {
@@ -361,8 +364,16 @@ pub fn get_event(id: u64) -> u64 {
     syscall1(abi::sys::SYS_GET_EVENT, id) as u64
 }
 
+/// Opt in to optional Unicode on EV_KEY; old kernels still return legacy ASCII.
+pub fn get_text_event(id: u32) -> u64 {
+    get_event(abi::sys::key_event::request(id))
+}
+
+pub use abi::sys::key_event::scalar as key_text;
+
 
 /// E3: рисует текст в окне (шрифт 8x16). fg=0 -> цвет темы по умолчанию.
+/// Draw a UTF-8 line, advancing one 8×16 cell per scalar; complete visible cells only.
 pub fn window_text(id: u64, x: u32, y: u32, text: &[u8], fg: u32) -> i64 {
     let pos = ((y as u64) << 32) | (x as u64 & 0xFFFFFFFF);
     let len_fg = ((fg as u64) << 32) | (text.len() as u64 & 0xFFFFFFFF);

@@ -1,4 +1,4 @@
-//! Встроенный растровый шрифт 8x16 (ASCII 32..=126).
+//! Встроенный растровый шрифт 8x16: ASCII и русский алфавит.
 //!
 //! Глифы — классический VGA-шрифт 8x16 (дизайн IBM PC ROM), каждая строка глифа —
 //! один байт, старший бит = левый пиксель. Таблица полная, без пропусков.
@@ -121,4 +121,38 @@ pub fn glyph(c: u8) -> &'static [u8; 16] {
     } else {
         &UNKNOWN_GLYPH
     }
+}
+
+#[path = "fonts/cyrillic_8x16.rs"]
+mod cyrillic_8x16;
+
+/// Shared fixed-grid glyph for Console and native apps. ASCII keeps the VGA table.
+pub fn glyph_char(c: char) -> &'static [u8; 16] {
+    use cyrillic_8x16::RUSSIAN_8X16;
+    match c as u32 {
+        0x20..=0x7E => glyph(c as u8),
+        v @ 0x0410..=0x044F => &RUSSIAN_8X16[(v - 0x0410) as usize],
+        0x0401 => &RUSSIAN_8X16[64],
+        0x0451 => &RUSSIAN_8X16[65],
+        _ => &UNKNOWN_GLYPH,
+    }
+}
+
+/// Verify exact Russian lookup order, both Ё forms and fallback.
+pub fn self_test() -> Result<(), &'static str> {
+    let mut hash = 0xcbf29ce484222325u64;
+    for value in (0x0410..=0x044f).chain([0x0401, 0x0451]) {
+        let ch = char::from_u32(value).ok_or("font scalar")?;
+        let mask = glyph_char(ch);
+        if *mask == UNKNOWN_GLYPH || *mask == [0; 16] {
+            return Err("blank or fallback Cyrillic glyph");
+        }
+        for &byte in mask {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+    if hash != 0xd967271d6d871ec3 || glyph_char('Z') != glyph(b'Z') || *glyph_char('界') != UNKNOWN_GLYPH {
+        return Err("console font lookup checksum");
+    }
+    Ok(())
 }

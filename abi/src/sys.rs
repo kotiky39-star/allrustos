@@ -209,6 +209,44 @@ pub const EV_KEY: u64 = 5;
 /// F4: колесо мыши (bits 0..7 = дельта i8, вверх положительно).
 pub const EV_SCROLL: u64 = 6;
 
+/// Optional text view of SYS_GET_EVENT (same syscall number and event kind).
+/// GET_EVENT still selects the window with the low u32. Only a caller that
+/// passes this exact high signature can see the reserved EV_KEY text field.
+pub mod key_event {
+    use super::EV_KEY;
+
+    const TEXT_TAG: u64 = 0x5141_4854_0000_0000; // "QAHT", high 32 bits only.
+    const TEXT_SHIFT: u32 = 24;
+    const SCALAR_MASK: u64 = 0x1F_FFFF;
+    const TEXT_MASK: u64 = SCALAR_MASK << TEXT_SHIFT;
+
+    pub const fn request(id: u32) -> u64 { TEXT_TAG | id as u64 }
+
+    pub const fn view(request: u64, event: u64) -> u64 {
+        if event >> 56 == EV_KEY && request & !0xFFFF_FFFF != TEXT_TAG {
+            event & !TEXT_MASK
+        } else {
+            event
+        }
+    }
+
+    /// Keep ASCII, physical scan code and modifiers even when a translated
+    /// scalar is attached. NUL denotes the original, unextended event.
+    pub const fn with_scalar(event: u64, c: char) -> u64 {
+        (event & !TEXT_MASK) | ((c as u64) << TEXT_SHIFT)
+    }
+
+    pub fn scalar(event: u64) -> Option<char> {
+        let pressed = event & (1 << 8) != 0;
+        let shortcut = event & ((1 << 9) | (1 << 11)) != 0;
+        if event >> 56 != EV_KEY || !pressed || shortcut {
+            return None;
+        }
+        let value = ((event >> TEXT_SHIFT) & SCALAR_MASK) as u32;
+        char::from_u32(value).filter(|c| !c.is_control())
+    }
+}
+
 /// Стандартные дескрипторы.
 pub const STDIN: u64 = 0;
 pub const STDOUT: u64 = 1;

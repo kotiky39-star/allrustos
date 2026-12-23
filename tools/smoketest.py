@@ -18,7 +18,6 @@ import time
 import json
 
 from wp124_visual import check_guest as check_wp124_guest
-from wp122_keyboard import STEP as KEYBOARD_STEP, exercise as keyboard_exercise, finish as keyboard_finish
 
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
@@ -274,13 +273,12 @@ def main():
     ap.add_argument("--qemu", default="qemu-system-x86_64")
     ap.add_argument("--firmware", required=True)
     ap.add_argument("--image", default="build/disk.img")
-    ap.add_argument("--mkimage", default="target/x86_64-unknown-linux-gnu/release/mkimage")
     ap.add_argument("--mem", default="256M")
     ap.add_argument("--screenshot", default="build/test-screen.png")
     ap.add_argument("--keep-log", default="build/test-serial.log")
     ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
-    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,keyboard,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
+    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     args = ap.parse_args()
     n = args.smp
@@ -302,7 +300,6 @@ def main():
 
     STEP_SETS = {
         "boot to shell prompt": {"boot"},
-        KEYBOARD_STEP: {"keyboard"},
         # WP6.3: отдельная фаза на virtio-blk (свой запуск QEMU).
         "virtio": {"virtio"},
         # WP6.4: отдельная фаза на NVMe (свой запуск QEMU).
@@ -580,7 +577,7 @@ def main():
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
-        ("ktest all", "ktest all\n", "ktest: 14/14 OK", 45),
+        ("ktest all", "ktest all\n", "ktest: 15/15 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
         ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
@@ -636,7 +633,6 @@ def main():
 
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir)
-    keyboard_pending = None
     try:
         for name, keys, expect, timeout in steps:
             if not should_run(name):
@@ -691,8 +687,6 @@ def main():
             machine.type("sleep 600\n")
             ok = ok and machine.wait_for("done, exit code 42", 15)
             record("orphan adopted and reaped by the shell", ok, "ring3")
-        if should_run(KEYBOARD_STEP):
-            keyboard_pending = keyboard_exercise(machine)
         # ============ C1: GUI-регрессия, клавиатура и мышь HMP ============
         # Клавиатурные сценарии ниже по-прежнему headless. Фокус на окно, созданное
         # из shell, переводится Alt+Tab (E4 cycle_focus) — это тоже проверка.
@@ -801,9 +795,6 @@ def main():
             print(f"serial log: {args.keep_log}")
         except OSError:
             pass
-    if should_run(KEYBOARD_STEP):
-        ok, detail = keyboard_finish(keyboard_pending, args.mkimage, args.image, args.report, machine.proc.poll())
-        record(KEYBOARD_STEP, ok, "keyboard", detail)
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
 

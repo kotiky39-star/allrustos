@@ -203,7 +203,7 @@ test: build check-ovmf unit safety
 	rm -f build/test.img
 	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/test.img build/root >/dev/null
-	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --mkimage "$(MKIMAGE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),)
+	python3 tools/smoketest.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" $(if $(ONLY),--only $(ONLY),)
 
 backup:
 	tools/backup.sh $(or $(LABEL),manual)

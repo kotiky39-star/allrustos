@@ -535,12 +535,26 @@ fn check_pair(a: WindowId, b: WindowId, g0: u64) -> Result<&'static str, &'stati
 /// Прямой замок WINDOWS, БЕЗ bump(): события не меняют картинку.
 pub fn post_event(id: WindowId, packed: u64) {
     let mut ws = WINDOWS.lock();
-    if let Some(w) = ws.iter_mut().find(|w| w.id == id) {
-        if w.owner_pid != 0 {
-            if w.event_queue.len() >= 256 { w.event_queue.remove(0); }
-            w.event_queue.push(packed);
-        }
+    if let Some(w) = ws.iter_mut().find(|w| w.id == id && w.owner_pid != 0) {
+        queue_event(w, packed);
     }
+}
+
+fn queue_event(w: &mut Window, packed: u64) {
+    if w.event_queue.len() >= 256 { w.event_queue.remove(0); }
+    w.event_queue.push(packed);
+}
+
+/// A physical keyboard event is packaged only after confirming the focused
+/// user window. The closure must not call anything that acquires WINDOWS.
+pub(crate) fn post_focused_key(pack: impl FnOnce() -> u64) -> bool {
+    let mut ws = WINDOWS.lock();
+    let Some(w) = ws.iter_mut().find(|w| w.focused) else { return false };
+    if w.owner_pid == 0 || w.state == WindowState::Minimized {
+        return false;
+    }
+    queue_event(w, pack());
+    true
 }
 
 /// E2a: FIFO-снятие события. None = пусто. Тоже без bump().
