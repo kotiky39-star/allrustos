@@ -8,9 +8,20 @@ R_X86_64_RELATIVE. Главный инвариант: в загружаемых 
 остаться абсолютных указателей на образ (0xFFFFFFFF8…) вне слотов
 релокаций — такой указатель при slide != 0 указывал бы на старую базу.
 Исключения, где link-time адреса законны: сама таблица .rela.dyn
-(r_offset/addend), .dynamic (DT_* читает загрузчик из файла, ядро не
-использует) и таблица kallsyms (абсолютные адреса до WP10.3.3, где
-формат перейдёт на offset от базы). Только стандартная библиотека.
+(r_offset/addend) и .dynamic (DT_* читает загрузчик из файла, ядро не
+использует). Таблица kallsyms с WP10.3.3 хранит offset от link-base
+(KSYMTAB3) и из проверки НЕ исключена: абсолютный указатель в ней —
+такой же непокрытый указатель, как везде.
+
+Исполняемый сегмент сканируется иначе, чем данные: сырой поиск
+8-байтовых значений в потоке инструкций даёт ложные срабатывания на
+границах инструкций (например `movq $-1, -0x80(%rbp)` читается как
+указатель 0xffffffff8045c748). В коде абсолютный адрес образа может
+жить только как imm64 инструкции movabs (REX.W + B8..BF) — её и ищем;
+ссылки на символы при PIC rip-relative, а imm32-константы вида
+link-base в сравнениях сканер не отличает от адресов символов и не
+проверяет (slide-aware потребители — код 10.3.3, не сканер).
+Только стандартная библиотека.
 """
 import struct
 import sys
@@ -22,7 +33,6 @@ DT_NULL = 0
 DT_RELA = 7
 DT_RELASZ = 8
 R_X86_64_RELATIVE = 8
-KSYM_MAGIC = b"KSYMTAB2"
 
 
 def check(data):
@@ -37,19 +47,19 @@ def check(data):
     loads = []
     dynamic = None
     for i in range(e_phnum):
-        p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, _align = \
+        p_type, p_flags, p_offset, p_vaddr, _paddr, p_filesz, p_memsz, _align = \
             struct.unpack_from("<IIQQQQQQ", data, e_phoff + i * 56)
         if p_type == PT_LOAD:
-            loads.append((p_offset, p_vaddr, p_filesz, p_memsz))
+            loads.append((p_offset, p_vaddr, p_filesz, p_memsz, p_flags))
         elif p_type == PT_DYNAMIC:
             dynamic = (p_offset, p_vaddr, p_filesz)
     if not loads or dynamic is None:
         raise ValueError("kernel image has no PT_LOAD/PT_DYNAMIC")
-    vmin = min(v for _o, v, _f, _m in loads)
-    vmax = max(v + m for _o, v, _f, m in loads)
+    vmin = min(v for _o, v, _f, _m, _fl in loads)
+    vmax = max(v + m for _o, v, _f, m, _fl in loads)
 
     def va_to_off(va, length):
-        for p_offset, p_vaddr, p_filesz, _m in loads:
+        for p_offset, p_vaddr, p_filesz, _m, _fl in loads:
             if p_vaddr <= va and va + length <= p_vaddr + p_filesz:
                 return p_offset + (va - p_vaddr)
         return None
@@ -81,17 +91,17 @@ def check(data):
 
     # Диапазоны VA, где link-time адреса законны.
     excluded = [(rela, rela + relasz), (dyn_va, dyn_va + dyn_sz)]
-    at = data.find(KSYM_MAGIC)
-    if at >= 0:
-        _count, names_off, names_len = struct.unpack_from("<III", data, at + 8)
-        end = at + names_off + names_len
-        for p_offset, p_vaddr, p_filesz, _m in loads:
-            if p_offset <= at < p_offset + p_filesz:
-                excluded.append((p_vaddr + (at - p_offset), p_vaddr + (end - p_offset)))
 
     hits = []
-    for p_offset, p_vaddr, p_filesz, _m in loads:
+    for p_offset, p_vaddr, p_filesz, _m, p_flags in loads:
         seg = data[p_offset:p_offset + p_filesz]
+        if p_flags & 1:  # PF_X: код — только movabs imm64 (см. заголовок)
+            for idx in range(len(seg) - 9):
+                if seg[idx] in (0x48, 0x49) and 0xB8 <= seg[idx + 1] <= 0xBF:
+                    value = struct.unpack_from("<Q", seg, idx + 2)[0]
+                    if vmin <= value < vmax:
+                        hits.append((p_vaddr + idx, value))
+            continue
         start = 0
         while True:
             idx = seg.find(b"\xff\xff\xff\xff", start)

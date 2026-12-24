@@ -13,8 +13,32 @@ pub const ISLAND_Y: usize = 16; // 16 px от нижнего края панел
 pub const ISLAND_H: usize = 48;
 pub const CORE_W: usize = 48;
 pub const GAP: usize = 12;
-pub const REGULATOR_SIZE: usize = 56;
-pub const REGULATOR_MARGIN: usize = 16;
+
+// WP15.7/WP14.3 «верх стола» (docs/DESIGN.md): сплошной панели сверху нет,
+// часы стоят по центру экрана, рядом — компактная кнопка «Пульт». Полоса
+// между строкой состояния (16 px) и окном консоли (y=40): часы 20..36,
+// кнопка 17..39. Геометрия — единственный источник для отрисовки, hit-test
+// в input.rs и hover-сигнатуры композитора.
+pub const CLOCK_W: usize = 40; // «ЧЧ:ММ», 5 глифов 8×16
+pub const CLOCK_Y: usize = 20;
+pub const PULSER_BTN_W: usize = 76;
+pub const PULSER_BTN_H: usize = 22;
+pub const PULSER_BTN_Y: usize = 17;
+
+/// Левый край часов: центр часов совпадает с центром экрана.
+pub fn clock_x(screen_w: usize) -> usize {
+    screen_w.saturating_sub(CLOCK_W) / 2
+}
+
+/// Кнопка «Пульт» справа от часов, с зазором GAP.
+pub fn pulser_button_rect(screen_w: usize) -> (usize, usize, usize, usize) {
+    (clock_x(screen_w) + CLOCK_W + GAP, PULSER_BTN_Y, PULSER_BTN_W, PULSER_BTN_H)
+}
+
+pub fn pulser_button_hit(mx: i32, my: i32, screen_w: usize) -> bool {
+    let (x, y, w, h) = pulser_button_rect(screen_w);
+    mx >= x as i32 && mx < (x + w) as i32 && my >= y as i32 && my < (y + h) as i32
+}
 
 mod heliosphere;
 pub(crate) mod ink;
@@ -63,8 +87,10 @@ pub fn taskbar_button_rect(i: usize) -> (usize, usize, usize, usize) {
 }
 
 pub fn taskbar_capacity(screen_w: usize) -> usize {
-    let tray_w = 160; // ширина трея
-    let available = screen_w.saturating_sub(TASKS_X).saturating_sub(tray_w).saturating_sub(REGULATOR_SIZE + REGULATOR_MARGIN + GAP);
+    // WP15.7: трея и фейкового регулятора-динамика справа больше нет
+    // (docs/DESIGN.md: неработающие регуляторы не рисуем), часы ушли наверх.
+    // Остров задач может занимать панель до правого поля 16 px.
+    let available = screen_w.saturating_sub(TASKS_X).saturating_sub(16);
     available / (TASK_TILE_W + TASK_TILE_GAP)
 }
 
@@ -133,33 +159,17 @@ pub fn draw_taskbar(surface: &mut Surface) {
         crate::icons::draw(surface, bx + (bw - 24) / 2, by + 8, crate::icons::for_title(title), fg);
     }
 
-    // Остров 3: «Трей» (Tray) + Регулятор справа
-    let tray_w = 140;
-    let reg_size = REGULATOR_SIZE;
-    let tray_x = w.saturating_sub(reg_size + REGULATOR_MARGIN + GAP + tray_w);
-    
-    gfx::rect_rounded_fill(surface, tray_x, island_y, tray_w, ISLAND_H, theme::radius::LG, theme::elevated());
-    gfx::rect_rounded_outline(surface, tray_x, island_y, tray_w, ISLAND_H, theme::radius::LG, theme::border());
-
-    // Сеть и диск в трее
-    let tray_icons_y = island_y + 12;
-    crate::icons::draw(surface, tray_x + 12, tray_icons_y, &crate::icons::DISK, theme::text_dim());
-    crate::icons::draw(surface, tray_x + 36, tray_icons_y, &crate::icons::SPEAKER, theme::text_dim());
-    gfx::vline(surface, tray_x + 64, island_y + 10, 28, theme::border());
-
-    // Часы в трее
-    update_clock(surface, tray_x + 72, island_y + 16);
-
-    // Регулятор (Regulator) 56 px в правом нижнем углу
-    let reg_x = w.saturating_sub(reg_size + REGULATOR_MARGIN);
-    let reg_y = bar_top + (TASKBAR_HEIGHT - reg_size) / 2;
-    gfx::circle_filled(surface, (reg_x + reg_size / 2) as i32, (reg_y + reg_size / 2) as i32, (reg_size / 2) as i32, theme::elevated());
-    gfx::circle_outline(surface, (reg_x + reg_size / 2) as i32, (reg_y + reg_size / 2) as i32, (reg_size / 2) as i32, theme::accent());
-    // Иконка динамика / звук на регуляторе
-    crate::icons::draw(surface, reg_x + 16, reg_y + 16, &crate::icons::SPEAKER, theme::accent());
+    // WP15.7: острова трея и регулятора-динамика справа нет — часы и
+    // «Пульт» живут сверху по центру (draw_top), панель снизу остаётся
+    // точкой запуска и переключения окон.
 }
 
-pub fn update_clock(surface: &mut Surface, start_x: usize, start_y: usize) {
+/// WP15.7/WP14.3: верх рабочего стола поверх окон (как лаунчер и Пульт):
+/// часы по центру экрана и компактная кнопка «Пульт» рядом. Часы рисуются
+/// ink-штрихом по уже готовому фону, поэтому читаются и на обоях, и на
+/// окне под ними; плашки за часами нет (docs/DESIGN.md).
+pub fn draw_top(surface: &mut Surface) {
+    let w = surface.width();
     let now = crate::rtc::now();
     let mut buf = [b' '; 5];
     buf[0] = b'0' + (now.hour / 10);
@@ -167,8 +177,20 @@ pub fn update_clock(surface: &mut Surface, start_x: usize, start_y: usize) {
     buf[2] = b':';
     buf[3] = b'0' + (now.minute / 10);
     buf[4] = b'0' + (now.minute % 10);
-    
-    ink::draw(surface, start_x, start_y, buf.into_iter().map(char::from));
+    ink::draw(surface, clock_x(w), CLOCK_Y, buf.into_iter().map(char::from));
+
+    let (bx, by, bw, bh) = pulser_button_rect(w);
+    let (cmx, cmy) = crate::mouse::position();
+    let hover = pulser_button_hit(cmx, cmy, w);
+    let fill = if hover { theme::raised() } else { theme::elevated() };
+    let outline = if is_pulser_open() { theme::accent() } else { theme::border() };
+    gfx::rect_rounded_fill(surface, bx, by, bw, bh, bh / 2, fill);
+    gfx::rect_rounded_outline(surface, bx, by, bw, bh, bh / 2, outline);
+    let label = "Пульт";
+    let text_w = onest_title::text_width(label, true);
+    let tx = bx + bw.saturating_sub(text_w) / 2;
+    let ty = by + (bh - onest_title::HEIGHT) / 2;
+    onest_title::draw(surface, tx, ty, bw, label, theme::text(), true);
 }
 
 
@@ -185,12 +207,6 @@ pub fn draw_titlebar(bb: &mut Surface, x: i32, y: i32, w: usize, title: &str, fo
 
     // Фон заголовка.
     bb.fill_rect(bx, by, w, title_h, theme::surface());
-
-    // «Луч» активного окна (DESIGN.md §5.1, §4.4).
-    if focused {
-        let ray_x = bx + (w.saturating_sub(theme::size::RAY_W)) / 2;
-        gfx::rect_filled(bb, ray_x, by, theme::size::RAY_W, theme::size::RAY_H, theme::accent());
-    }
 
     // Разделитель под заголовком.
     gfx::hline(bb, bx, by + title_h - 1, w, theme::border());
@@ -404,6 +420,17 @@ pub fn hover_signature(mx: i32, my: i32, screen_w: usize, screen_h: usize) -> u6
     if is_launcher_open() {
         sig |= 1;
     }
+    // WP15.7: открытие/закрытие Пульта и наведение на его кнопку и пункты
+    // обязаны пересобирать кадр сразу, а не по секундному тику часов.
+    if is_pulser_open() {
+        sig |= 1 << 1;
+        if let Some(i) = pulser_item_at(mx, my, screen_w) {
+            sig |= ((i as u64) + 1) << 16;
+        }
+    }
+    if pulser_button_hit(mx, my, screen_w) {
+        sig |= 1 << 2;
+    }
     sig
 }
 
@@ -519,17 +546,26 @@ pub fn title_font_self_test() -> Result<(), &'static str> {
 }
 
 pub const PULSER_W: usize = 240;
-pub const PULSER_H: usize = 200;
+pub const PULSER_ITEM_H: usize = 34;
+pub const PULSER_ITEMS_Y: usize = 46; // заголовок + разделитель, как в лаунчере
+/// Действующие пункты Пульта (docs/DESIGN.md): только «Настройки» и
+/// «Сведения». Мёртвых пунктов-акцентов и фейковых регуляторов нет.
+pub const PULSER_ITEM_COUNT: usize = 2;
+pub const PULSER_H: usize = PULSER_ITEMS_Y + PULSER_ITEM_COUNT * PULSER_ITEM_H + 12;
+
+/// Панель Пульта раскрывается вниз от кнопки у часов; правый край панели
+/// совпадает с правым краем кнопки.
+pub fn pulser_rect(screen_w: usize) -> (usize, usize, usize, usize) {
+    let (bx, by, bw, bh) = pulser_button_rect(screen_w);
+    let px = (bx + bw).saturating_sub(PULSER_W);
+    (px, by + bh + 8, PULSER_W, PULSER_H)
+}
 
 pub fn draw_pulser(surface: &mut Surface) {
     if !is_pulser_open() {
         return;
     }
-    let w = surface.width();
-    let screen_h = surface.height();
-    let bar_top = screen_h.saturating_sub(TASKBAR_HEIGHT);
-    let px = w.saturating_sub(PULSER_W + REGULATOR_MARGIN);
-    let py = bar_top.saturating_sub(PULSER_H + 8);
+    let (px, py, _, _) = pulser_rect(surface.width());
 
     gfx::rect_rounded_fill(surface, px, py, PULSER_W, PULSER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, px, py, PULSER_W, PULSER_H, theme::radius::LG, theme::border());
@@ -538,54 +574,95 @@ pub fn draw_pulser(surface: &mut Surface) {
     gfx::hline(surface, px + 12, py + 36, PULSER_W - 24, theme::border());
 
     let items = [
-        "Toggle Dark / Light Theme",
-        "Accent: Aurora",
-        "Accent: Ochre",
-        "System Stats",
+        ("Настройки", &crate::icons::GEAR),
+        ("Сведения", &crate::icons::GAUGE),
     ];
 
     let (cmx, cmy) = crate::mouse::position();
-    let item_y_start = py + 46;
-    let item_h = 34;
-
-    for (i, name) in items.iter().enumerate() {
-        let iy = item_y_start + i * item_h;
+    for (i, (name, icon)) in items.iter().enumerate() {
+        let iy = py + PULSER_ITEMS_Y + i * PULSER_ITEM_H;
         let hover = cmx >= (px as i32 + 12) && cmx < (px as i32 + PULSER_W as i32 - 12) &&
-                    cmy >= (iy as i32) && cmy < (iy as i32 + item_h as i32);
-        
+                    cmy >= (iy as i32) && cmy < (iy as i32 + PULSER_ITEM_H as i32);
+
         if hover {
-            gfx::rect_rounded_fill(surface, px + 12, iy, PULSER_W - 24, item_h, theme::radius::MD, theme::raised());
+            gfx::rect_rounded_fill(surface, px + 12, iy, PULSER_W - 24, PULSER_ITEM_H, theme::radius::MD, theme::raised());
         }
 
-        for (j, ch) in name.bytes().enumerate() {
-            surface.draw_char(px + 20 + j * 8, iy + 9, ch, theme::text(), if hover { theme::raised() } else { theme::elevated() });
-        }
+        crate::icons::draw(surface, px + 20, iy + 9, icon, theme::accent());
+        onest_title::draw(surface, px + 52, iy + 9, PULSER_W - 64, name, theme::text(), false);
     }
 }
 
-pub fn pulser_hit(mx: i32, my: i32, screen_w: usize, screen_h: usize) -> Option<usize> {
-    if !is_pulser_open() {
+/// Индекс пункта Пульта под курсором по чистой геометрии (без проверки,
+/// открыт ли Пульт) — для hover-сигнатуры и самотеста.
+pub fn pulser_item_at(mx: i32, my: i32, screen_w: usize) -> Option<usize> {
+    let (px, py, pw, ph) = pulser_rect(screen_w);
+    let (px, py) = (px as i32, py as i32);
+    if mx < px || mx >= px + pw as i32 || my < py || my >= py + ph as i32 {
         return None;
     }
-    let bar_top = screen_h.saturating_sub(TASKBAR_HEIGHT);
-    let px = screen_w.saturating_sub(PULSER_W + REGULATOR_MARGIN) as i32;
-    let py = bar_top.saturating_sub(PULSER_H + 8) as i32;
-
-    if mx < px || mx >= px + PULSER_W as i32 || my < py || my >= py + PULSER_H as i32 {
-        return None;
-    }
-
-    let item_y_start = py + 46;
-    let item_h = 34;
+    let item_y_start = py + PULSER_ITEMS_Y as i32;
     if my < item_y_start {
         return None;
     }
-    let idx = ((my - item_y_start) / item_h as i32) as usize;
-    if idx < 4 {
+    let idx = ((my - item_y_start) / PULSER_ITEM_H as i32) as usize;
+    if idx < PULSER_ITEM_COUNT {
         Some(idx)
     } else {
         None
     }
+}
+
+pub fn pulser_hit(mx: i32, my: i32, screen_w: usize) -> Option<usize> {
+    if !is_pulser_open() {
+        return None;
+    }
+    pulser_item_at(mx, my, screen_w)
+}
+
+/// WP15.7/WP14.3: самотест геометрии верха стола и подписей значков.
+/// Чистая арифметика, состояние Пульта и реестр окон не трогает.
+pub fn self_test() -> Result<&'static str, &'static str> {
+    // Часы по центру: центр часов = центр экрана на чётной и нечётной ширине.
+    for w in [1024usize, 800, 641] {
+        let cx = clock_x(w);
+        if cx + CLOCK_W / 2 != w / 2 && cx + CLOCK_W / 2 + 1 != w / 2 {
+            return Err("clock not centered");
+        }
+        // Кнопка «Пульт» справа от часов, без перекрытия и внутри экрана.
+        let (bx, by, bw, bh) = pulser_button_rect(w);
+        if bx < cx + CLOCK_W || bx + bw > w || by + bh > 40 {
+            return Err("pulser button geometry");
+        }
+        if !pulser_button_hit((bx + bw / 2) as i32, (by + bh / 2) as i32, w) {
+            return Err("pulser button hit");
+        }
+        if pulser_button_hit((cx + CLOCK_W / 2) as i32, CLOCK_Y as i32 + 8, w) {
+            return Err("clock must not hit pulser button");
+        }
+        // Панель — под кнопкой, правые края совпадают; пункты 0 и 1
+        // кликабельны, заголовок и область под пунктами — нет.
+        let (px, py, pw, ph) = pulser_rect(w);
+        if px + pw != bx + bw || py < by + bh {
+            return Err("pulser panel geometry");
+        }
+        for i in 0..PULSER_ITEM_COUNT {
+            let iy = py + PULSER_ITEMS_Y + i * PULSER_ITEM_H + PULSER_ITEM_H / 2;
+            if pulser_item_at((px + pw / 2) as i32, iy as i32, w) != Some(i) {
+                return Err("pulser item hit");
+            }
+        }
+        if pulser_item_at((px + pw / 2) as i32, (py + 8) as i32, w).is_some() {
+            return Err("pulser title must not be an item");
+        }
+        if pulser_item_at((px + pw / 2) as i32, (py + ph - 2) as i32, w).is_some() {
+            return Err("pulser padding must not be an item");
+        }
+    }
+    // Подписи значков: не режутся на 8 знаках, длинные переносятся на
+    // вторую строку по разделителю, строки центрируются под значком.
+    crate::deskicons::label_self_test()?;
+    Ok("desktop top geometry and icon labels passed")
 }
 
 /// Уведомления-капсулы (WP15.8, философия Zero-Nagging)

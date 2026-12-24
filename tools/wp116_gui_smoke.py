@@ -19,8 +19,8 @@ READY = r"^wp116-init: ready pid=([1-9][0-9]*) ppid=([1-9][0-9]*)$"
 LAUNCH = r'^wp116-gui: launched source=(menu|icon) pid=([1-9][0-9]*) image="(/bin/(?:paint|notes)\.elf)"$'
 REAP = r"^wp116-init: reaped init=([1-9][0-9]*) pid=([1-9][0-9]*) status=(-?[0-9]+)$"
 REFUSAL = r'^\[WARN\] desktop launch "/bin/paint\.elf" refused: GUI init unavailable$'
-PROMPT = r"^cos:/.+\$|^cos:/\$"
-PS_HEADER = r"^\s*PID\s+PPID\s+TYPE\s+STATE\s+CPU%\s+TIME\s+RSS\s+PEAK\s+HOME\s+NAME$"
+PROMPT = r"^(?:qah|cos):/.+\$|^(?:qah|cos):/\$"
+PS_HEADER = r"^\s*PID\s+PPID\s+UID\s+GID\s+TYPE\s+STATE\s+CPU%\s+TIME\s+RSS\s+PEAK\s+HOME\s+NAME$"
 
 
 def require(condition, reason):
@@ -62,16 +62,16 @@ def ps_table(serial):
     require(len(h) == 1, "missing or repeated ps header")
     rows = {}
     for line in serial[h[0].end():].splitlines():
-        if line.startswith("cos:/"):
+        if line.startswith(("qah:/", "cos:/")):
             break
-        fields = line.split(maxsplit=9)
+        fields = line.split(maxsplit=11)
         if not fields or not fields[0].isdigit():
             continue
-        require(len(fields) == 10 and fields[1].isdigit()
-                and fields[2] in ("kernel", "user"), f"invalid ps row: {line!r}")
+        require(len(fields) == 12 and fields[1].isdigit()
+                and fields[4] in ("kernel", "user"), f"invalid ps row: {line!r}")
         pid = int(fields[0])
         require(pid not in rows, f"duplicate task PID {pid}")
-        rows[pid] = (int(fields[1]), fields[2], fields[3], fields[9])
+        rows[pid] = (int(fields[1]), fields[4], fields[5], fields[11])
     require(rows, "empty ps snapshot")
     return rows
 

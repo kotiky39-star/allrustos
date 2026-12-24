@@ -67,6 +67,8 @@ fn valid_kernel_image() {
     assert_eq!(report.vmax, KERNEL_VIRT_BASE + 0x2000);
     assert_eq!(report.image_pages, 2);
     assert_eq!(report.entry, KERNEL_VIRT_BASE);
+    // WP10.3.3: общий слот-план, slide пока 0, база = vmin.
+    assert_eq!((report.slide, report.base), (0, KERNEL_VIRT_BASE));
     assert_eq!(report.build_id, None);
 }
 

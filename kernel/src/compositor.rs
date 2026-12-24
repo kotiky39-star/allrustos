@@ -26,69 +26,13 @@ use alloc::vec::Vec;
 use crate::console;
 use crate::desktop;
 use crate::framebuffer::Framebuffer;
-use crate::gfx::{self, PixelFormat, ShadowLevel, ShadowParams, Surface};
+use crate::gfx::{self, PixelFormat, Surface};
 use crate::mouse;
 use crate::theme;
 use crate::window;
 
 const CURSOR_W: usize = 12;
 const CURSOR_H: usize = 19;
-
-// =============================================================================
-// WP15.3: тени окон (DESIGN.md §4.5)
-//
-// Маска — размытая альфа-подложка скруглённого прямоугольника, считается ОДИН
-// раз и кэшируется по (ширина, высота, радиус, уровень, тема). Композитор
-// владеет кэшем как локальной переменной задачи — замки не нужны.
-// =============================================================================
-
-/// Отступ маски вокруг фигуры: 3 прохода blur по `blur` отсчётов в каждую
-/// сторону дают суммарный разлёт 3*blur (DESIGN.md §4.5) + 1 px запас.
-fn shadow_pad(params: ShadowParams) -> usize {
-    params.blur * 3 + 1
-}
-
-/// Максимальный отступ маски для расширения зон перекрытия (`overlaps`).
-/// Покрывает lg-тень, самую большую; тени остальных уровней меньше.
-const SHADOW_MARK_PAD: usize = 3 * 8 + 1; // lg: blur=8
-
-/// Кэшированная маска тени.
-struct ShadowMask {
-    w: usize,
-    h: usize,
-    r: usize,
-    level: ShadowLevel,
-    light: bool,
-    pad: usize,
-    surface: Surface,
-}
-
-/// Найти или построить маску для окна w×h радиуса r уровня level.
-/// Возвращает индекс в кэше; при OOM — None (кадр строится без тени).
-/// Маска строится только при совпадении всех ключей, включая уровень темы:
-/// смена темы очищает кэш вместе с обоями (см. main.rs).
-fn shadow_mask(
-    cache: &mut Vec<ShadowMask>,
-    fmt: PixelFormat,
-    w: usize,
-    h: usize,
-    r: usize,
-    level: ShadowLevel,
-) -> Option<usize> {
-    let params = gfx::shadow_params(level);
-    let pad = shadow_pad(params);
-    let light = theme::is_light();
-    if let Some(i) = cache
-        .iter()
-        .position(|m| m.w == w && m.h == h && m.r == r && m.level == level && m.light == light)
-    {
-        return Some(i);
-    }
-    let surface = gfx::build_shadow_mask(fmt, w, h, r, params)?;
-    let idx = cache.len();
-    cache.push(ShadowMask { w, h, r, level, light, pad, surface });
-    Some(idx)
-}
 
 /// Стрелка курсора: 0 — прозрачно, 2 — контур, 3 — заливка.
 #[rustfmt::skip]
@@ -219,75 +163,14 @@ fn same_layout(prev: &[WinSnap], cur: &[WinSnap]) -> bool {
         })
 }
 
-/// Перекрываются ли прямоугольники двух окон (экраннные координаты).
-/// Для WP15.3 прямоугольники расширены на отступ тени: пересборка обязана
-/// задевать и область под маской, иначе тень верхнего окна останется
-/// «висящей» поверх изменённого нижнего (или будет съедена его blit'ом).
+/// Перекрываются ли прямоугольники двух окон (экранные координаты).
+/// WP15.4: теней у окон нет (docs/DESIGN.md), поэтому перекрытие — ровно
+/// тела окон, без расширения на разлёт маски.
 fn overlaps(a: &WinSnap, b: &WinSnap) -> bool {
-    let pad = SHADOW_MARK_PAD as i32;
-    a.x - pad < b.x + b.w as i32 + pad
-        && b.x - pad < a.x + a.w as i32 + pad
-        && a.y - pad < b.y + b.h as i32 + pad
-        && b.y - pad < a.y + a.h as i32 + pad
-}
-
-/// Уровень тени окна: активное — lg, неактивное — md (DESIGN.md §4.5:
-/// shadow-lg «активное окно, лаунчер, меню…», shadow-md «неактивные окна»).
-/// Развёрнутое (maximized) окно тени не имеет: оно занимает экран целиком,
-/// тень не видна, а маска размером с экран стоила бы дорого.
-fn window_shadow(s: &WinSnap) -> Option<gfx::ShadowLevel> {
-    if !s.normal {
-        return None;
-    }
-    Some(if s.focused { gfx::ShadowLevel::Lg } else { gfx::ShadowLevel::Md })
-}
-
-/// WP15.3: нарисовать тень окна на backbuffer. При полной пересборке —
-/// непосредственно ПЕРЕД blit'ом окна: слой тени под телом корректен (тело
-/// непрозрачно и перекрывает собственную тень). Маска берётся из кэша
-/// (строится один раз на (w, h, r, level, light)); тень уровня lg — у
-/// активного окна, md — у неактивных. При OOM кадр строится без тени.
-///
-/// `clip` — при частичной пересборке: область, затёртая dirty-blit'ом
-/// нижележащих окон. Тень восстанавливается ТОЛЬКО в ней, иначе повторное
-/// наложение всей маски затемнило бы нетронутые участки вдвое.
-fn draw_window_shadow(
-    bb: &mut Surface,
-    shadows: &mut Vec<ShadowMask>,
-    s: &WinSnap,
-    clip: Option<(i32, i32, usize, usize)>,
-) {
-    let Some(level) = window_shadow(s) else {
-        return;
-    };
-    let params = gfx::shadow_params(level);
-    let fmt = bb.format();
-    let Some(idx) = shadow_mask(shadows, fmt, s.w, s.h, theme::radius::LG, level) else {
-        return;
-    };
-    let m = &shadows[idx];
-    let pad = m.pad as i32;
-    // Зона возможной тени окна: маска (с разлётом) вокруг тела.
-    let zone_x = s.x - pad;
-    let zone_y = s.y - pad;
-    let (zone_w, zone_h) = (m.surface.width() as i32, m.surface.height() as i32);
-    if let Some((cx, cy, cw, ch)) = clip {
-        // Ранний выход: clip не пересекает зону — тень перерисовывать нечего.
-        if cx >= zone_x + zone_w || cx + cw as i32 <= zone_x || cy >= zone_y + zone_h || cy + ch as i32 <= zone_y {
-            return;
-        }
-    }
-    // Маска позиционируется так, чтобы фигура (окно) попала точно в окно,
-    // а разлёт тени остался снаружи; под телом окна тень не рисуем (skip).
-    gfx::draw_shadow_on(
-        bb,
-        &m.surface,
-        s.x - pad,
-        s.y - pad,
-        params,
-        Some((s.x, s.y, s.w, s.h)),
-        clip,
-    );
+    a.x < b.x + b.w as i32
+        && b.x < a.x + a.w as i32
+        && a.y < b.y + b.h as i32
+        && b.y < a.y + a.h as i32
 }
 
 /// Blit окна. F2-fix2: раннего return больше нет — вызывающий (rebuild) сам
@@ -306,10 +189,11 @@ fn blit_window(bb: &mut Surface, s: &WinSnap, full_rebuild: bool) {
         }
         // C1d-2a: заголовок поверх поверхности — всегда.
         desktop::draw_titlebar(bb, w.x, w.y, w.w, &w.title, w.focused);
-        // Окно «Орбиты»: скруглённая рамка 1 px вокруг всего окна (DESIGN.md §5.1).
-        // Активное — `accent` 45% поверх `border`, неактивное — `border`. Тень
-        // окна уже нарисована через `draw_window_shadow` (WP15.3).
-        let frame = if w.focused { theme::active_border() } else { theme::border() };
+        // WP15.4 (docs/DESIGN.md): без теней и яркой обводки. Скруглённая
+        // рамка 1 px нейтральная: активное окно — `border_strong`,
+        // неактивное — `border`; фокус дополнительно читается по заголовку
+        // (text/semibold против text_dim).
+        let frame = if w.focused { theme::border_strong() } else { theme::border() };
         gfx::rect_rounded_outline(
             bb,
             w.x.max(0) as usize,
@@ -323,16 +207,6 @@ fn blit_window(bb: &mut Surface, s: &WinSnap, full_rebuild: bool) {
     });
 }
 
-/// Прямоугольник, который реально затёрт blit'ом окна (полный или dirty).
-/// Нужен частичной пересборке: восстановление тени в затёртой области.
-fn blit_rect(s: &WinSnap, full: bool) -> (i32, i32, usize, usize) {
-    if full || s.dirty.is_empty() {
-        (s.x, s.y, s.w, s.h)
-    } else {
-        (s.x + s.dirty.x as i32, s.y + s.dirty.y as i32, s.dirty.w, s.dirty.h)
-    }
-}
-
 /// Пересобрать backbuffer: обои -> видимые окна по z -> панель задач.
 ///
 /// F1: если и обои, и раскладка кадра прежние, обои НЕ
@@ -344,11 +218,6 @@ fn blit_rect(s: &WinSnap, full: bool) -> (i32, i32, usize, usize) {
 /// поэтому полное окно консоли ~2.3 МиБ под замком роняло пакеты PS/2.
 /// При рисовании в одном окне теперь blit'ится только оно.
 ///
-/// WP15.3: тени рисуются ТОЛЬКО при полной пересборке, сразу перед blit'ом
-/// окна. При частичной раскладка не менялась — тень в backbuffer уже лежит,
-/// повторное смешивание затемнило бы её вдвое (а dirty-blit окна поверх неё
-/// корректен: тело окна непрозрачно и перекрывает собственную тень).
-/// Развёрнутые окна тени не имеют — [`window_shadow`] возвращает None.
 fn rebuild(
     bb: &mut Surface,
     wallpaper: &Surface,
@@ -356,7 +225,6 @@ fn rebuild(
     screen_h: usize,
     cur: &[WinSnap],
     cache: &mut Vec<WinSnap>,
-    shadows: &mut Vec<ShadowMask>,
     partial: bool,
 ) {
     if partial {
@@ -402,25 +270,11 @@ fn rebuild(
                 continue;
             }
             blit_window(bb, &cur[i], force[i]);
-            // WP15.3: blit нижнего окна затёр часть теней вышележащих
-            // (в зоне разлёта вокруг их тел). Восстанавливаем тень каждого
-            // помеченного верхнего окна ровно в затёртой области (clip):
-            // повторное наложение всей маски затемнило бы нетронутое вдвое.
-            // Окна, чьи тени мог затронуть blit, гарантированно помечены:
-            // overlaps() расширен на отступ тени (SHADOW_MARK_PAD).
-            let rect = blit_rect(&cur[i], force[i]);
-            for j in (i + 1)..n {
-                if mark[j] {
-                    draw_window_shadow(bb, shadows, &cur[j], Some(rect));
-                }
-            }
         }
     } else {
         // Полная: изменились обои, значки или раскладка окон.
         bb.blit_all(wallpaper, 0, 0);
         for s in cur {
-            // WP15.3: тень окна под его телом (см. draw_window_shadow).
-            draw_window_shadow(bb, shadows, s, None);
             blit_window(bb, s, true);
         }
     }
@@ -432,8 +286,12 @@ fn rebuild(
     bb.blit_all(taskbar, 0, ty as i32);
     // C5c: контур будущего размера поверх всего (курсор рисуется отдельно).
     if let Some((x, y, rw, rh)) = window::resize_hint() {
-        gfx::rect_outline(bb, x.max(0) as usize, y.max(0) as usize, rw, rh, theme::accent());
+        gfx::rect_outline(bb, x.max(0) as usize, y.max(0) as usize, rw, rh, theme::border_strong());
     }
+    // WP15.7: часы по центру сверху и кнопка «Пульт» рядом — поверх окон,
+    // под раскрытыми панелями. Перерисовывается каждой пересборкой кадра,
+    // секундный тик часов её гарантирует.
+    desktop::draw_top(bb);
     // WP15.6: Лаунчер «Ядро» поверх всего.
     desktop::draw_launcher(bb);
     // WP15.7: Пульт / Панель быстрых настроек поверх всего.
@@ -537,9 +395,6 @@ extern "C" fn compositor_main(_arg: u64) {
     let mut shown_wallpaper = None;
     // F1: раскладка прошлого кадра (для частичной пересборки).
     let mut cache: Vec<WinSnap> = Vec::new();
-    // WP15.3: кэш размытых теневых масок (см. ShadowMask). Живёт в задаче
-    // композитора; при смене темы сбрасывается вместе с кэшем раскладки.
-    let mut shadows: Vec<ShadowMask> = Vec::new();
     let mut last_clock = 0u64;
     let mut prev_cursor: Option<(i32, i32)> = None;
     let mut last_hint = None;
@@ -566,7 +421,6 @@ extern "C" fn compositor_main(_arg: u64) {
             last_theme_gen = tgen;
             desktop::draw_wallpaper(&mut wallpaper);
             crate::deskicons::draw(&mut wallpaper);
-            shadows.clear();
         }
         let igen = crate::deskicons::generation();
         if igen != last_icons_gen {
@@ -614,7 +468,7 @@ extern "C" fn compositor_main(_arg: u64) {
                     last_clock = now;
                 }
                 LAST_REBUILD_MS.store(now, core::sync::atomic::Ordering::Relaxed);
-                rebuild(&mut backbuffer, &wallpaper, &taskbar, h, &cur, &mut cache, &mut shadows, partial);
+                rebuild(&mut backbuffer, &wallpaper, &taskbar, h, &cur, &mut cache, partial);
                 shown_wallpaper = Some(wallpaper.generation());
                 fb.blit_surface_all(&backbuffer, 0, 0);
                 last_wgen = wgen;

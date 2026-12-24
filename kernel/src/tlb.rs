@@ -51,7 +51,11 @@ static PROBE_ACK: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 static PROBE_VAL: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 
 /// Единственный адрес, который читает probe-обработчик.
-const TEST_VA: u64 = 0xFFFF_FFFF_C000_0000;
+/// WP10.3.3: вынесен из окна образа ядра (верхние 2 ГиБ,
+/// `0xFFFF_FFFF_8000_0000`..2^64) в свободный промежуток между
+/// регионом стеков (`0xFFFF_E000…`) и окном ядра: при slide образ
+/// не накроет тестовую страницу, резервировать слот не нужно.
+const TEST_VA: u64 = 0xFFFF_F000_0000_0000;
 
 /// Текущая глобальная эпоха таблиц ядра.
 pub fn epoch() -> u64 {

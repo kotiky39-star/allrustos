@@ -21,6 +21,9 @@ from shell_prompt import ROOT_PROMPT_EXPECT, ROOT_PROMPT_REGEX, root_prompt_afte
 from wp86_observer import Observer
 from wp86_wide_verify import work_receipt
 from wp124_visual import check_guest as check_wp124_guest
+from wp157_desktop_top import STEPS as WP157_STEPS, check_guest as check_wp157_guest
+from wp154_windows import STEPS as WP154_STEPS, check_guest as check_wp154_guest
+from wp1512_frames import check_guest as check_wp1512_guest
 from boot_health_smoke import STEPS as BOOT_HEALTH_STEPS, check_guest as check_boot_health_guest
 from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as check_assistant_preview
 
@@ -404,7 +407,6 @@ def main():
         "virtio-net": {"netvirtio"},
         "sync mcs lock": {"smp"},
         "gfx rounded self-test": {"boot"},
-        "gfx shadow self-test": {"boot"},
         "theme self-test": {"boot"},
         "ipi self-test": {"smp"},
         "cpu smep+smap": {"boot"},
@@ -427,6 +429,7 @@ def main():
         "lkm region": {"lkm"},
         "crashdump reserved": {"crashdump"},
         "kallsyms embedded": {"boot"},
+        "kallsyms offset format": {"boot"},
         "ahci controller": {"boot"},
         "ahci volume": {"boot"},
         "ahci msi enabled": {"boot"},
@@ -792,8 +795,7 @@ def main():
         # WP15.2: скруглённая растеризация (coverage/blend/rect_rounded/capsule)
         # и токены «Орбиты» — оба self-теста на загрузке.
         ("gfx rounded self-test", None, "gfx rounded: Rounded self-test passed", 1),
-        # WP15.3: маска тени (blur по сырым покрытиям + смешивание).
-        ("gfx shadow self-test", None, "gfx shadow: Shadow self-test passed", 1),
+        # WP15.4: теней у окон нет (docs/DESIGN.md), самотеста тени нет.
         ("theme self-test", None, "theme: Theme self-test passed", 1),
         ("ipi self-test", None, "IPI self-test: OK", 1),
         # WP10.1: SMEP и SMAP включены; ядро читает страницы ring 3 только в окне STAC.
@@ -825,6 +827,10 @@ def main():
         ("crashdump reserved", None, "crashdump: /crash.dmp reserved: 65536 sectors", 5),
         # WP4.8: таблица символов встроена tools/kallsyms.py и прошла проверку.
         ("kallsyms embedded", None, "(names in backtraces)", 5),
+        # WP10.3.3: таблица хранит offset от link-base (KSYMTAB3), имена
+        # бэктрейсов/livepatch/dumpcat прибавляют фактическую базу.
+        ("kallsyms offset format", None,
+         r"re:kallsyms: [1-9][0-9]* symbols, \d+ KiB, KSYMTAB3 offsets", 5),
         # WP1.3: AHCI-контроллер найден по PCI, порт с диском активен.
         ("ahci controller", None, "AHCI: ABAR", 5),
         ("ahci volume", None, "Storage: ahci0", 5),
@@ -1231,7 +1237,7 @@ def main():
         # продолжает работу (следующие шаги), usage — без аргумента и
         # с неверным флагом.
         ("kexec check kernel ok", "kexec --check /kernel.elf\n",
-         r"re:kexec: /kernel\.elf ok, \d+ bytes, entry 0xffffffff8[0-9a-f]+, \d+ page\(s\) image \(\d+ segment\(s\), span 0xffffffff8[0-9a-f]+-0xffffffff8[0-9a-f]+\), [1-9][0-9]* relocations, build-id [0-9a-f]{16} \(check only, no transition\)", 30),
+         r"re:kexec: /kernel\.elf ok, \d+ bytes, entry 0xffffffff8[0-9a-f]+, \d+ page\(s\) image \(\d+ segment\(s\), span 0xffffffff8[0-9a-f]+-0xffffffff8[0-9a-f]+\), [1-9][0-9]* relocations, slide 0x0, build-id [0-9a-f]{16} \(check only, no transition\)", 30),
         ("kexec check text refused", "kexec --check /hello.txt\n",
          "kexec: /hello.txt: refused: bad ELF magic", 15),
         ("kexec check truncated refused", "kexec --check /kernel-trunc.elf\n",
@@ -1244,7 +1250,7 @@ def main():
         # перехода нет, система продолжает работу. Негативы: мусор и
         # отсутствующий файл — отказ без утечки фреймов.
         ("kexec stage kernel ok", "kexec --stage /kernel.elf\n",
-         r"re:kexec: staged image phys 0x[0-9a-f]+-0x[0-9a-f]+, bootinfo 0x[0-9a-f]+, memmap \d+ descriptors, tables \d+ page\(s\) pml4 0x[0-9a-f]+, trampoline 0x[0-9a-f]+, bitmap 0x[0-9a-f]+, rolled back, frames free (\d+) -> \1 \(stage only, no transition\)", 60),
+         r"re:kexec: staged image phys 0x[0-9a-f]+-0x[0-9a-f]+, slide 0x0, bootinfo 0x[0-9a-f]+, memmap \d+ descriptors, tables \d+ page\(s\) pml4 0x[0-9a-f]+, trampoline 0x[0-9a-f]+, bitmap 0x[0-9a-f]+, rolled back, frames free (\d+) -> \1 \(stage only, no transition\)", 60),
         ("kexec stage text refused", "kexec --stage /hello.txt\n",
          r"re:kexec: /hello\.txt: refused: bad ELF magic \(stage rolled back, frames free (\d+) -> \1\)", 15),
         ("kexec stage missing refused", "kexec --stage /no-such-kernel.elf\n",
@@ -1638,6 +1644,26 @@ def main():
                 print(f"WP11.6 HMP: {error}")
                 report(paint_step, False, "paint menu launch/reap")
 
+        # WP15.7+WP14.3: часы по центру сверху, Пульт рядом, пункты
+        # «Настройки»/«Сведения» кликами мыши; кадры доказывают геометрию.
+        if selected is None or "gui" in selected:
+            check_wp157_guest(machine, report)
+        else:
+            for name, marker in WP157_STEPS.items():
+                record(name, True, "gui", marker, skip=True, elapsed=0.0)
+
+        # WP15.4: окна без теней и яркой рамки; фокус кликом, minimize ->
+        # плитка панели, maximize/restore, resize за угол — кликами и кадрами.
+        if selected is None or "gui" in selected:
+            check_wp154_guest(machine, report)
+        else:
+            for name, marker in WP154_STEPS.items():
+                record(name, True, "gui", marker, skip=True, elapsed=0.0)
+
+        # WP15.12+WP12.1: эталонные кадры стола/Пульта обеих тем с масками
+        # часов и значков, отрицательный контроль, глифы echo «Привет».
+        check_wp1512_guest(machine, report, record, selected)
+
         time.sleep(1.0)
         shot = machine.screenshot(os.path.abspath(args.screenshot))
         if shot:
@@ -1910,6 +1936,8 @@ def main():
         ("dumpcat: checksum", None, "checksum OK", 5),
         ("dumpcat: panic time", None, r"re:crash time: [0-9 :-]{19} \(RTC\)", 5),
         ("dumpcat: matching kernel", None, r"re:build-id: [0-9a-f]{16} \(match\)", 5),
+        # WP10.3.3: заголовок дампа несёт slide загрузки краша.
+        ("dumpcat: kaslr slide", None, "kaslr slide: 0x0 (dump boot)", 5),
         ("dumpcat: halted CPUs recorded", None, f"other CPUs halted: {n - 1}/{n - 1}", 5),
         ("dumpcat: message", None, "message: deliberate panic from the shell (crash panic)", 5),
         ("dumpcat: location", None, "location: kernel/src/shell.rs:", 5),

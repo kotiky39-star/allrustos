@@ -30,7 +30,10 @@ fn luminance(s: &Surface, x: usize, y: usize) -> u32 {
     2126 * linear(r) + 7152 * linear(g) + 722 * linear(b)
 }
 
-const MAX_CHARS: usize = 8;
+// WP14.3: раньше строка резалась на 8 знаках. Предел теперь задаёт только
+// u128-строка штрихов (1 + 15*8 = 121 бит с соседями); длину подписи
+// значка ограничивает deskicons (9 знаков в строке, две строки).
+const MAX_CHARS: usize = 15;
 const WHITE: u32 = 0xff_ffff;
 const BLACK: u32 = 0;
 const GRAY: u32 = 0x75_7575;

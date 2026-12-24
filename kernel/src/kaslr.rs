@@ -3,11 +3,18 @@
 //! Фактическая база берётся из BootInfo (`kernel_virt_base`), slide —
 //! относительно link-time `KERNEL_VIRT_BASE`. С 10.3.2 образ
 //! перемещаемый (ET_DYN, RELATIVE-релокации применяет загрузчик), но
-//! slide пока всегда 0: случайный выбор базы — 10.3.4. Shell `kaslr`
+//! slide пока всегда 0: случайный выбор базы — 10.3.4. С 10.3.3
+//! потребители slide-aware: kallsyms хранит offset от link-base и
+//! прибавляет фактическую базу отсюда, crashdump несёт slide, kexec
+//! и stub выбирают базу общим `abi::kaslr::plan_load_base`. Shell `kaslr`
 //! показывает оператору полные цифры; `/proc/kaslr` читает ring 3,
 //! поэтому там база скрыта (redacted).
 
 use abi::kaslr;
+
+// kallsyms держит локальную копию link-base (хост-тесты без abi):
+// расхождение констант — ошибка сборки, а не тихий промах имён.
+const _: () = assert!(crate::kallsyms::LINK_BASE == abi::boot::KERNEL_VIRT_BASE);
 
 pub struct Report {
     pub base: u64,
@@ -32,7 +39,7 @@ pub fn report() -> Report {
 pub fn shell_line() -> alloc::string::String {
     let r = report();
     alloc::format!(
-        "kaslr: base {:#x} slide {:#x} span {} slots {} entropy {} bits enabled: no (WP10.3.2 relocatable image, slide 0)",
+        "kaslr: base {:#x} slide {:#x} span {} slots {} entropy {} bits enabled: no (WP10.3.3 slide-aware consumers, slide 0)",
         r.base, r.slide, r.span, r.slots, r.bits
     )
 }

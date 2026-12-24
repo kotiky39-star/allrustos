@@ -29,9 +29,9 @@ class SmokeOracle(unittest.TestCase):
         check_reap("paint: done\nwp116-init: reaped init=89 pid=99 status=0\n", 89, 99)
 
     def test_ps_preserves_zombie_and_wait_states(self):
-        ps = """PID PPID TYPE STATE CPU% TIME RSS PEAK HOME NAME
-89 33 user wait 0 00:00:01 4K 16K 0 init
-99 89 user zombie 0 00:00:00 0K 8K 1 paint
+        ps = """PID PPID UID GID TYPE STATE CPU% TIME RSS PEAK HOME NAME
+89 33 0 0 user wait 0 00:00:01 4K 16K 0 init
+99 89 0 0 user zombie 0 00:00:00 0K 8K 1 paint
 cos:/$ 
 """
         self.assertEqual(ps_table(ps), {89: (33, "user", "wait", "init"), 99: (89, "user", "zombie", "paint")})

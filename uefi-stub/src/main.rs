@@ -149,17 +149,16 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     unsafe {
         ((*bs).free_pool)(file_ptr as *mut c_void);
     }
+    // WP10.3.3: точный virt-диапазон и entry в журнал не печатаются —
+    // при включённом KASLR (10.3.4) это готовая база для читателя лога.
+    // Остаются размер файла, phys и размер образа.
     println!(
-        "  kernel.elf     : {} bytes -> phys {:#x}, virt {:#x}..{:#x}, entry {:#x}",
-        file_size,
-        kernel.phys_base,
-        kernel.virt_base,
-        kernel.virt_base + kernel.size,
-        kernel.entry
+        "  kernel.elf     : {} bytes -> phys {:#x}, image {} bytes",
+        file_size, kernel.phys_base, kernel.size
     );
     // WP10.3.2: та же строка продублирована ядром в serial после проверки
     // слотов (вывод stub виден только на GOP).
-    println!("  kaslr: relocations {} applied slide 0x0", kernel.relocations);
+    println!("  kaslr: relocations {} applied slide {:#x}", kernel.relocations, kernel.slide);
 
     let rsdp = find_rsdp(st);
     println!("  ACPI RSDP      : {:#x}", rsdp);
@@ -429,6 +428,8 @@ struct LoadedKernel {
     virt_base: u64,
     size: u64,
     entry: u64,
+    /// WP10.3.3: slide по общему слот-плану (пока 0).
+    slide: u64,
     /// WP10.3.2: применённых RELATIVE-релокаций (0 у прежнего ET_EXEC).
     relocations: usize,
 }
@@ -436,10 +437,12 @@ struct LoadedKernel {
 /// Копирует PT_LOAD-сегменты в один непрерывный физический блок.
 ///
 /// WP10.3.2: образ ядра — перемещаемый ET_DYN (PIC + `-pie`): после
-/// копирования сегментов применяются RELATIVE-релокации при slide=0
-/// (случайный slide — 10.3.4; слоты в файле нулевые, поэтому применение
-/// обязательно и при нулевом slide). Прежний ET_EXEC принимается тем же
-/// путём без релокаций.
+/// копирования сегментов применяются RELATIVE-релокации при плановом
+/// slide (слоты в файле нулевые, поэтому применение обязательно и при
+/// нулевом slide). Прежний ET_EXEC принимается тем же путём без
+/// релокаций. WP10.3.3: база и вход — из общего с kexec слот-плана
+/// `abi::kaslr::plan_load_base`; slide пока 0 (энтропия и случайный
+/// выбор — 10.3.4).
 fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, BootError> {
     let elf = ElfFile::parse_kernel(data).map_err(|e| {
         println!("  ELF error: {}", e.as_str());
@@ -449,6 +452,13 @@ fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, Bo
     if vmin < KERNEL_VIRT_BASE || vmin % PAGE_SIZE != 0 {
         return Err(fail("kernel.elf is not linked at KERNEL_VIRT_BASE", EFI_LOAD_ERROR));
     }
+    let entry = elf.entry();
+    if entry < vmin || entry >= vmax {
+        return Err(fail("kernel entry point outside of loaded image", EFI_LOAD_ERROR));
+    }
+    // Общий с kexec план базы; slide=0 до 10.3.4.
+    let plan = abi::kaslr::plan_load_base(vmin, vmax, entry, 0)
+        .ok_or(fail("kernel.elf is outside the KASLR load plan", EFI_LOAD_ERROR))?;
     let size = align_up(vmax - vmin, PAGE_SIZE);
     let mut phys: u64 = 0;
     check(
@@ -467,20 +477,16 @@ fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, Bo
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), (phys + offset) as *mut u8, bytes.len());
         }
     }
-    let entry = elf.entry();
-    if entry < vmin || entry >= vmax {
-        return Err(fail("kernel entry point outside of loaded image", EFI_LOAD_ERROR));
-    }
     // WP10.3.2: релокации по физическому блоку до построения таблиц и
     // W^X ядра; валидация целиком предшествует первой записи (abi::kaslr).
     // SAFETY: блок [phys, phys + size) выделен выше, тождественно
     // отображён и принадлежит нам; сегменты уже скопированы.
     let image = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, size as usize) };
-    let relocations = abi::kaslr::apply_kernel_relocations(data, &elf, image, 0).map_err(|e| {
+    let relocations = abi::kaslr::apply_kernel_relocations(data, &elf, image, plan.slide).map_err(|e| {
         println!("  relocation error: {}", e.as_str());
         fail("kernel.elf relocations are not a valid RELATIVE table", EFI_LOAD_ERROR)
     })?;
-    Ok(LoadedKernel { phys_base: phys, virt_base: vmin, size, entry, relocations })
+    Ok(LoadedKernel { phys_base: phys, virt_base: plan.base, size, entry: plan.entry, slide: plan.slide, relocations })
 }
 
 /// Выбирает видеорежим GOP и возвращает параметры фреймбуфера.

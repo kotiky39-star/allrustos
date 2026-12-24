@@ -17,6 +17,16 @@
 //! секторов; у каждого чанка своя FNV в индексе (проверяется при чтении
 //! `dumpcat mem`, весь файл ради этого не перечитывается).
 //!
+//! WP10.3.3: заголовок v3 несёт `kaslr_slide` загрузки, при которой
+//! произошёл краш (новое поле в свободном хвосте заголовка; у дампов,
+//! записанных до 10.3.3, там нули — slide=0, что для них верно). Версия формата не меняется: старый читатель v3 игнорирует
+//! поле, контрольная сумма заголовка считается по тем же 1024 байтам.
+//! Адреса в дампе (backtrace/regs) — фактические адреса той загрузки;
+//! `render` переводит их в адреса текущей загрузки
+//! (`addr - dump_slide + current_slide`) перед поиском имён, поэтому
+//! дамп после перезагрузки с другим slide показывает те же имена, а
+//! не чужие. Для v1/v2 slide неизвестен и считается 0.
+//!
 //! Резерв — кап в текущем образе диска, а не размер RAM: при переполнении
 //! ставится флаг truncation и `first_unsaved` (первый несохранённый phys);
 //! гарантия «резерв = RAM» — WP9.8b, отдельное решение владельца.
@@ -125,7 +135,17 @@ pub(super) struct DumpHeader {
     /// FNV-1a по байтам [HEADER_SIZE, size) — инкрементно при записи.
     pub(super) stream_checksum: u32,
     pub(super) reserved: u32,
+    /// WP10.3.3: slide KASLR загрузки, при которой записан дамп
+    /// (кратен 64 КиБ, `abi::kaslr::SLIDE_ALIGN`; здесь константа
+    /// локальная — файл собирается в хост-тестах без abi). В дампах
+    /// до 10.3.3 здесь нули (свободный хвост заголовка).
+    pub(super) kaslr_slide: u64,
 }
+
+/// Выравнивание slide (`abi::kaslr::SLIDE_ALIGN`) и размер окна ядра:
+/// slide вне этих границ — битый заголовок, а не «другая база».
+pub(super) const KASLR_SLIDE_ALIGN: u64 = 64 * 1024;
+pub(super) const KASLR_WINDOW: u64 = 1 << 31;
 
 const _: () = assert!(core::mem::offset_of!(DumpHeader, crash_rtc) == 896);
 const _: () = assert!(core::mem::offset_of!(DumpHeader, mem_flags) == 912);
@@ -275,11 +295,13 @@ pub(super) fn header_of(data: &[u8]) -> Result<Option<DumpHeader>, &'static str>
             header.mem_flags = 0;
             header.region_count = 0;
             header.first_unsaved = u64::MAX;
+            header.kaslr_slide = 0;
         }
         2 => {
             header.mem_flags = 0;
             header.region_count = 0;
             header.first_unsaved = u64::MAX;
+            header.kaslr_slide = 0;
         }
         VERSION => {}
         _ => return Err("unsupported version"),
@@ -305,6 +327,9 @@ pub(super) fn header_of(data: &[u8]) -> Result<Option<DumpHeader>, &'static str>
         if fnv1a(&copy) != header.checksum {
             return Err("checksum MISMATCH");
         }
+    }
+    if header.kaslr_slide % KASLR_SLIDE_ALIGN != 0 || header.kaslr_slide >= KASLR_WINDOW {
+        return Err("invalid kaslr slide");
     }
     if !matches!(header.kind, KIND_PANIC | KIND_EXCEPTION)
         || header.frames as usize > MAX_FRAMES || header.msg_len > 256 || header.loc_len > 128
@@ -641,7 +666,8 @@ fn timestamp(value: u64) -> String {
 }
 
 pub(super) fn render<'a>(
-    data: &[u8], current: u64, lookup: impl Fn(u64) -> Option<(&'a str, u64)>,
+    data: &[u8], current: u64, current_slide: u64,
+    lookup: impl Fn(u64) -> Option<(&'a str, u64)>,
     exception_names: &[&str; 32],
 ) -> Option<Vec<String>> {
     let h = match header_of(data) {
@@ -669,6 +695,9 @@ pub(super) fn render<'a>(
         out.push(format!("  build-id: {:016x} (match)", current));
     }
     if h.version == VERSION {
+        // Slide той загрузки: оператор консоли видит его в dumpcat
+        // (дамп и так помечен чувствительным ниже).
+        out.push(format!("  kaslr slide: {:#x} (dump boot)", h.kaslr_slide));
         out.push(format!("  {}", SENSITIVE_WARNING));
         let mut mem = format!(
             "  mem: {} regions, {} chunks ({} zero pages skipped), {}/{} bytes RAM saved, {} bytes encoded",
@@ -699,7 +728,11 @@ pub(super) fn render<'a>(
     out.push(format!("  backtrace ({} frames):", frames));
     for (i, ret) in h.backtrace[..frames].iter().enumerate() {
         // Кадр #0 — сам RIP, остальные — адреса возврата (имя по addr - 1).
-        let probe = if i == 0 { *ret } else { ret.wrapping_sub(1) };
+        // WP10.3.3: адрес записан при slide дампа; имя ищется по адресу
+        // той же функции в текущей загрузке.
+        let probe = if i == 0 { *ret } else { ret.wrapping_sub(1) }
+            .wrapping_sub(h.kaslr_slide)
+            .wrapping_add(current_slide);
         match if names { lookup(probe) } else { None } {
             Some((name, off)) => {
                 out.push(format!("    #{:<2} {:#018x} {}+{:#x}", i, ret, name, off + u64::from(i != 0)))

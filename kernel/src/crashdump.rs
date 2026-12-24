@@ -550,6 +550,9 @@ fn save(
         first_unsaved: u64::MAX,
         stream_checksum: 0,
         reserved: 0,
+        // WP10.3.3: slide этой загрузки — dumpcat после перезагрузки
+        // с другим slide переведёт адреса к именам текущей базы.
+        kaslr_slide: crate::kaslr::report().slide,
     };
     let (m, l) = text(&mut h.msg, &mut h.loc);
     h.msg_len = m;
@@ -735,12 +738,12 @@ pub fn describe() -> Result<Option<Vec<String>>, i64> {
     let head = read_range(0, HEADER_SIZE)?;
     let Some(h) = header_of(&head).ok().flatten() else {
         // Нет дампа или заголовок битый: render сам скажет, что не так.
-        return Ok(render(&head, crate::kallsyms::build_id(), crate::kallsyms::lookup, &EXCEPTION_NAMES));
+        return Ok(render(&head, crate::kallsyms::build_id(), crate::kaslr::report().slide, crate::kallsyms::lookup, &EXCEPTION_NAMES));
     };
     // Секции и регионы нужны рендеру; данные чанков и индекс — нет.
     let want = if h.version == VERSION { h.mem_data_off as usize } else { h.size as usize };
     let data = read_range(0, want)?;
-    Ok(render(&data, crate::kallsyms::build_id(), crate::kallsyms::lookup, &EXCEPTION_NAMES))
+    Ok(render(&data, crate::kallsyms::build_id(), crate::kaslr::report().slide, crate::kallsyms::lookup, &EXCEPTION_NAMES))
 }
 
 /// `dumpcat mem <phys> [len]`: страницы RAM из дампа по индексу чанков.

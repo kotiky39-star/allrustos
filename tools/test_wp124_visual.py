@@ -22,7 +22,7 @@ class VisualReplay(unittest.TestCase):
         dark = screenshot("dark")
         self.assertFalse(check_frame(dark, dark, light=True)[0])
         modified = bytearray((v+2 if v <= 253 else v-2 for v in dark))
-        for x, y in ((400, 60), (23, 730), (964, 726)):
+        for x, y in ((400, 60), (23, 730), (128, 730)):
             i = (WIDTH*y+x)*3
             modified[i:i+3]=b"\xff\xff\xff"
         self.assertFalse(check_frame(dark, modified, light=True)[0])

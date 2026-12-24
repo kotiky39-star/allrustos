@@ -84,6 +84,25 @@ pub(crate) fn draw(surface: &mut Surface, x: usize, y: usize, max_width: usize,
     }
 }
 
+/// Ширина строки в пикселях ровно так, как её нарисует [`draw`]: та же
+/// поправка на левый вынос первого глифа и то же округление пера.
+pub(crate) fn text_width(text: &str, semibold: bool) -> usize {
+    let bank = if semibold { SEMIBOLD } else { REGULAR };
+    let mut chars = text.chars().peekable();
+    let Some(&first) = chars.peek() else { return 0 };
+    let origin = -glyph(bank, first).left.min(0);
+    let mut pen = 0;
+    let mut ink_end = 0;
+    for ch in chars {
+        let g = glyph(bank, ch);
+        let at = origin + (pen + 32) / 64 + g.left;
+        ink_end = ink_end.max(at + g.width as i32);
+        pen += g.advance_64;
+    }
+    let advance_end = origin + (pen + 32) / 64;
+    ink_end.max(advance_end).max(0) as usize
+}
+
 /// Verify both bitmap payloads and Cyrillic/proportional lookup, separate from
 /// the compile-time bounds proof and the native render check.
 pub(crate) fn self_test() -> Result<(), &'static str> {

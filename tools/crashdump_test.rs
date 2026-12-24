@@ -28,7 +28,7 @@ fn fixture(build_id: u64, address: u64) -> DumpHeader {
         mem_flags: 0, region_count: 0, regions_off: 0, regions_len: 0,
         mem_data_off: 0, mem_data_len: 0, index_off: 0, index_len: 0,
         chunk_count: 0, zero_pages: 0, ram_total: 0, ram_saved: 0,
-        first_unsaved: u64::MAX, stream_checksum: 0, reserved: 0,
+        first_unsaved: u64::MAX, stream_checksum: 0, reserved: 0, kaslr_slide: 0,
     };
     header.msg[..12].copy_from_slice(b"host fixture");
     header.regs[16] = address;
@@ -38,7 +38,7 @@ fn fixture(build_id: u64, address: u64) -> DumpHeader {
 
 #[cfg(test)]
 fn no_lookup(data: &[u8], current: u64) -> String {
-    render(data, current, |_| panic!("unexpected symbol lookup"), &[""; 32]).unwrap().join("\n")
+    render(data, current, 0, |_| panic!("unexpected symbol lookup"), &[""; 32]).unwrap().join("\n")
 }
 
 #[test]
@@ -86,6 +86,11 @@ fn corrupt_header() {
 /// флаг и first_unsaved на третьей странице (её чанк при этом не пишем).
 #[cfg(test)]
 fn fixture_v3(truncated: bool) -> Vec<u8> {
+    fixture_v3_slide(truncated, 0, 0x1234)
+}
+
+#[cfg(test)]
+fn fixture_v3_slide(truncated: bool, slide: u64, address: u64) -> Vec<u8> {
     let mut page0 = [0u8; CHUNK_PAGE as usize];
     page0[..15].copy_from_slice(b"QAH-WP98-MARKER");
     page0[2048..2063].copy_from_slice(b"QAH-WP98-MARKER");
@@ -96,8 +101,9 @@ fn fixture_v3(truncated: bool) -> Vec<u8> {
     let pages: [(u32, &[u8; CHUNK_PAGE as usize]); 2] = [(0x100, &page0), (0x102, &page2)];
     let stored = if truncated { 1 } else { 2 };
 
-    let mut header = fixture(7, 0x1234);
+    let mut header = fixture(7, address);
     header.version = VERSION;
+    header.kaslr_slide = slide;
     header.regions_off = HEADER_SIZE as u32;
     header.region_count = 1;
     header.regions_len = REGION_BYTES as u32;
@@ -158,7 +164,7 @@ fn v3_mem_image() {
     assert_eq!((h.version, h.chunk_count, h.zero_pages), (3, 2, 2));
     // Префикс (только заголовок) тоже валиден: dumpcat/init не читают весь резерв.
     assert!(header_of(&data[..HEADER_SIZE]).unwrap().is_some());
-    let text = render(&data, 7, |_| None, &[""; 32]).unwrap().join("\n");
+    let text = render(&data, 7, 0, |_| None, &[""; 32]).unwrap().join("\n");
     assert!(text.contains("WARNING: crash dump contains raw RAM"));
     assert!(text.contains("mem: 1 regions, 2 chunks (2 zero pages skipped)"));
     assert!(text.contains("build-id: 0000000000000007 (match)"));
@@ -176,7 +182,7 @@ fn v3_mem_image() {
 #[test]
 fn v3_truncated_and_corrupt() {
     let data = fixture_v3(true);
-    let text = render(&data, 7, |_| None, &[""; 32]).unwrap().join("\n");
+    let text = render(&data, 7, 0, |_| None, &[""; 32]).unwrap().join("\n");
     assert!(text.contains("TRUNCATED at phys 0x102000"));
     assert_eq!(&mem_read(&data, 0x100000, 15).unwrap(), b"QAH-WP98-MARKER");
     assert!(mem_read(&data, 0x102000, 16).unwrap_err().contains("was not saved"));
@@ -189,6 +195,36 @@ fn v3_truncated_and_corrupt() {
     let mut bad = fixture_v3(false);
     bad[40] ^= 1;
     assert!(matches!(header_of(&bad[..HEADER_SIZE]), Err(e) if e.contains("checksum MISMATCH")));
+}
+
+#[test]
+fn v3_kaslr_slide_translates_backtrace() {
+    // WP10.3.3: дамп записан при slide 0x10000, читается при slide 0:
+    // lookup обязан получить адрес, переведённый на текущую базу.
+    let slide = 0x1_0000u64;
+    let address = 0xFFFF_FFFF_8000_1000 + slide;
+    let data = fixture_v3_slide(false, slide, address);
+    let h = header_of(&data).unwrap().unwrap();
+    assert_eq!(h.kaslr_slide, slide);
+    let probes = std::cell::RefCell::new(Vec::new());
+    let text = render(&data, 7, 0, |probe| {
+        probes.borrow_mut().push(probe);
+        Some(("kernel::demo", 0x10))
+    }, &[""; 32]).unwrap().join("\n");
+    assert!(text.contains("kaslr slide: 0x10000 (dump boot)"), "{text}");
+    assert!(text.contains("kernel::demo+0x10"), "{text}");
+    // Кадр #0 — RIP как есть минус slide дампа; #1 — адрес возврата - 1 - slide.
+    assert_eq!(*probes.borrow(), vec![address - slide, address - slide]);
+    // Тот же дамп при том же текущем slide: перевод — тождество.
+    let probes2 = std::cell::RefCell::new(Vec::new());
+    render(&data, 7, slide, |probe| {
+        probes2.borrow_mut().push(probe);
+        Some(("kernel::demo", 0x10))
+    }, &[""; 32]).unwrap();
+    assert_eq!(*probes2.borrow(), vec![address, address]);
+    // Невыровненный slide — битый заголовок, а не чужие имена.
+    let bad = fixture_v3_slide(false, 0x1000, address);
+    assert!(matches!(header_of(&bad), Err(e) if e.contains("invalid kaslr slide")));
 }
 
 #[test]
@@ -256,7 +292,7 @@ fn main() {
     let dump = args.next().unwrap();
     let table = elf.windows(8).enumerate().find_map(|(offset, magic)| {
         let data = &elf[offset..];
-        (magic == b"KSYMTAB2" && kallsyms::validate(data).is_ok()).then_some(data)
+        (magic == b"KSYMTAB3" && kallsyms::validate(data).is_ok()).then_some(data)
     }).unwrap();
     let current = u64::from_be_bytes(table[24..32].try_into().unwrap());
     assert_ne!(current, 0);
@@ -267,7 +303,7 @@ fn main() {
         std::fs::write(&dump, data).unwrap();
     }
     let data = std::fs::read(dump).unwrap();
-    let lines = render(&data, current, |probe| kallsyms::lookup_in(table, probe), &[""; 32]).unwrap();
+    let lines = render(&data, current, 0, |probe| kallsyms::lookup_in(table, kallsyms::LINK_BASE, probe), &[""; 32]).unwrap();
     println!("{}", lines.join("\n"));
     let frames: Vec<_> = lines.iter().filter(|line| line.starts_with("    #")).collect();
     assert_eq!(frames.len(), 2);

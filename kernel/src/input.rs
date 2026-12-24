@@ -183,6 +183,28 @@ extern "C" fn inputd(_arg: u64) {
                 },
             }
         }
+        // WP15.7: Пульт — оверлей поверх окон (панель раскрывается над
+        // окном консоли), поэтому его клики разбираются до hit-test окон,
+        // как контекстное меню выше. Открытый Пульт поглощает клик:
+        // пункт запускает окно, кнопка закрывает, клик мимо — закрывает.
+        if pressed & BTN_LEFT != 0 && desktop::is_pulser_open() {
+            if let Some(idx) = desktop::pulser_hit(mx, my, screen_w) {
+                match idx {
+                    // «Настройки» — обычное окно настроек, без пресета.
+                    0 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/settings.elf", &[alloc::string::String::from("settings")], "/"); }
+                    // «Сведения».
+                    1 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
+                    _ => {}
+                }
+            }
+            desktop::close_pulser();
+            continue;
+        }
+        if pressed & BTN_LEFT != 0 && desktop::pulser_button_hit(mx, my, screen_w) {
+            desktop::toggle_pulser();
+            desktop::close_launcher();
+            continue;
+        }
         // Нажатие левой кнопки: hit-test верхнего окна в точке курсора.
         if pressed & BTN_LEFT != 0 {
             match window::top_at(mx, my) {
@@ -257,38 +279,14 @@ extern "C" fn inputd(_arg: u64) {
                     }
                     crate::deskicons::select(None);
                     // D: выпадающее меню и кнопка меню.
-                    // WP15.5/15.6/15.7: Клик в нижней панели (острова, лаунчер, регулятор, пульт)
+                    // WP15.5/15.6: клик в нижней панели (острова, лаунчер).
+                    // WP15.7: Пульт и его кнопка — сверху, разобраны до
+                    // hit-test окон; регулятора-динамика в панели нет.
                     let bar_top = screen_h.saturating_sub(desktop::TASKBAR_HEIGHT) as i32;
                     let ly = my - bar_top;
                     let core_x_end = desktop::CORE_X as i32 + 48;
 
-                    let reg_size = 56i32;
-                    let reg_margin = 16i32;
-                    let reg_x = (screen_w as i32).saturating_sub(reg_size + reg_margin);
-                    let reg_y = bar_top + (desktop::TASKBAR_HEIGHT as i32 - reg_size) / 2;
-                    let is_regulator_click = mx >= reg_x && mx < reg_x + reg_size && my >= reg_y && my < reg_y + reg_size;
-
-                    if desktop::is_pulser_open() {
-                        if let Some(idx) = desktop::pulser_hit(mx, my, screen_w, screen_h) {
-                            match idx {
-                                0 => { 
-                                    crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/settings.elf", &[alloc::string::String::from("preset"), alloc::string::String::from("3")], "/");
-                                }
-                                3 => { 
-                                    crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/");
-                                }
-                                _ => {}
-                            }
-                            desktop::close_pulser();
-                        } else if is_regulator_click {
-                            desktop::toggle_pulser();
-                        } else {
-                            desktop::close_pulser();
-                        }
-                    } else if is_regulator_click {
-                        desktop::toggle_pulser();
-                        desktop::close_launcher();
-                    } else if desktop::is_launcher_open() {
+                    if desktop::is_launcher_open() {
                         if let Some(idx) = desktop::launcher_hit(mx, my, screen_h) {
                             match idx {
                                 0 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/notes.elf", &[alloc::string::String::from("notes")], "/"); }

@@ -99,7 +99,7 @@ pub fn check(cwd: &str, path: &str) -> Result<String, String> {
         None => String::from("none"),
     };
     Ok(format!(
-        "{path} ok, {} bytes, entry {:#x}, {} page(s) image ({} segment(s), span {:#x}-{:#x}), {} relocations, build-id {} (check only, no transition)",
+        "{path} ok, {} bytes, entry {:#x}, {} page(s) image ({} segment(s), span {:#x}-{:#x}), {} relocations, slide {:#x}, build-id {} (check only, no transition)",
         report.file_bytes,
         report.entry,
         report.image_pages,
@@ -107,6 +107,7 @@ pub fn check(cwd: &str, path: &str) -> Result<String, String> {
         report.vmin,
         report.vmax,
         report.relocations,
+        report.slide,
         build_id
     ))
 }
@@ -117,6 +118,8 @@ pub fn check(cwd: &str, path: &str) -> Result<String, String> {
 /// форматирование — после замера свободных фреймов.
 #[derive(Clone, Copy)]
 struct StageReport {
+    /// WP10.3.3: slide по общему слот-плану (пока 0).
+    slide: u64,
     image_start: u64,
     image_end: u64,
     bootinfo: u64,
@@ -228,11 +231,12 @@ pub fn stage(cwd: &str, path: &str) -> Result<String, String> {
     let free_after = frame::stats().free;
     match result {
         Ok(r) => Ok(format!(
-            "staged image phys {:#x}-{:#x}, bootinfo {:#x}, memmap {} descriptors, \
+            "staged image phys {:#x}-{:#x}, slide {:#x}, bootinfo {:#x}, memmap {} descriptors, \
              tables {} page(s) pml4 {:#x}, trampoline {:#x}, bitmap {:#x}, \
              rolled back, frames free {free_before} -> {free_after} (stage only, no transition)",
             r.image_start,
             r.image_end,
+            r.slide,
             r.bootinfo,
             r.descriptors,
             r.table_pages,
@@ -333,8 +337,9 @@ fn stage_inner(
             return Err(StageFailure::Verify("kernel image"));
         }
     }
-    // WP10.3.2: релокации staging-образа при slide=0 — как load_kernel
-    // stub-а (случайный slide и общий выбор базы — 10.3.3/10.3.4).
+    // WP10.3.2/10.3.3: релокации staging-образа при плановом slide
+    // (пока 0) — как load_kernel stub-а, база из того же слот-плана
+    // abi::kaslr::plan_load_base (случайный выбор — 10.3.4).
     // Проверка выше шла по байтам файла, поэтому применение после неё:
     // слоты в файле нулевые и после применения обязаны отличаться.
     // SAFETY: блок образа выделен guard-ом на image_pages, отображён в
@@ -345,7 +350,7 @@ fn stage_inner(
             (report.image_pages * PAGE_SIZE) as usize,
         )
     };
-    let applied = abi::kaslr::apply_kernel_relocations(data, &elf, staged_image, 0)
+    let applied = abi::kaslr::apply_kernel_relocations(data, &elf, staged_image, report.slide)
         .map_err(|e| StageFailure::Check(KexecError::Relocations(e)))?;
     if applied != report.relocations {
         return Err(StageFailure::Verify("kernel relocations"));
@@ -353,7 +358,7 @@ fn stage_inner(
 
     // Таблицы страниц по образцу загрузчика из пула staging.
     let mut pool = TablePool { base: tables, pages: table_pages, used: 0 };
-    let pml4 = pool.build(hhdm_size, report.vmin, image, report.image_pages)?;
+    let pml4 = pool.build(hhdm_size, report.base, image, report.image_pages)?;
 
     // Копия синтезированной карты памяти в её страницы staging.
     // SAFETY: memmap выделен guard-ом на memmap_pages, размер которых
@@ -381,7 +386,7 @@ fn stage_inner(
             reserved: 0,
         },
         kernel_phys_base: image,
-        kernel_virt_base: report.vmin,
+        kernel_virt_base: report.base,
         kernel_size: report.image_pages * PAGE_SIZE,
         hhdm_base: HHDM_BASE,
         hhdm_size,
@@ -422,6 +427,7 @@ fn stage_inner(
     }
 
     Ok(StageReport {
+        slide: report.slide,
         image_start: image,
         image_end: image + report.image_pages * PAGE_SIZE,
         bootinfo,

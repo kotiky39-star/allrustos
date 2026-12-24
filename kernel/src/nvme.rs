@@ -58,8 +58,18 @@ const NVME_PAGE_BYTES: usize = 4096;
 const DATA_FRAMES: usize = 2;
 /// Секторов в одном запросе.
 const MAX_SECTORS: usize = DATA_FRAMES * NVME_PAGE_BYTES / SECTOR_SIZE;
-/// Предел опроса завершения команды.
+/// Предел опроса завершения команды, когда тики недоступны (ранняя
+/// инициализация до планировщика, flush на пути паники с запрещёнными IRQ).
 const WAIT_LIMIT: u32 = 10_000_000;
+/// Runtime-дедлайн завершения по тикам, а не по итерациям опроса: на KVM
+/// `WAIT_LIMIT` spin-итераций проходят за доли секунды, и flush QEMU
+/// (fdatasync файла образа на хосте) под нагрузкой может не успеть, тогда
+/// как в TCG те же итерации занимают намного больше стенного времени.
+/// Как у AHCI (`COMMAND_TIMEOUT_MS`), срок задаётся временем.
+const COMMAND_TIMEOUT_MS: u64 = 10_000;
+/// Страховочный предел итераций в runtime-режиме на случай, если тики
+/// перестали идти при разрешённых прерываниях: ожидание не вечное.
+const WAIT_LIMIT_RUNTIME: u32 = 200_000_000;
 /// Окно BAR0, отображаемое в HHDM (регистры и дверные звонки).
 const BAR_WINDOW: u64 = 64 * 1024;
 
@@ -163,23 +173,51 @@ fn write_sqe(sq: u64, index: u16, dw: &[u32; 16]) {
 
 /// Ждёт завершения команды `cid` в очереди, сдвигает head и звонит в CQ.
 /// Возвращает командный результат (dw0) или ошибку статуса.
+///
+/// Завершения потребляются строго по порядку кольца. Если на head лежит
+/// готовое завершение чужого CID, это позднее завершение команды, уже
+/// отдавшей timeout вызывающему: его надо потребить и идти дальше, иначе
+/// оно навсегда закрывает head и каждая следующая команда тоже уходит в
+/// timeout, хотя устройство исправно (каскад WP11.6 KVM SMP2: sync, cat и
+/// shutdown падали все три). Одновременно в очереди одна команда
+/// (доступ сериализует замок `NVME`), поэтому чужой CID здесь может быть
+/// только таким опоздавшим завершением.
 fn wait_cq(st: &mut Nvme, admin: bool, cid: u16) -> Result<u32> {
     let qsize = st.qsize;
     let cq = if admin { st.admin_cq } else { st.io_cq };
     let mut head = if admin { st.admin_head } else { st.io_head };
     let mut phase = if admin { st.admin_phase } else { st.io_phase };
+    // Дедлайн по тикам — только когда тики гарантированно идут и можно
+    // уступать CPU; иначе (init до планировщика, паника) — предел итераций.
+    let deadline = if crate::arch::cpu::interrupts_enabled() && crate::scheduler::is_running() {
+        Some(
+            crate::time::ticks()
+                .saturating_add(crate::time::ms_to_ticks(COMMAND_TIMEOUT_MS).max(1)),
+        )
+    } else {
+        None
+    };
+    let limit = if deadline.is_some() { WAIT_LIMIT_RUNTIME } else { WAIT_LIMIT };
     let mut out = Err(FatError::Io);
-    for _ in 0..WAIT_LIMIT {
+    let mut timed_out = true;
+    for iter in 0..limit {
+        if let Some(deadline) = deadline
+            && crate::time::ticks() >= deadline
+        {
+            break;
+        }
         let cqe = hhdm(cq) + u64::from(head) * 16;
-        // SAFETY: head < qsize, CQE пишет устройство в выделенную очередь.
-        let dw0 = unsafe { core::ptr::read_volatile(cqe as *const u32) };
-        // SAFETY: см. выше; dw3 лежит по смещению 12 в той же записи.
+        // SAFETY: head < qsize, CQE пишет устройство в выделенную очередь;
+        // dw3 лежит по смещению 12 в той же записи. Фазовый бит устройство
+        // выставляет последним, поэтому сначала читаем dw3.
         let dw3 = unsafe { core::ptr::read_volatile((cqe + 12) as *const u32) };
         // DW3: CID (15:0), статус (31:16): бит 0 статуса — фаза, 15:1 — код.
         let status = dw3 >> 16;
-        // Готовая запись: фаза совпала и это ответ именно нашей команде
-        // (нулевая память CQ имеет фазу 0 и CID 0, поэтому CID проверяем тоже).
-        if (status & 1 != 0) == phase && (dw3 & 0xFFFF) == u32::from(cid) {
+        if (status & 1 != 0) == phase {
+            core::sync::atomic::fence(Ordering::Acquire);
+            // SAFETY: см. выше; фаза совпала — запись целиком записана
+            // устройством, dw0 можно читать после барьера.
+            let dw0 = unsafe { core::ptr::read_volatile(cqe as *const u32) };
             head = (head + 1) % qsize;
             if head == 0 {
                 phase = !phase;
@@ -187,6 +225,16 @@ fn wait_cq(st: &mut Nvme, admin: bool, cid: u16) -> Result<u32> {
             core::sync::atomic::fence(Ordering::SeqCst);
             let hdbl = DOORBELL + if admin { 4 } else { 3 * st.stride };
             write32(st, hdbl, u32::from(head));
+            if (dw3 & 0xFFFF) != u32::from(cid) {
+                crate::log_warn!(
+                    "nvme: late completion consumed (admin {}, cid {}, waiting {})",
+                    admin,
+                    dw3 & 0xFFFF,
+                    cid
+                );
+                continue;
+            }
+            timed_out = false;
             if status >> 1 == 0 {
                 out = Ok(dw0);
             } else {
@@ -195,8 +243,13 @@ fn wait_cq(st: &mut Nvme, admin: bool, cid: u16) -> Result<u32> {
             break;
         }
         core::hint::spin_loop();
+        // Не жечь CPU спином весь дедлайн: уступаем, чтобы другие задачи
+        // (и поток ввода-вывода QEMU на загруженном хосте) продвигались.
+        if deadline.is_some() && iter % 8192 == 8191 {
+            crate::scheduler::yield_now();
+        }
     }
-    if out.is_err() {
+    if timed_out {
         crate::log_warn!("nvme: command timeout (admin {}, cid {})", admin, cid);
     }
     if admin {

@@ -23,9 +23,9 @@ static TESTS: &[TestEntry] = &[
     TestEntry { name: "heap",     run: wrap_heap },
     TestEntry { name: "gfx",      run: wrap_gfx },
     TestEntry { name: "gfxr",     run: wrap_gfx_rounded },
-    TestEntry { name: "gfxs",     run: wrap_gfx_shadow },
     TestEntry { name: "theme",    run: wrap_theme },
     TestEntry { name: "wallpaper",run: wrap_wallpaper },
+    TestEntry { name: "desktop",  run: wrap_desktop },
     TestEntry { name: "font",     run: wrap_font },
     TestEntry { name: "msi",      run: wrap_msi },
     TestEntry { name: "pci",      run: wrap_pci },
@@ -78,9 +78,6 @@ fn wrap_gfx() -> TestResult {
 fn wrap_gfx_rounded() -> TestResult {
     crate::gfx::rounded_self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
-fn wrap_gfx_shadow() -> TestResult {
-    crate::gfx::shadow_self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
-}
 fn wrap_theme() -> TestResult {
     crate::theme::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
@@ -92,6 +89,10 @@ fn wrap_font() -> TestResult {
 
 fn wrap_wallpaper() -> TestResult {
     crate::desktop::wallpaper_self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
+}
+
+fn wrap_desktop() -> TestResult {
+    crate::desktop::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())
 }
 fn wrap_msi() -> TestResult {
     crate::interrupts::msi::self_test().map(|s| s.to_string()).map_err(|e| e.to_string())

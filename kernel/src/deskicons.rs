@@ -12,10 +12,15 @@ use crate::{gfx, icons, theme, vfs, window};
 
 /// Шаг сетки по горизонтали (иконка 64 + зазор 8).
 pub const CELL: usize = 72;
-/// Высота слота (иконка+подпись 44 + зазор 12).
-const ROW: usize = 56;
+/// Высота слота (иконка+подпись до двух строк 60 + зазор 12).
+const ROW: usize = 72;
 const BOX_W: usize = 64;
-const BOX_H: usize = 44;
+const BOX_H: usize = 60;
+/// WP14.3: подпись не режется на 8 знаках. Одна строка — до 9 знаков
+/// (72 px = шаг сетки, соседние подписи не перекрываются), длинное имя
+/// переносится на вторую строку; плашки за подписью нет (docs/DESIGN.md).
+const LABEL_LINE_CHARS: usize = 9;
+const LABEL_LINES: usize = 2;
 pub const ICON_X0: usize = 8;
 pub const ICON_Y0: usize = 32;
 const MAX_ICONS: usize = 60;
@@ -59,6 +64,90 @@ pub fn refresh() {
     window::bump();
 }
 
+/// WP14.3: разбивка подписи значка на строки до [`LABEL_LINE_CHARS`]
+/// знаков. Длинное имя не обрезается на 8 знаках: перенос предпочитает
+/// разделитель (перед точкой расширения, после `-`/`_`/пробела) и строки
+/// близкой длины. Имя длиннее двух строк честно усекается при отрисовке
+/// второй строки — это записанное ограничение, а не молчаливая обрезка.
+pub(crate) fn label_lines(name: &str) -> (&str, Option<&str>) {
+    // Байтовые смещения первых 2*9+1 знаков: дальше геометрия не смотрит.
+    let mut offsets = [0usize; LABEL_LINES * LABEL_LINE_CHARS + 1];
+    let mut count = 0usize;
+    for (byte, _) in name.char_indices() {
+        if count == offsets.len() { break; }
+        offsets[count] = byte;
+        count += 1;
+    }
+    let total = name.chars().count();
+    if total <= LABEL_LINE_CHARS {
+        return (name, None);
+    }
+    let chars: alloc::vec::Vec<char> = name.chars().take(LABEL_LINES * LABEL_LINE_CHARS + 1).collect();
+    // Кандидаты переноса b = знаков в первой строке. Остаток обязан
+    // влезать во вторую строку, если имя вообще влезает в две.
+    let mut best: Option<(bool, usize, usize)> = None; // (разделитель, дисбаланс, b)
+    for b in 1..=LABEL_LINE_CHARS {
+        let rest = total - b;
+        if total <= LABEL_LINES * LABEL_LINE_CHARS && rest > LABEL_LINE_CHARS {
+            continue;
+        }
+        let separator = chars.get(b) == Some(&'.')
+            || matches!(chars.get(b - 1), Some('-' | '_' | ' '));
+        let balance = b.abs_diff(rest.min(LABEL_LINE_CHARS));
+        let cand = (separator, balance, b);
+        let better = match best {
+            None => true,
+            Some((sep, bal, bb)) => {
+                (cand.0 && !sep) || (cand.0 == sep && (cand.1 < bal || (cand.1 == bal && cand.2 > bb)))
+            }
+        };
+        if better { best = Some(cand); }
+    }
+    let b = best.map(|(_, _, b)| b).unwrap_or(LABEL_LINE_CHARS);
+    let byte = if b < count { offsets[b] } else { name.len() };
+    (&name[..byte], Some(&name[byte..]))
+}
+
+/// Левый край строки подписи: строка центрируется под значком (центр
+/// строки = центр ячейки), строка шире ячейки симметрично выходит в зазор.
+pub(crate) fn label_x(cell_x: usize, line_chars: usize) -> usize {
+    let line_w = line_chars * 8;
+    if line_w <= BOX_W {
+        cell_x + (BOX_W - line_w) / 2
+    } else {
+        cell_x.saturating_sub((line_w - BOX_W) / 2)
+    }
+}
+
+pub(crate) fn label_self_test() -> Result<(), &'static str> {
+    if label_lines("docs") != ("docs", None) {
+        return Err("label short name");
+    }
+    // 9 знаков — одна строка целиком, без обрезки на восьми.
+    if label_lines("hello.txt") != ("hello.txt", None) {
+        return Err("label nine chars one line");
+    }
+    if label_lines("kernel.elf") != ("kernel", Some(".elf")) {
+        return Err("label break before extension");
+    }
+    if label_lines("kernel-trunc.elf") != ("kernel-", Some("trunc.elf")) {
+        return Err("label break after dash");
+    }
+    if label_lines("readme.txt") != ("readme", Some(".txt")) {
+        return Err("label readme wrap");
+    }
+    // Центрирование: центр строки совпадает с центром ячейки (±полглифа).
+    for n in 1..=LABEL_LINE_CHARS {
+        let x = label_x(72, n);
+        let center2 = 2 * x + n * 8;
+        let cell_center2 = 2 * 72 + BOX_W;
+        if center2.abs_diff(cell_center2) > 8 {
+            return Err("label not centered");
+        }
+    }
+    Ok(())
+}
+
 /// Рисует иконки поверх обоев (компоновщик — при смене generation).
 pub fn draw(s: &mut Surface) {
     let cols = cols_for(s.width());
@@ -71,7 +160,15 @@ pub fn draw(s: &mut Surface) {
         let ic = match e.kind { 1 => &icons::FOLDER, 3 => &icons::NOTE, _ => &icons::FILE };
         icons::draw(s, cx + (BOX_W - 16) / 2, cy + 4, ic, theme::text());
         if i == sel { gfx::rect_rounded_outline(s, cx, cy, BOX_W, BOX_H, theme::radius::MD, theme::accent()); }
-        crate::desktop::ink::draw(s, cx, cy + 24, e.name.chars());
+        // WP14.3: подпись центрируется под значком, длинные имена — две
+        // строки; ink выбирает контрастный штрих по фону, плашки нет.
+        let (first, second) = label_lines(&e.name);
+        let first_n = first.chars().count().min(LABEL_LINE_CHARS);
+        crate::desktop::ink::draw(s, label_x(cx, first_n), cy + 24, first.chars().take(LABEL_LINE_CHARS));
+        if let Some(second) = second {
+            let second_n = second.chars().count().min(LABEL_LINE_CHARS);
+            crate::desktop::ink::draw(s, label_x(cx, second_n), cy + 40, second.chars().take(LABEL_LINE_CHARS));
+        }
     }
 }
 

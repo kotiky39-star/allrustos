@@ -3,7 +3,7 @@
 
 Запуск: stamp_patch.py <kernel.elf> <module.ko> [<module.ko> ...]
 
-kernel.elf — уже после tools/kallsyms.py (в заголовке KSYMTAB2 лежат
+kernel.elf — уже после tools/kallsyms.py (в заголовке KSYMTAB3 лежат
 8 байт build-id). В каждом .ko ищутся записи `.cos_patch` (магия
 COSPATCH, формат abi::patch_meta) и поле build_id каждой записи
 перезаписывается build-id ядра. Так поставляемый с образом патч привязан
@@ -24,7 +24,7 @@ MAGIC = b"COSPATCH"
 VERSION = 1
 RECORD_LEN = 160
 BUILD_ID_OFF = 136
-KSYM_MAGIC = b"KSYMTAB2"
+KSYM_MAGIC = b"KSYMTAB3"
 
 
 def kernel_build_id(kernel_elf):
@@ -45,7 +45,7 @@ def kernel_build_id(kernel_elf):
                 candidates.append(at)
         at += 1
     if len(candidates) != 1:
-        sys.exit(f"stamp_patch: KSYMTAB2 header not found exactly once in {kernel_elf} "
+        sys.exit(f"stamp_patch: KSYMTAB3 header not found exactly once in {kernel_elf} "
                  "(run tools/kallsyms.py first)")
     at = candidates[0]
     return data[at + 24:at + 32]

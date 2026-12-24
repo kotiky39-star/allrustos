@@ -281,8 +281,10 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     );
 
     // WP4.8: таблица символов для бэктрейсов (встроена tools/kallsyms.py).
-    match kallsyms::init() {
-        Ok((count, bytes)) => log_ok!("kallsyms: {} symbols, {} KiB (names in backtraces)", count, bytes / 1024),
+    // WP10.3.3: записи — offset от link-base (KSYMTAB3), фактическая
+    // база берётся из kaslr info (BootInfo.kernel_virt_base).
+    match kallsyms::init(crate::kaslr::report().base) {
+        Ok((count, bytes)) => log_ok!("kallsyms: {} symbols, {} KiB, KSYMTAB3 offsets (names in backtraces)", count, bytes / 1024),
         Err(e) => log_warn!("kallsyms: {}", e),
     }
     match memory::heap::self_test() {
@@ -307,11 +309,6 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     match gfx::rounded_self_test() {
         Ok(msg) => log_ok!("gfx rounded: {}", msg),
         Err(e) => log_warn!("gfx rounded self-test failed: {}", e),
-    }
-    // WP15.3: маска тени (blur по сырым покрытиям + смешивание).
-    match gfx::shadow_self_test() {
-        Ok(msg) => log_ok!("gfx shadow: {}", msg),
-        Err(e) => log_warn!("gfx shadow self-test failed: {}", e),
     }
     match theme::self_test() {
         Ok(msg) => log_ok!("theme: {}", msg),

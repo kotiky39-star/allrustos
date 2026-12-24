@@ -12,6 +12,11 @@
 //! релокаций), слоты в файле нулевые, значение слота после применения —
 //! `addend + slide`. Slide пока всегда 0 (случайный выбор — 10.3.4),
 //! но весь путь исполняется при каждой загрузке.
+//!
+//! 10.3.3: slide-aware потребители при slide=0 — общий план загрузки
+//! [`plan_load_base`] для stub и kexec (kallsyms хранит offset от
+//! link-base, crashdump несёт slide; см. kernel/src/kallsyms.rs и
+//! kernel/src/crashdump/format.rs).
 
 use crate::boot::KERNEL_VIRT_BASE;
 use crate::elf::{
@@ -60,6 +65,49 @@ pub fn base_for_slide(slide: u64) -> u64 {
 /// Slide фактической базы относительно link-time базы.
 pub fn slide_of(base: u64) -> u64 {
     base.wrapping_sub(KERNEL_VIRT_BASE)
+}
+
+/// WP10.3.3: общий план загрузки образа ядра для UEFI-stub и kexec:
+/// фактическая база и точка входа при данном slide. Slide пока всегда
+/// 0 (случайный выбор из энтропии — 10.3.4), но выбор базы уже идёт
+/// одним путём: stub и kexec не могут разойтись в арифметике.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadPlan {
+    pub slide: u64,
+    /// Фактическая база образа (`vmin + slide`).
+    pub base: u64,
+    /// Фактическая точка входа (`entry + slide`).
+    pub entry: u64,
+}
+
+/// Проверяет образ `[vmin, vmax)` с точкой входа `entry` и строит план
+/// загрузки при `slide`. `None`, если образ вне окна ядра, slide не
+/// кратен [`SLIDE_ALIGN`], выходит за слот-план для span образа или
+/// ненулевой slide запрошен для образа, слинкованного не по link-base
+/// (релокации такого образа адресуют link-time базу, а не `vmin`).
+/// При slide=0 план совпадает с прежним поведением загрузчика.
+pub fn plan_load_base(vmin: u64, vmax: u64, entry: u64, slide: u64) -> Option<LoadPlan> {
+    if vmin < KERNEL_VIRT_BASE || vmin % 4096 != 0 || vmax <= vmin || !(vmin..vmax).contains(&entry) {
+        return None;
+    }
+    let span = vmax - vmin;
+    if slide % SLIDE_ALIGN != 0 {
+        return None;
+    }
+    if slide != 0 {
+        if vmin != KERNEL_VIRT_BASE {
+            return None;
+        }
+        let slots = slot_count(span);
+        if slots == 0 || slide > (slots - 1) * SLIDE_ALIGN {
+            return None;
+        }
+    }
+    Some(LoadPlan {
+        slide,
+        base: vmin.checked_add(slide)?,
+        entry: entry.checked_add(slide)?,
+    })
 }
 
 /// Целые биты энтропии при данном span (floor log2 числа слотов).
@@ -302,6 +350,30 @@ mod tests {
             assert!(base_for_slide(slide) >= KERNEL_VIRT_BASE);
             assert_eq!(slide_of(base_for_slide(slide)), slide);
         }
+    }
+
+    #[test]
+    fn load_plan_slide_zero_and_slots() {
+        let (vmin, vmax, entry) = (KERNEL_VIRT_BASE, KERNEL_VIRT_BASE + (11 << 19), KERNEL_VIRT_BASE);
+        // Slide=0: план совпадает с link-time адресами (прежнее поведение).
+        assert_eq!(
+            plan_load_base(vmin, vmax, entry, 0),
+            Some(LoadPlan { slide: 0, base: vmin, entry })
+        );
+        // Ненулевой slide внутри слот-плана сдвигает базу и вход.
+        let plan = plan_load_base(vmin, vmax, entry, SLIDE_ALIGN).unwrap();
+        assert_eq!((plan.base, plan.entry), (vmin + SLIDE_ALIGN, entry + SLIDE_ALIGN));
+        // Максимальный слот допустим, следующий — нет.
+        let max_slide = (slot_count(vmax - vmin) - 1) * SLIDE_ALIGN;
+        assert!(plan_load_base(vmin, vmax, entry, max_slide).is_some());
+        assert_eq!(plan_load_base(vmin, vmax, entry, max_slide + SLIDE_ALIGN), None);
+        // Невыровненный slide, образ вне окна, вход вне span — отказ.
+        assert_eq!(plan_load_base(vmin, vmax, entry, 4096), None);
+        assert_eq!(plan_load_base(vmin - 4096, vmax, entry, 0), None);
+        assert_eq!(plan_load_base(vmin, vmax, vmax, 0), None);
+        // Ненулевой slide для образа не по link-base — отказ, slide=0 — ок.
+        assert!(plan_load_base(vmin + 4096, vmax, entry + 4096, 0).is_some());
+        assert_eq!(plan_load_base(vmin + 4096, vmax, entry + 4096, SLIDE_ALIGN), None);
     }
 
     #[test]

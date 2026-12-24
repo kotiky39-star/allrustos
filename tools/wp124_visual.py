@@ -5,9 +5,11 @@ import time
 
 WIDTH, HEIGHT = 1024, 768
 # Не подгоняем размеры и положение под текущий кадр — сдвиг тоже регрессия.
+# WP15.7: регулятора-динамика справа внизу больше нет; третья сцена —
+# полоса обоев справа от консоли, та же строгость сравнения.
 SCENES = (("title", 80, 40, 864, 40),
           ("core", 0, 688, 76, 80),
-          ("regulator", 944, 688, 80, 80))
+          ("wallpaper-right", 944, 480, 80, 208))
 TOLERANCE = 1  # на канал, ни одного выброса за пределы
 LIGHT_MIN_DELTA = 32  # на канал для пикселей, доказывающих смену темы
 
@@ -31,11 +33,60 @@ def read_ppm(path, width, height):
         return data
 
 
-def capture(machine, width, height):
-    """Каждый запрос получает новый путь, чтобы не принять устаревший снимок."""
+def _ppm_total_size(path):
+    """Полный размер файла по его заголовку или None, пока заголовок не дописан."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    offset = 0
+    fields = []
+    while len(fields) < 3:
+        end = head.find(b"\n", offset)
+        if end < 0:
+            return None
+        line = head[offset:end].strip()
+        offset = end + 1
+        if line.startswith(b"#"):
+            continue
+        fields.append(line)
+    if fields[0] != b"P6" or fields[2] != b"255":
+        return None
+    try:
+        w, h = (int(v) for v in fields[1].split())
+    except ValueError:
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return offset + w * h * 3
+
+
+def capture(machine, width, height, timeout=10):
+    """Каждый запрос получает новый путь, чтобы не принять устаревший снимок.
+
+    HMP screendump асинхронен: приглашение монитора возвращается до того, как
+    QEMU допишет PPM (корутина ждёт обновления консоли и пишет файл по
+    частям). Под нагрузкой KVM SMP=8 файл успевал содержать лишь часть строк
+    (608256 из 2359296 байт) к моменту чтения, и строгий read_ppm падал.
+    Ждём именно завершённости записи: размер файла достиг полного размера,
+    объявленного его собственным заголовком. Проверка формата и размеров
+    остаётся за read_ppm и не ослабляется; по истечении timeout он же даёт
+    точную диагностику усечённого/неверного файла.
+    """
     with tempfile.TemporaryDirectory(dir="build") as root:
         path = Path(root).resolve() / "frame.ppm"
         machine.monitor(f"screendump {path}")
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            total = _ppm_total_size(path)
+            if total is not None:
+                try:
+                    if path.stat().st_size >= total:
+                        break
+                except OSError:
+                    pass
+            time.sleep(0.02)
         return read_ppm(path, width, height)
 
 
@@ -65,7 +116,8 @@ def palette_ready(frame, light):
     """Три точки заливки, а не утверждение о корректности картинки."""
     surface = bytes.fromhex("ffffff" if light else "141722")
     elevated = bytes.fromhex("ffffff" if light else "1c2030")
-    for x, y, color in ((400, 60, surface), (23, 730, elevated), (964, 726, elevated)):
+    # Третья точка — заливка острова задач (бывший регулятор убран в WP15.7).
+    for x, y, color in ((400, 60, surface), (23, 730, elevated), (128, 730, elevated)):
         if crop(frame, 1024, 768, x, y, 1, 1) != color:
             return False
     return True
@@ -77,17 +129,27 @@ def presented_frame(machine, light):
     # с эталоном: первый кадр с новой палитрой проверяется сразу и без повторов.
     deadline = time.monotonic() + 6
     probes = 0
+    last_error = None
     while time.monotonic() < deadline:
-        frame = capture(machine, 1024, 768)
         probes += 1
+        try:
+            frame = capture(machine, 1024, 768,
+                            timeout=max(0.1, deadline - time.monotonic()))
+        except (OSError, ValueError) as err:
+            # Транзиентный сбой захвата (усечённый screendump) — не доказательство
+            # отсутствия палитры; повторяем до дедлайна, критерии не меняются.
+            last_error = err
+            time.sleep(0.08)
+            continue
         if palette_ready(frame, light):
             print(f"visual: palette presented after {probes} capture(s)")
             return frame
-    raise ValueError(f"palette not presented after {probes} captures")
+    raise ValueError(f"palette not presented after {probes} captures"
+                     + (f"; last capture error: {last_error}" if last_error else ""))
 
 
 def check_frame(baseline, frame, *, light):
-    """Compare every RGB pixel in three static controls, never text or tray clock."""
+    """Compare every RGB pixel in three static controls, never text or the top clock."""
     passed = palette_ready(frame, light)
     rows = []
     min_delta = LIGHT_MIN_DELTA if light else TOLERANCE + 1

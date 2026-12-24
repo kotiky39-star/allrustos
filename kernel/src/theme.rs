@@ -48,8 +48,6 @@ pub struct Tokens {
     pub success: u32,
     /// Внимание, предупреждение.
     pub warning: u32,
-    /// Цвет тени.
-    pub shadow: u32,
 }
 
 /// Тёмная тема «Орбита-2» — основная.
@@ -66,7 +64,6 @@ pub const DARK: Tokens = Tokens {
     danger: 0xFF6B6B,
     success: 0x5BD98A,
     warning: 0xE8B84B,
-    shadow: 0x000000,
 };
 
 /// Светлая тема.
@@ -83,7 +80,6 @@ pub const LIGHT: Tokens = Tokens {
     danger: 0xC0392B,
     success: 0x1B6E42,
     warning: 0x8A5A00,
-    shadow: 0x1B2130,
 };
 
 // =============================================================================
@@ -180,9 +176,6 @@ pub mod size {
     pub const EDGE_MARGIN: usize = 16;
     /// Резерв снизу экрана под острова (ISLAND + 2*EDGE_MARGIN).
     pub const ISLAND_RESERVE: usize = 80;
-    /// «Луч» активного окна.
-    pub const RAY_W: usize = 44;
-    pub const RAY_H: usize = 3;
 }
 
 /// Радиус капсулы высотой `h`.
@@ -199,8 +192,6 @@ pub const fn alpha_of(percent: u32) -> u32 {
 pub const SELECTION_ALPHA: u32 = alpha_of(14);
 /// Подложка значка приложения: 16 % в тёмной теме.
 pub const ICON_CHIP_ALPHA_DARK: u32 = alpha_of(16);
-/// Активная обводка окна: `accent` 45 % поверх `border`.
-pub const ACTIVE_BORDER_ALPHA: u32 = alpha_of(45);
 
 // =============================================================================
 // Константы времени (для self_test и смоука)
@@ -228,7 +219,6 @@ static RT_TEXT_FAINT: AtomicU32 = AtomicU32::new(DARK.text_faint);
 static RT_DANGER: AtomicU32 = AtomicU32::new(DARK.danger);
 static RT_SUCCESS: AtomicU32 = AtomicU32::new(DARK.success);
 static RT_WARNING: AtomicU32 = AtomicU32::new(DARK.warning);
-static RT_SHADOW: AtomicU32 = AtomicU32::new(DARK.shadow);
 /// Акцент текущей темы и его наведение (производные от ACCENT_IDX + THEME).
 static RT_ACCENT: AtomicU32 = AtomicU32::new(ACCENT);
 static RT_ACCENT_HOVER: AtomicU32 = AtomicU32::new(ACCENT_HOVER);
@@ -267,7 +257,6 @@ fn store_tokens(t: &Tokens) {
     RT_DANGER.store(t.danger, Ordering::Relaxed);
     RT_SUCCESS.store(t.success, Ordering::Relaxed);
     RT_WARNING.store(t.warning, Ordering::Relaxed);
-    RT_SHADOW.store(t.shadow, Ordering::Relaxed);
 }
 
 /// Пересчитать акцентные производные из (тема, акцент).
@@ -280,14 +269,14 @@ fn store_accent() {
 }
 
 /// Количество цветов в наборе темы.
-pub const TOKEN_COUNT: usize = 13;
+pub const TOKEN_COUNT: usize = 12;
 
 /// Массив рантайм-токенов: [bg, surface, elevated, raised, border, border_strong,
-/// text, text_muted, text_faint, danger, success, warning, shadow].
+/// text, text_muted, text_faint, danger, success, warning].
 pub fn tokens_array() -> [u32; TOKEN_COUNT] {
     [
         bg(), surface(), elevated(), raised(), border(), border_strong(),
-        text(), text_muted(), text_faint(), danger(), success(), warning(), shadow(),
+        text(), text_muted(), text_faint(), danger(), success(), warning(),
     ]
 }
 
@@ -295,7 +284,7 @@ pub fn tokens_array() -> [u32; TOKEN_COUNT] {
 pub fn dark_array() -> [u32; TOKEN_COUNT] {
     [
         DARK.bg, DARK.surface, DARK.elevated, DARK.raised, DARK.border, DARK.border_strong,
-        DARK.text, DARK.text_muted, DARK.text_faint, DARK.danger, DARK.success, DARK.warning, DARK.shadow,
+        DARK.text, DARK.text_muted, DARK.text_faint, DARK.danger, DARK.success, DARK.warning,
     ]
 }
 
@@ -319,20 +308,9 @@ pub fn danger() -> u32 { RT_DANGER.load(Ordering::Relaxed) }
 pub fn error() -> u32 { RT_DANGER.load(Ordering::Relaxed) }
 pub fn success() -> u32 { RT_SUCCESS.load(Ordering::Relaxed) }
 pub fn warning() -> u32 { RT_WARNING.load(Ordering::Relaxed) }
-pub fn shadow() -> u32 { RT_SHADOW.load(Ordering::Relaxed) }
 pub fn accent() -> u32 { RT_ACCENT.load(Ordering::Relaxed) }
 pub fn accent_hover() -> u32 { RT_ACCENT_HOVER.load(Ordering::Relaxed) }
 
-/// Активная обводка окна: `accent` 45 % поверх `border` (DESIGN.md §5.1).
-pub fn active_border() -> u32 {
-    let accent = accent();
-    let border = border();
-    let a = ACTIVE_BORDER_ALPHA;
-    let r = (a * ((accent >> 16) & 0xFF) + (255 - a) * ((border >> 16) & 0xFF)) / 255;
-    let g = (a * ((accent >> 8) & 0xFF) + (255 - a) * ((border >> 8) & 0xFF)) / 255;
-    let b = (a * (accent & 0xFF) + (255 - a) * (border & 0xFF)) / 255;
-    (r << 16) | (g << 8) | b
-}
 /// Текст на залитой акцентом поверхности.
 pub fn on_accent() -> u32 { RT_ON_ACCENT.load(Ordering::Relaxed) }
 pub fn cursor_color(i: usize) -> u32 { CURSOR_PALETTE[i.min(3)] }
@@ -349,7 +327,7 @@ fn bump() {
 // Переключение темы и акцента
 // =============================================================================
 
-/// Применить тему целиком (все 13 токенов + акцентные производные).
+/// Применить тему целиком (все 12 токенов + акцентные производные).
 pub fn set_theme(idx: usize) {
     if idx >= THEMES {
         return;
@@ -444,9 +422,7 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     if theme() != THEME_DARK || accent_index() != ACCENT_AURORA {
         return Err("defaults");
     }
-    // 2. Все 13 токенов тёмной темы лежат в рантайме значение в значение.
-    //    Токен shadow тёмной темы (#000000) легально равен нулю, поэтому
-    //    отдельной проверки «не ноль» здесь нет — значения сверяются по таблице.
+    // 2. Все 12 токенов тёмной темы лежат в рантайме значение в значение.
     let want = dark_array();
     let got = tokens_array();
     for i in 0..TOKEN_COUNT {
@@ -516,7 +492,6 @@ pub fn self_test() -> Result<&'static str, &'static str> {
         || size::ISLAND != 48
         || size::EDGE_MARGIN != 16
         || size::ISLAND_RESERVE != size::ISLAND + 2 * size::EDGE_MARGIN
-        || size::RAY_W != 44
         || radius::LG != 12
         || radius::XL != 14
         || capsule_radius(22) != 11
@@ -524,8 +499,8 @@ pub fn self_test() -> Result<&'static str, &'static str> {
     {
         return Err("size constants");
     }
-    // 10. Альфы производных заливок (§4.1: 14 %, 16 %, 45 %).
-    if SELECTION_ALPHA != 35 || ICON_CHIP_ALPHA_DARK != 40 || ACTIVE_BORDER_ALPHA != 114 {
+    // 10. Альфы производных заливок (§4.1: 14 %, 16 %).
+    if SELECTION_ALPHA != 35 || ICON_CHIP_ALPHA_DARK != 40 {
         return Err("derived alpha");
     }
     Ok("Theme self-test passed (tokens, aliases, theme/accent switch, palette, sizes)")

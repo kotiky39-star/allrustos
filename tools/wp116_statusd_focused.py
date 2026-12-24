@@ -46,9 +46,11 @@ def main():
         assert m.wait_for(ROOT_PROMPT_EXPECT, 20), "ps did not return to shell"
         rows = {}
         for line in m.text()[m.offset:].splitlines():
-            f = line.split(maxsplit=9)
-            if len(f) == 10 and f[0].isdigit():
-                rows[f[9]] = (int(f[0]), int(f[1]), f[3])
+            # ps: PID PPID UID GID TYPE STATE CPU% TIME RSS PEAK HOME NAME
+            # (UID/GID added by WP10.6.1; name is the 12th column).
+            f = line.split(maxsplit=11)
+            if len(f) == 12 and f[0].isdigit():
+                rows[f[11]] = (int(f[0]), int(f[1]), f[5])
         return rows
 
     try:

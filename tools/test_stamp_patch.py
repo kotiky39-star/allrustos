@@ -29,8 +29,8 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         kernel = td / "kernel.elf"
-        # Заголовок KSYMTAB2: магия, count/names_off/names_len, fnv, build-id.
-        header = b"KSYMTAB2" + struct.pack("<III", 1, 56, 4) + b"\0" * 4 + BUILD_ID
+        # Заголовок KSYMTAB3: магия, count/names_off/names_len, fnv, build-id.
+        header = b"KSYMTAB3" + struct.pack("<III", 1, 56, 4) + b"\0" * 4 + BUILD_ID
         kernel.write_bytes(b"\0" * 64 + header + b"\0" * 32)
 
         module = td / "lpfix.ko"
@@ -54,7 +54,7 @@ def main():
         bare = td / "bare.elf"
         bare.write_bytes(b"ELF")
         r = run(str(bare), str(module))
-        assert r.returncode != 0 and "KSYMTAB2" in r.stderr
+        assert r.returncode != 0 and "KSYMTAB3" in r.stderr
 
         # Битая версия записи — ошибка.
         bad = td / "bad.ko"

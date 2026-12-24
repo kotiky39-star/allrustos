@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
-"""WP4.8: встраивает таблицу символов в собранное ядро (kallsyms).
+"""WP4.8/WP10.3.3: встраивает таблицу символов в собранное ядро (kallsyms).
 
 Запуск: kallsyms.py <llvm-nm> <kernel.elf>
 
 Берёт функции ядра из `llvm-nm -C -n -S --defined-only`, строит таблицу в
-формате `kernel/src/kallsyms.rs` и записывает её на место заполнителя
+формате `kernel/src/kallsyms.rs` (KSYMTAB3: offset символа от link-base
+`KERNEL_BASE`, не абсолютный адрес — таблица slide-aware и не содержит
+указателей на образ) и записывает её на место заполнителя
 (маркер `COSKSYM_EMPTY___` + размер области) прямо в файл ELF. Перелинковка
-не нужна, адреса функций не меняются. Только стандартная библиотека Python.
+не нужна, адреса функций не меняются. Схема build-id прежняя: первые
+8 байт SHA-256 ELF с нулевыми FNV и build-id. Только стандартная
+библиотека Python.
 """
 import hashlib
 import re
@@ -15,7 +19,7 @@ import subprocess
 import sys
 
 MARKER = b"COSKSYM_EMPTY___"
-MAGIC = b"KSYMTAB2"
+MAGIC = b"KSYMTAB3"
 HEADER = 32
 ENTRY = 24
 KERNEL_BASE = 0xFFFFFFFF80000000
@@ -46,8 +50,10 @@ def symbols(nm, elf):
             continue
         if kind not in "tTwW" or addr < KERNEL_BASE or addr in seen:
             continue
+        if addr - KERNEL_BASE >= 1 << 31:
+            sys.exit(f"kallsyms: symbol {name} at {addr:#x} outside kernel window")
         seen.add(addr)
-        result.append((addr, min(size, 0xFFFFFFFF), LLVM_SUFFIX.sub("", name)))
+        result.append((addr - KERNEL_BASE, min(size, 0xFFFFFFFF), LLVM_SUFFIX.sub("", name)))
     result.sort()
     return result
 
@@ -83,7 +89,7 @@ def main():
     struct.pack_into("<I", data, at + 20, fnv1a(build_id + blob[HEADER:]))
     print(f"kernel build-id: {build_id.hex()}")
     open(elf, "wb").write(data)
-    print(f"kallsyms: {len(syms)} symbols, {len(blob)} of {area} B embedded into {elf}")
+    print(f"kallsyms: {len(syms)} symbols, {len(blob)} of {area} B embedded into {elf} (KSYMTAB3 offsets)")
 
 
 if __name__ == "__main__":

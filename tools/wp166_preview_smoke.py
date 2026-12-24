@@ -38,8 +38,19 @@ def snapshot(m, seq, dest, first=None, previous=None):
     """Wait for a coherent fresh scan-out, not merely a draw return."""
     deadline=time.monotonic()+7
     prior=None
+    last_error=None
     while time.monotonic()<deadline:
-        frame=capture(m,W,H)
+        try:
+            frame=capture(m,W,H,timeout=max(0.1,deadline-time.monotonic()))
+        except (OSError,ValueError) as err:
+            # Усечённый screendump под нагрузкой хоста (SMP=8 KVM: 608256 из
+            # 2359296 байт) — транзиентный сбой захвата, а не кадра гостя.
+            # Повторяем до дедлайна; panel/distinct/restored/stable не ослаблены,
+            # а prior сбрасываем: стабильность нужна по двум подряд захватам.
+            last_error=err
+            prior=None
+            time.sleep(0.08)
+            continue
         region=body_region(frame)
         panel=crop(frame,W,H,*PANEL_SAMPLE)==b'\x1c\x20\x30'
         distinct=previous is None or difference(previous,region)[0]>=64
@@ -49,7 +60,8 @@ def snapshot(m, seq, dest, first=None, previous=None):
             return frame
         prior=region
         time.sleep(0.08)
-    raise ValueError(f'preview frame {seq} not observed')
+    raise ValueError(f'preview frame {seq} not observed'
+                     +(f'; last capture error: {last_error}' if last_error else ''))
 
 
 def _expect_return(m, prefix, status):

@@ -401,9 +401,9 @@ $(IMG): build/.volume-inventory-mode build/.wp94-heap-mode build/.wp163-mode $(K
 	cp $(STUB_EFI) build/root/EFI/BOOT/BOOTX64.EFI
 	cp $(KERNEL_ELF) build/kernel.elf
 	python3 tools/kallsyms.py $(LLVM_BIN)/llvm-nm build/kernel.elf
-	# WP10.3.2: полнота релокаций перемещаемого образа — ни одного
-	# абсолютного указателя на образ вне слотов RELATIVE (kallsyms-таблица
-	# исключена до WP10.3.3).
+	# WP10.3.2/10.3.3: полнота релокаций перемещаемого образа — ни одного
+	# абсолютного указателя на образ вне слотов RELATIVE (kallsyms с
+	# KSYMTAB3 хранит offset и из проверки не исключена).
 	python3 tools/check_kernel_relocs.py build/kernel.elf
 	cp build/kernel.elf build/root/kernel.elf
 	# WP9.7.1: обрезанный образ ядра — негативная фикстура kexec --check
@@ -481,12 +481,14 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	rustc --edition=2024 --test -D warnings tools/wp114_stdlib_test.rs -o build/wp114-stdlib-test
 	build/wp114-stdlib-test
 	python3 -B tools/test_demo.py
+	python3 -B tools/test_wp124_capture.py
 	python3 -B tools/test_wp94_module_smoke.py
 	python3 -B tools/test_stamp_patch.py
 	python3 -B tools/test_gnu_hash_break.py
 	python3 -B tools/test_pie_break.py
 	python3 -B tools/test_tls_break.py
 	python3 -B tools/test_check_kernel_relocs.py
+	python3 -B tools/test_wp1512_frames.py
 
 .PHONY: unit-wp116-status
 unit-wp116-status:

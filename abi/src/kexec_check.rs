@@ -34,8 +34,14 @@ pub struct KexecReport {
     pub vmax: u64,
     /// Страниц под образ: `align_up(vmax - vmin, PAGE_SIZE) / PAGE_SIZE`.
     pub image_pages: u64,
-    /// Точка входа (`e_entry`), внутри span.
+    /// Фактическая точка входа по плану загрузки (`e_entry + slide`).
     pub entry: u64,
+    /// WP10.3.3: slide по общему слот-плану `abi::kaslr::plan_load_base`
+    /// (пока всегда 0, случайный выбор — 10.3.4, как в UEFI-stub).
+    pub slide: u64,
+    /// Фактическая база образа (`vmin + slide`) для staging-таблиц и
+    /// `BootInfo.kernel_virt_base` нового ядра.
+    pub base: u64,
     /// Build-id из kallsyms-таблицы образа, если таблица есть и цела.
     pub build_id: Option<[u8; 8]>,
     /// WP10.3.2: число RELATIVE-релокаций перемещаемого образа
@@ -114,6 +120,10 @@ pub fn check(data: &[u8], budget_bytes: u64) -> Result<KexecReport, KexecError> 
     if entry < vmin || entry >= vmax {
         return Err(KexecError::EntryOutsideSpan { entry, vmin, vmax });
     }
+    // WP10.3.3: база выбирается тем же слот-планом, что в UEFI-stub;
+    // slide пока 0 (энтропия и случайный выбор — 10.3.4).
+    let plan = kaslr::plan_load_base(vmin, vmax, entry, 0)
+        .ok_or(KexecError::BadBase { vmin })?;
     let image_bytes = (vmax - vmin).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     if image_bytes > budget_bytes {
         return Err(KexecError::TooLarge { needed: image_bytes, budget: budget_bytes });
@@ -127,7 +137,9 @@ pub fn check(data: &[u8], budget_bytes: u64) -> Result<KexecReport, KexecError> 
         vmin,
         vmax,
         image_pages: image_bytes / PAGE_SIZE,
-        entry,
+        entry: plan.entry,
+        slide: plan.slide,
+        base: plan.base,
         build_id: build_id_in(data),
         relocations,
     })
@@ -136,12 +148,13 @@ pub fn check(data: &[u8], budget_bytes: u64) -> Result<KexecReport, KexecError> 
 // ─── Build-id из kallsyms-таблицы образа ────────────────────────────────────
 //
 // Формат таблицы — `kernel/src/kallsyms.rs`: заголовок 32 Б (магия
-// `KSYMTAB2`, число записей, смещение и длина пула имён, FNV-1a от
+// `KSYMTAB3` — записи хранят offset от link-base, WP10.3.3; число
+// записей, смещение и длина пула имён, FNV-1a от
 // байтов [24..конец таблицы), build-id в байтах [24..32)), затем записи
 // по 24 Б и пул имён. Непроштампованный образ содержит заполнитель
 // `COSKSYM_EMPTY___` вместо таблицы — тогда build-id нет.
 
-const KSYM_MAGIC: &[u8; 8] = b"KSYMTAB2";
+const KSYM_MAGIC: &[u8; 8] = b"KSYMTAB3";
 const KSYM_HEADER: usize = 32;
 const KSYM_ENTRY: usize = 24;
 
