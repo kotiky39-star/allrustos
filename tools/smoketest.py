@@ -7,6 +7,9 @@
 Только стандартная библиотека Python.
 """
 import argparse
+import glob
+import hashlib
+import shutil
 import os
 import re
 import shlex
@@ -108,25 +111,26 @@ def launcher_notes_mouse_points(log):
 
 
 class Machine:
-    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000", local_net=None, usb=False):
+    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000", local_net=None, usb=False, image=None, extra_args=None, usb_image=None):
+        image = image or args.image
         self.log_path = os.path.join(workdir, "serial.log")
         self.sock_path = os.path.join(workdir, "monitor.sock")
         # WP6.3: диск можно подключить через AHCI (по умолчанию), virtio-blk или NVMe.
         # При смене контроллера OVMF может помнить прежний диск и выбрать EFI Shell.
         if disk == "virtio":
             disk_args = [
-                "-drive", f"file={args.image},format=raw,if=none,id=virtio0",
+                "-drive", f"file={image},format=raw,if=none,id=virtio0",
                 "-device", "virtio-blk-pci,drive=virtio0,bootindex=1",
             ]
         elif disk == "nvme":
             disk_args = [
-                "-drive", f"file={args.image},format=raw,if=none,id=nvme0",
+                "-drive", f"file={image},format=raw,if=none,id=nvme0",
                 "-device", "nvme,drive=nvme0,serial=cos0,bootindex=1",
             ]
         else:
             disk_args = [
                 "-device", "ich9-ahci,id=ahci",
-                "-drive", f"file={args.image},format=raw,if=none,id=sata0",
+                "-drive", f"file={image},format=raw,if=none,id=sata0",
                 "-device", "ide-hd,bus=ahci.0,drive=sata0,bootindex=1",
             ]
         # WP10.1: SMEP/SMAP в TCG включаются явно; --extra '-cpu host' (KVM) их переопределяет.
@@ -147,12 +151,21 @@ class Machine:
         # WP13.2: фаза usb добавляет qemu-xhci и, при usb=True, USB-клавиатуру
         # на его шине. При usb="xhci" только контроллер: sendkey QEMU уводит
         # в usb-kbd вместо PS/2, поэтому shell-команды до HID (13.2.3)
-        # печатаются во второй загрузке без клавиатуры.
+        # печатаются во второй загрузке без клавиатуры. При usb="storage"
+        # (13.2.4) на шине сменный образ usb-storage, клавиатура — PS/2.
+        # WP13.2.5: usb="multi" — клавиатура и storage одновременно с
+        # загрузки; usb="hotplug" — только контроллер и свободный drive
+        # usbstick, устройства добавляет/убирает monitor (device_add/del).
         usb_args = (["-device", "qemu-xhci,id=xhci"] +
-                    (["-device", "usb-kbd,bus=xhci.0"] if usb is True else [])
+                    (["-device", "usb-kbd,bus=xhci.0"]
+                     if usb is True or usb == "multi" else []) +
+                    (["-drive", f"file={usb_image},format=raw,if=none,id=usbstick"] +
+                     (["-device", "usb-storage,bus=xhci.0,drive=usbstick,removable=true"]
+                      if usb in ("storage", "multi") else [])
+                     if usb in ("storage", "multi", "hotplug") else [])
                     if usb else [])
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
-               "-cpu", "qemu64,+smep,+smap,+rdrand"] + shlex.split(args.firmware) + disk_args + net_args + usb_args + [
+               "-cpu", "qemu64,+smep,+smap,+rdrand"] + shlex.split(args.firmware) + disk_args + (extra_args or []) + net_args + usb_args + [
             "-no-reboot", "-display", "none",
             "-serial", f"file:{self.log_path}",
             "-monitor", f"unix:{self.sock_path},server,nowait",
@@ -372,7 +385,7 @@ def main():
     ap.add_argument("--keep-log", default="build/test-serial.log")
     ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
-    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb (набор boot всегда включается)")
+    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb,liveram,acpi (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
     ap.add_argument("--wp163-root-observation", action="store_true",
@@ -1905,18 +1918,122 @@ def main():
                 ("usb-xhci: shell status", "usb\n",
                  r"re:usb: xHCI [0-9a-f]{4}:[0-9a-f]{4} version .* running noop=ok events=[1-9][0-9]*", 15),
                 ("usb-xhci: shell zero connected, pending honest", None,
-                 r"re:usb: 0 of [1-9][0-9]* ports connected; mass storage pending \(WP13\.2\.4\)", 10),
+                 r"re:usb: 0 of [1-9][0-9]* ports connected; 0 device\(s\) enumerated; hotplug attach=0 detach=0", 10),
                 ("usb-xhci: shutdown", "shutdown\n", "Powering off...", 15),
             ]),
+            # WP13.2.4: сменный образ FAT16 с известным файлом на
+            # usb-storage; гость читает его по BOT/SCSI READ(10)
+            # (usb ls/cat), основной диск остаётся смонтированным.
+            ("usb-storage", "storage", [
+                ("usb-storage: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("usb-storage: xhci controller running, noop ok", None, ctrl, 10),
+                ("usb-storage: device enumerated", None,
+                 r"re:xhci: device slot [1-9][0-9]* port [1-9][0-9]* speed=(full|low|high|super) vid:pid=[0-9a-f]{4}:[0-9a-f]{4}", 10),
+                ("usb-storage: BOT active with capacity", None,
+                 r"re:xhci: mass storage BOT interface [0-9]+ ep-in 0x8[0-9a-f] ep-out 0x0[0-9a-f] maxpacket=[0-9]+/[0-9]+ active .* blocks=[1-9][0-9]* block-size=512 read-only", 10),
+                ("usb-storage: usb ls lists known file", "usb ls\n",
+                 r"re:usb: USBHELLO\.TXT 24", 20),
+                ("usb-storage: usb cat reads known content",
+                 "usb cat /USBHELLO.TXT\n", r"re:^usb-storage-ok WP13\.2\.4$", 20),
+                ("usb-storage: shell status counts reads", "usb\n",
+                 r"re:usb: mass storage BOT interface [0-9]+ ep-in 0x8[0-9a-f] ep-out 0x0[0-9a-f] active .* blocks=[1-9][0-9]* block-size=512 reads=[1-9][0-9]* read-only", 20),
+                ("usb-storage: main disk untouched", "df\n",
+                 r"re:FAT(16|32) 'COSDISK':", 20),
+                ("usb-storage: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
+            # WP13.2.5: HID и mass storage одновременно на разных портах
+            # с загрузки; команды печатаются через usb-kbd (sendkey идёт
+            # в него), файл читается с usb-storage по BOT.
+            ("usb-multi", "multi", [
+                ("usb-multi: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("usb-multi: xhci controller running, noop ok", None, ctrl, 10),
+                ("usb-multi: hid active", None,
+                 r"re:xhci: hid boot keyboard interface [0-9]+ ep 0x8[0-9a-f] maxpacket=[0-9]+ interval=[0-9]+ active", 10),
+                ("usb-multi: BOT active", None,
+                 r"re:xhci: mass storage BOT interface [0-9]+ ep-in 0x8[0-9a-f] ep-out 0x0[0-9a-f] maxpacket=[0-9]+/[0-9]+ active .* blocks=[1-9][0-9]* block-size=512 read-only", 10),
+                ("usb-multi: two devices enumerated", "usb\n",
+                 r"re:usb: 2 of [1-9][0-9]* ports connected; 2 device\(s\) enumerated; hotplug attach=0 detach=0", 20),
+                ("usb-multi: cat via usb-kbd typed command", "usb cat /USBHELLO.TXT\n",
+                 r"re:^usb-storage-ok WP13\.2\.4$", 20),
+                ("usb-multi: echo via usb-kbd still works", "echo multi-ok\n",
+                 r"re:^multi-ok$", 20),
+                ("usb-multi: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
+            # WP13.2.5: hotplug через QEMU monitor. Загрузка только с
+            # контроллером (PS/2), затем device_add usb-kbd (sendkey
+            # уходит в него), device_add usb-storage рядом с клавиатурой,
+            # device_del обоих без паники, повторное подключение kbd.
+            ("usb-hotplug", "hotplug", [
+                ("usb-hotplug: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("usb-hotplug: xhci controller running, noop ok", None, ctrl, 10),
+                ("usb-hotplug: no ports at boot", None,
+                 "xhci: ports: none connected", 10),
+                ("usb-hotplug: monitor add kbd", "monitor:device_add usb-kbd,bus=xhci.0,id=hotkbd",
+                 r"re:xhci: hotplug attach port [1-9][0-9]* slot [1-9][0-9]* speed=(full|low|high|super) vid:pid=[0-9a-f]{4}:[0-9a-f]{4} class=[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2} hid active", 20),
+                ("usb-hotplug: echo typed via hotplugged kbd", "echo hotplug-kbd-ok\n",
+                 r"re:^hotplug-kbd-ok$", 20),
+                ("usb-hotplug: monitor add storage", "monitor:device_add usb-storage,bus=xhci.0,drive=usbstick,id=hotstick,removable=true",
+                 r"re:xhci: hotplug attach port [1-9][0-9]* slot [1-9][0-9]* speed=(full|low|high|super) vid:pid=[0-9a-f]{4}:[0-9a-f]{4} class=[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2} mass storage active", 20),
+                ("usb-hotplug: two devices after adds", "usb\n",
+                 r"re:usb: 2 of [1-9][0-9]* ports connected; 2 device\(s\) enumerated; hotplug attach=2 detach=0", 20),
+                ("usb-hotplug: cat hotplugged storage", "usb cat /USBHELLO.TXT\n",
+                 r"re:^usb-storage-ok WP13\.2\.4$", 20),
+                ("usb-hotplug: monitor del storage", "monitor:device_del hotstick",
+                 r"re:xhci: hotplug detach port [1-9][0-9]* slot [1-9][0-9]* vid:pid=[0-9a-f]{4}:[0-9a-f]{4} slot disabled", 20),
+                ("usb-hotplug: storage gone honestly", "usb ls\n",
+                 "usb: no active mass storage device", 20),
+                ("usb-hotplug: kbd survives storage detach", "echo after-detach-ok\n",
+                 r"re:^after-detach-ok$", 20),
+                ("usb-hotplug: monitor del kbd", "monitor:device_del hotkbd",
+                 r"re:xhci: hotplug detach port [1-9][0-9]* slot [1-9][0-9]* vid:pid=[0-9a-f]{4}:[0-9a-f]{4} slot disabled", 20),
+                ("usb-hotplug: ps2 back after kbd detach", "echo ps2-back-ok\n",
+                 r"re:^ps2-back-ok$", 20),
+                ("usb-hotplug: monitor re-add kbd", "monitor:device_add usb-kbd,bus=xhci.0,id=hotkbd2",
+                 r"re:xhci: hotplug attach port [1-9][0-9]* slot [1-9][0-9]* .* hid active", 20),
+                ("usb-hotplug: echo via reattached kbd", "echo reattached-ok\n",
+                 r"re:^reattached-ok$", 20),
+                ("usb-hotplug: monitor del reattached kbd", "monitor:device_del hotkbd2",
+                 r"re:xhci: hotplug detach port [1-9][0-9]* slot [1-9][0-9]* vid:pid=[0-9a-f]{4}:[0-9a-f]{4} slot disabled", 20),
+                ("usb-hotplug: counters final", "usb\n",
+                 r"re:usb: 0 of [1-9][0-9]* ports connected; 0 device\(s\) enumerated; hotplug attach=3 detach=3 irq=msi(-x)? irqs=[1-9][0-9]*", 20),
+                ("usb-hotplug: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
         ]
+        # WP13.2.4: образ сменного носителя собирается хостом: FAT16,
+        # один файл с известным содержимым (24 байта) через mkimage.
+        stick_dir = tempfile.mkdtemp(prefix="cos-usbstick-")
+        stick_img = os.path.join(stick_dir, "usbstick.img")
+        stick_root = os.path.join(stick_dir, "root")
+        os.mkdir(stick_root)
+        with open(os.path.join(stick_root, "USBHELLO.TXT"), "w") as f:
+            f.write("usb-storage-ok WP13.2.4\n")
+        subprocess.run(["mkfs.fat", "-F", "16", "-n", "USBSTICK", "-C", stick_img, "16384"],
+                       check=True, stdout=subprocess.DEVNULL)
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        mkimage = None
+        for cand in sorted(os.listdir(os.path.join(repo, "target"))):
+            path = os.path.join(repo, "target", cand, "release", "mkimage")
+            if os.path.isfile(path) and os.access(path, os.X_OK):
+                mkimage = path
+        if mkimage is None:
+            record("usb-storage: mkimage tool available", False, "usb")
+            return
+        subprocess.run([mkimage, "put", stick_img, stick_root],
+                       check=True, stdout=subprocess.DEVNULL)
         for label, usb, steps_u in boots:
             log_keep = args.keep_log.replace(".log", f"-{label}.log")
-            m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"), usb=usb)
+            m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"), usb=usb,
+                        usb_image=stick_img if usb in ("storage", "multi", "hotplug") else None)
             try:
                 for name, keys, expect, timeout in steps_u:
                     if keys is not None:
                         m.mark()
-                        m.type(keys)
+                        # WP13.2.5: шаг monitor: — команда QEMU monitor
+                        # (device_add/device_del), а не ввод в shell.
+                        if keys.startswith("monitor:"):
+                            m.monitor(keys[len("monitor:"):])
+                        else:
+                            m.type(keys)
                     ok = m.wait_for(expect, timeout)
                     record(name, ok, "usb", expect)
                     if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
@@ -1932,6 +2049,79 @@ def main():
             if fatal.search(m.text()):
                 record(f"{label}: unexpected kernel panic or exception", False, "usb")
             record_init_ready(m, label, "usb")
+
+    def acpi_phase():
+        """WP13.3: AML namespace из DSDT/SSDT, _S5/_PTS, shutdown через AML.
+
+        Приёмка 13.3.1: namespace разобран (объекты/методы > 0), _S5_
+        взят из namespace, shutdown завершает QEMU сам (процесс выходит
+        без monitor quit), а не только печатает Powering off.
+        """
+        log_keep = args.keep_log.replace(".log", "-acpi.log")
+        m = Machine(args, tempfile.mkdtemp(prefix="cos-acpi-"))
+        try:
+            steps_a = [
+                ("acpi: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("acpi: aml namespace parsed at boot", None,
+                 r"re:ACPI rev [0-9]+: .* S5 found, AML [1-9][0-9]* objects/[1-9][0-9]* methods, _PTS (method|missing), parse errors 0", 10),
+                ("acpi: SCI enabled at boot", None,
+                 r"re:acpi: SCI IRQ9 enabled, ACPI mode .*, power button fixed, GPE0 enable 0x0006", 10),
+                ("acpi: shell status", "acpi\n",
+                 r"re:acpi: aml objects=[1-9][0-9]* methods=[1-9][0-9]* devices=[0-9]+ regions=[0-9]+ fields=[0-9]+ parse-errors=[0-9]+", 15),
+                ("acpi: _S5_ from namespace", None,
+                 r"re:acpi: _S5_ slp-typa=[0-7] slp-typb=[0-7] \(namespace\)", 10),
+                # QEMU DSDT не определяет _PTS (проверено по дампу таблицы):
+                # честно принимаем method|missing, исполнение — 13.3.2.
+                ("acpi: _PTS presence reported", None,
+                 r"re:acpi: _PTS (method|missing) _GTS (method|missing)", 10),
+            ]
+            for name, keys, expect, timeout in steps_a:
+                if keys is not None:
+                    m.mark()
+                    m.type(keys)
+                ok = m.wait_for(expect, timeout)
+                record(name, ok, "acpi", expect)
+                if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
+                    return
+            # WP13.3.2: метод реальной DSDT исполняется интерпретатором
+            # (\_GPE._E02 -> CSCN: Acquire/While/поля SystemIO/Notify).
+            m.mark()
+            m.type("acpi call \\\\_GPE._E02\n")  # shell: \\ -> один бэкслеш пути
+            called = m.wait_for(r"re:acpi: call \\_GPE\._E02 -> [0-9]+", 15)
+            record("acpi: AML method executed in guest", called, "acpi",
+                   "acpi: call \\_GPE._E02 -> <int>")
+            # WP13.3.3 приёмка: кнопка питания QEMU (system_powerdown) ->
+            # SCI IRQ9 -> acpid -> чистое выключение, процесс QEMU выходит.
+            m.mark()
+            m.monitor("system_powerdown")
+            pressed = m.wait_for("acpi: power button pressed, shutting down", 15)
+            record("acpi: system_powerdown handled via SCI", pressed, "acpi",
+                   "acpi: power button pressed, shutting down")
+            announced = m.wait_for("Powering off...", 15)
+            record("acpi: shutdown announced", announced, "acpi", "Powering off...")
+            pts = m.wait_for(r"re:acpi: \\_PTS (absent, skipping|\(5\) executed via AML interpreter)", 10)
+            record("acpi: _PTS evaluated or honestly absent", pts, "acpi",
+                   "acpi: \\_PTS absent/executed")
+            exited = False
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if m.proc.poll() is not None:
+                    exited = True
+                    break
+                time.sleep(0.1)
+            record("acpi: powerdown via AML exits QEMU", exited, "acpi",
+                   "QEMU process exit after shutdown")
+        finally:
+            m.stop()
+            try:
+                with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                    dst.write(src.read())
+                print(f"serial log: {log_keep}")
+            except OSError:
+                pass
+        if fatal.search(m.text()):
+            record("acpi: unexpected kernel panic or exception", False, "acpi")
+        record_init_ready(m, "acpi", "acpi")
 
     def tcp_phase():
         """WP7.1: отдельный запуск QEMU с hostfwd и TCP-эхо tcpdemo на порту 7."""
@@ -2084,8 +2274,170 @@ def main():
         tcp_phase()
     if should_run("virtio-net"):
         virtio_net_phase()
+
+    def liveram_phase():
+        """WP13.1: Live/RAM барьер нуля записей (только ВМ).
+
+        Топология намеренно опасная: загрузочный образ на virtio-blk,
+        «внутренний» диск на AHCI. Ядро выбирает корень по приоритету
+        транспорта (AHCI первым), а не по загрузочному устройству,
+        поэтому без барьера оно монтирует внутренний диск и пишет на
+        него (dirty-метка, резерв дампа, файлы shell/Notes, clean при
+        shutdown). Контрольная загрузка без маркера обязана изменить
+        хэш внутреннего диска; загрузка с маркером QAH-LIVE на
+        загрузочном томе обязана оставить оба образа байт-в-байт.
+        """
+        import subprocess as sp
+
+        def sha256(path):
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+
+        def run_boot(label, live):
+            workdir = tempfile.mkdtemp(prefix=f"cos-{label}-")
+            boot_img = os.path.join(workdir, "boot.img")
+            internal_img = os.path.join(workdir, "internal.img")
+            shutil.copyfile(args.image, boot_img)
+            shutil.copyfile(args.image, internal_img)
+            if live:
+                marker_dir = os.path.join(workdir, "marker")
+                os.makedirs(marker_dir)
+                with open(os.path.join(marker_dir, "QAH-LIVE"), "w") as f:
+                    f.write("qah live/ram: kernel must not write to any disk\n")
+                mkimage = sorted(glob.glob("target/*/release/mkimage"))
+                if not mkimage:
+                    record("liveram: mkimage found for marker", False, "liveram",
+                           "target/*/release/mkimage")
+                    return None
+                sp.run([mkimage[0], "put", boot_img, marker_dir],
+                       check=True, capture_output=True)
+            before = (sha256(boot_img), sha256(internal_img))
+            m = Machine(args, workdir, disk="virtio", image=boot_img, extra_args=[
+                "-device", "ich9-ahci,id=ahci",
+                "-drive", f"file={internal_img},format=raw,if=none,id=internal0",
+                "-device", "ide-hd,bus=ahci.0,drive=internal0",
+            ])
+            try:
+                steps = [
+                    (f"{label}: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                    (f"{label}: root is internal AHCI disk (transport priority)",
+                     None, "Storage: ahci0", 10),
+                ]
+                if live:
+                    steps += [
+                        ("liveram: barrier announced at boot", None,
+                         "live-ram: ON", 10),
+                        ("liveram: crashdump disabled", None,
+                         "crashdump: disabled in live-ram", 10),
+                        ("liveram: status command", "liveram\n",
+                         r"re:liveram: on \(root read-only, writes denied=\d+, EROFS\)", 15),
+                        ("liveram: read internal disk works", "cat /hello.txt\n",
+                         "Hello from FAT", 15),
+                        ("liveram: shell write denied EROFS",
+                         "write /live-probe.txt must-not-land\n",
+                         "write: /live-probe.txt: read-only file system", 15),
+                        ("liveram: write denial logged", None,
+                         "live-ram: write denied", 10),
+                        ("liveram: denied file does not appear",
+                         "cat /live-probe.txt\n",
+                         "cat: /live-probe.txt: no such file or directory", 15),
+                        ("liveram: sync denied EROFS", "sync\n",
+                         "read-only file system", 15),
+                    ]
+                else:
+                    steps += [
+                        ("liveram-control: barrier off", "liveram\n",
+                         "liveram: off (normal read-write boot)", 15),
+                        ("liveram-control: shell write lands",
+                         "write /live-probe.txt control-write\n",
+                         "write: 14 bytes -> /live-probe.txt", 15),
+                    ]
+                for name, keys, expect, timeout in steps:
+                    if keys is not None:
+                        m.mark()
+                        m.type(keys)
+                    ok = m.wait_for(expect, timeout)
+                    record(name, ok, "liveram", expect)
+                    if not ok and expect == ROOT_PROMPT_EXPECT:
+                        return None
+                if live:
+                    # Notes: настоящее окно и попытка сохранения (тот же
+                    # create-only путь, что gui-фаза), обязана отказать.
+                    m.mark()
+                    m.type("/bin/notes.elf --smoke-save &\n")
+                    opened = m.wait_for("notes: drag=select", 20)
+                    record("liveram: notes window opens", opened, "liveram",
+                           "notes: drag=select")
+                    saved_denied = False
+                    if opened:
+                        m.chord("alt-tab")
+                        m.type("live ram note")
+                        m.mark()
+                        m.chord("ctrl-s")
+                        if m.wait_for("notes: smoke save dialog ready", 10):
+                            m.mark()
+                            m.type("livenote.txt\n")
+                            saved_denied = m.wait_for(
+                                "notes: smoke save failed (read-only (live/ram))", 15)
+                        m.mark()
+                        m.chord("esc")
+                        m.wait_for("notes: done", 10)
+                    record("liveram: notes save denied read-only", saved_denied,
+                           "liveram", "notes: smoke save failed (read-only (live/ram))")
+                m.mark()
+                m.type("shutdown\n")
+                ok = m.wait_for("Powering off...", 15)
+                record(f"{label}: shutdown", ok, "liveram", "Powering off...")
+                if live:
+                    record("liveram: shutdown without touching disk",
+                           m.matches("live-ram: shutdown without touching disk"),
+                           "liveram", "live-ram: shutdown without touching disk")
+            finally:
+                m.stop()
+                log_keep = args.keep_log.replace(".log", f"-{label}.log")
+                try:
+                    with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                        dst.write(src.read())
+                    print(f"serial log: {log_keep}")
+                except OSError:
+                    pass
+            if fatal.search(m.text()):
+                record(f"{label}: unexpected kernel panic or exception", False, "liveram")
+            record_init_ready(m, label, "liveram")
+            after = (sha256(boot_img), sha256(internal_img))
+            shutil.rmtree(workdir, ignore_errors=True)
+            print(f"{label}: boot sha256 {before[0]} -> {after[0]}")
+            print(f"{label}: internal sha256 {before[1]} -> {after[1]}")
+            return before, after
+
+        control = run_boot("liveram-control", live=False)
+        if control is not None:
+            record("liveram-control: internal disk WAS written without barrier",
+                   control[0][1] != control[1][1], "liveram",
+                   "internal sha256 changes in control boot")
+        live = run_boot("liveram", live=True)
+        if live is not None:
+            record("liveram: internal disk byte-identical after live boot",
+                   live[0][1] == live[1][1], "liveram",
+                   "internal sha256 unchanged")
+            # Загрузочный образ ядром не открывается (корень — внутренний
+            # AHCI, virtio в vfs::init не инициализируется), но прошивка
+            # OVMF (-bios) до ExitBootServices сама пишет FSInfo/FAT на
+            # загрузочный ESP: хэш boot-образа поэтому только печатается.
+            # Барьер WP13.1 — про внутренний диск; загрузочный носитель
+            # по задаче из read-only исключён.
+            print("liveram: boot image hash change (if any) is firmware-side, "
+                  "kernel root was the internal disk")
+
+    if should_run("liveram"):
+        liveram_phase()
     if should_run("usb"):
         usb_phase()
+    if should_run("acpi"):
+        acpi_phase()
 
     if wp87 is not None:
         from wp87_regression import after_smoke

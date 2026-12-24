@@ -269,7 +269,7 @@ impl BootInfoWithSource {
 }
 pub const BOOT_SOURCE_OFFSET: usize = core::mem::offset_of!(BootInfoWithSource, source);
 const _: () = {
-    assert!(core::mem::size_of::<BootInfo>() == 136);
-    assert!(BOOT_SOURCE_OFFSET == 136);
-    assert!(core::mem::size_of::<BootInfoWithSource>() == 728);
+    assert!(core::mem::size_of::<BootInfo>() == 144);
+    assert!(BOOT_SOURCE_OFFSET == 144);
+    assert!(core::mem::size_of::<BootInfoWithSource>() == 736);
 };

@@ -1,11 +1,14 @@
 //! Разбор таблиц ACPI и управление питанием.
 //!
 //! RSDP (получен от UEFI) -> XSDT/RSDT -> MADT (LAPIC, IOAPIC, число CPU,
-//! переопределения IRQ), FADT (PM1a/PM1b_CNT, регистр сброса, CMOS century)
-//! и DSDT (пакет `_S5_` для программного выключения). Таблицы читаются
+//! переопределения IRQ), FADT (SCI, PM1 EVT/CNT, регистр сброса, CMOS
+//! century) и DSDT/SSDT: AML разбирается в namespace (`aml`, WP13.3.1),
+//! `_S5_` берётся из namespace, а не поиском байтов. Таблицы читаются
 //! через HHDM; каждая проверяется по контрольной сумме.
 
 use abi::boot::HHDM_BASE;
+
+use alloc::vec::Vec;
 
 use crate::arch::cpu;
 #[cfg(feature="wp87-exact")]
@@ -13,7 +16,11 @@ pub(crate) mod wp87_pm_descriptor;
 #[cfg(feature="wp87-exact")]
 pub(crate) mod hpet;
 use crate::arch::port::Port;
-use crate::sync::Once;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::sync::{Once, SpinLock};
+
+pub mod aml;
 
 const SDT_HEADER_LEN: usize = 36;
 /// Лимит записей переопределения IRQ (ISO) из MADT.
@@ -43,6 +50,23 @@ pub struct AcpiInfo {
     pub overrides: [IrqOverride; MAX_IRQ_OVERRIDES],
     pub pm1a_cnt: u16,
     pub pm1b_cnt: u16,
+    /// WP13.3: SCI и фиксированные события из FADT.
+    pub sci_irq: u16,
+    pub smi_cmd: u32,
+    pub acpi_enable: u8,
+    pub pm1a_evt: u16,
+    pub pm1b_evt: u16,
+    pub pm1_evt_len: u8,
+    pub gpe0_blk: u16,
+    pub gpe0_len: u8,
+    pub fadt_flags: u32,
+    pub dsdt_found: bool,
+    pub ssdt_count: usize,
+    pub aml_objects: usize,
+    pub aml_methods: usize,
+    pub aml_errors: usize,
+    pub pts_found: bool,
+    dsdt_addr: u64,
     pub slp_typa: u16,
     pub slp_typb: u16,
     pub s5_found: bool,
@@ -57,9 +81,212 @@ pub struct AcpiInfo {
 
 static ACPI: Once<AcpiInfo> = Once::new();
 
+/// AML namespace (WP13.3): SpinLock, потому что интерпретатор меняет
+/// значения объектов; обработчики IRQ замок не берут (кнопка питания
+/// только ставит флаг, WP13.3.3). Аудит замков — sync.rs.
+static AML_NS: SpinLock<aml::Namespace> = SpinLock::new("acpi-aml", aml::Namespace {
+    objects: Vec::new(),
+    tables: Vec::new(),
+    parse_errors: 0,
+    first_error: None,
+});
+
+/// Доступ к namespace для диагностики shell (`acpi`).
+pub fn namespace() -> crate::sync::SpinLockGuard<'static, aml::Namespace> {
+    AML_NS.lock()
+}
+
 /// Результат init.
 pub fn info() -> Option<&'static AcpiInfo> {
     ACPI.get()
+}
+
+// --- WP13.3.3: SCI, кнопка питания, GPE ---
+//
+// Обработчик SCI IRQ не берёт замков и не печатает: читает PM1/GPE
+// статус, чистит его (SCI level-triggered — иначе шторм прерываний) и
+// ставит флаги. Чистое выключение и вызовы \_GPE._Exx делает задача
+// ядра `power_task` (vfs close нельзя делать в IRQ).
+
+const PM1_STS_TMR: u16 = 1 << 0;
+const PM1_STS_GBL: u16 = 1 << 5;
+const PM1_STS_PWRBTN: u16 = 1 << 8;
+const PM1_STS_SLPBTN: u16 = 1 << 9;
+const PM1_STS_RTC: u16 = 1 << 10;
+const PM1_STS_MASK: u16 = PM1_STS_TMR | (1 << 4) | PM1_STS_GBL
+    | PM1_STS_PWRBTN | PM1_STS_SLPBTN | PM1_STS_RTC;
+const PM1_CNT_SCI_EN: u16 = 1 << 0;
+/// FADT flags bit4: 1 = кнопка питания — control method, 0 = fixed.
+const FADT_PWR_BUTTON_CM: u32 = 1 << 4;
+/// FADT flags bit5: 1 = кнопка сна — control method, 0 = fixed.
+const FADT_SLP_BUTTON_CM: u32 = 1 << 5;
+
+static POWER_BUTTON: AtomicBool = AtomicBool::new(false);
+static SCI_COUNT: AtomicU64 = AtomicU64::new(0);
+static GPE_PENDING: AtomicU32 = AtomicU32::new(0);
+static SCI_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// IRQ линии SCI из FADT, если она в диапазоне ISA IRQ.
+pub fn sci_irq() -> Option<u8> {
+    let irq = info()?.sci_irq;
+    u8::try_from(irq).ok().filter(|i| *i < 16)
+}
+
+pub fn sci_enabled() -> bool {
+    SCI_ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn sci_count() -> u64 {
+    SCI_COUNT.load(Ordering::Relaxed)
+}
+
+pub fn gpe_pending() -> u32 {
+    GPE_PENDING.load(Ordering::Relaxed)
+}
+
+fn port_read16(port: u16) -> u16 {
+    // SAFETY: PM1/GPE порты взяты из FADT вызывающим кодом.
+    unsafe { Port::<u16>::new(port).read() }
+}
+
+fn port_write16(port: u16, value: u16) {
+    // SAFETY: PM1/GPE порты взяты из FADT вызывающим кодом.
+    unsafe { Port::<u16>::new(port).write(value) }
+}
+
+/// Включает ACPI-режим и SCI: fixed power/sleep button + GPE0 методы.
+/// Вызывать после interrupts::init (IOAPIC маршрутизация готова).
+/// Возвращает строку для boot-лога.
+pub fn enable_sci() -> alloc::string::String {
+    use alloc::format;
+    let Some(info) = info() else {
+        return format!("acpi: SCI unavailable (no ACPI tables)");
+    };
+    let Some(irq) = sci_irq() else {
+        return format!("acpi: SCI unavailable (bad SCI IRQ {})", info.sci_irq);
+    };
+    if info.pm1a_evt == 0 || info.pm1a_cnt == 0 || info.pm1_evt_len < 4 {
+        return format!("acpi: SCI unavailable (no PM1 event block)");
+    }
+    // ACPI-режим: SCI_EN в PM1a_CNT, иначе SMI_CMD/ACPI_ENABLE.
+    let mut cnt = port_read16(info.pm1a_cnt);
+    let mut mode = "already on";
+    if cnt & PM1_CNT_SCI_EN == 0 {
+        if info.smi_cmd != 0 && info.smi_cmd <= 0xFFFF && info.acpi_enable != 0 {
+            // SAFETY: SMI_CMD порт и ACPI_ENABLE значение — из FADT.
+            unsafe { Port::<u8>::new(info.smi_cmd as u16).write(info.acpi_enable) };
+            for _ in 0..100_000 {
+                cnt = port_read16(info.pm1a_cnt);
+                if cnt & PM1_CNT_SCI_EN != 0 {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            mode = if cnt & PM1_CNT_SCI_EN != 0 { "enabled via SMI_CMD" } else { "SCI_EN not set after SMI_CMD" };
+        } else {
+            mode = "SCI_EN clear, no SMI_CMD";
+        }
+    }
+    // Чистим висящие статусы и включаем fixed-события.
+    let en_offset = u16::from(info.pm1_evt_len / 2);
+    let mut enable_mask = 0u16;
+    if info.fadt_flags & FADT_PWR_BUTTON_CM == 0 {
+        enable_mask |= PM1_STS_PWRBTN;
+    }
+    if info.fadt_flags & FADT_SLP_BUTTON_CM == 0 {
+        enable_mask |= PM1_STS_SLPBTN;
+    }
+    for evt in [info.pm1a_evt, info.pm1b_evt] {
+        if evt == 0 {
+            continue;
+        }
+        let status = port_read16(evt);
+        port_write16(evt, status & PM1_STS_MASK);
+        let en = port_read16(evt + en_offset);
+        port_write16(evt + en_offset, en | enable_mask);
+    }
+    // GPE0: включаем только те биты, для которых есть _Exx/_Lxx метод.
+    let mut gpe_enable = 0u16;
+    if info.gpe0_blk != 0 && info.gpe0_len >= 2 {
+        let half = u16::from(info.gpe0_len / 2);
+        let status = port_read16(info.gpe0_blk);
+        port_write16(info.gpe0_blk, status);
+        for i in 0..u32::from(half) * 8 {
+            let edge = format!("\\_GPE._E{:02X}", i);
+            let level = format!("\\_GPE._L{:02X}", i);
+            if has_method(&edge) || has_method(&level) {
+                gpe_enable |= 1u16 << i;
+            }
+        }
+        let en = port_read16(info.gpe0_blk + half);
+        port_write16(info.gpe0_blk + half, en | gpe_enable);
+    }
+    SCI_ENABLED.store(true, Ordering::Relaxed);
+    crate::interrupts::unmask_irq(irq);
+    format!(
+        "acpi: SCI IRQ{} enabled, ACPI mode {}, power button {}, GPE0 enable {:#06x}",
+        irq,
+        mode,
+        if enable_mask & PM1_STS_PWRBTN != 0 { "fixed" } else { "control-method" },
+        gpe_enable
+    )
+}
+
+/// Обработчик SCI IRQ: без замков и печати, только статус и флаги.
+pub fn on_sci_irq() {
+    SCI_COUNT.fetch_add(1, Ordering::Relaxed);
+    let Some(info) = info() else { return };
+    for evt in [info.pm1a_evt, info.pm1b_evt] {
+        if evt == 0 {
+            continue;
+        }
+        let status = port_read16(evt) & PM1_STS_MASK;
+        if status != 0 {
+            port_write16(evt, status);
+            if status & (PM1_STS_PWRBTN | PM1_STS_SLPBTN) != 0 {
+                POWER_BUTTON.store(true, Ordering::Release);
+            }
+        }
+    }
+    if info.gpe0_blk != 0 && info.gpe0_len >= 2 {
+        let status = port_read16(info.gpe0_blk);
+        if status != 0 {
+            port_write16(info.gpe0_blk, status);
+            GPE_PENDING.fetch_or(u32::from(status), Ordering::Release);
+        }
+    }
+}
+
+/// Задача ядра: кнопка питания -> чистое выключение, GPE -> _Exx/_Lxx.
+pub extern "C" fn power_task(_arg: u64) {
+    loop {
+        crate::time::sleep_ms(50);
+        let gpe = GPE_PENDING.swap(0, Ordering::AcqRel);
+        for i in 0..32 {
+            if gpe & (1u32 << i) == 0 {
+                continue;
+            }
+            let edge = alloc::format!("\\_GPE._E{:02X}", i);
+            let level = alloc::format!("\\_GPE._L{:02X}", i);
+            let path = if has_method(&edge) { edge } else { level };
+            match eval_method(&path, &[]) {
+                Ok(_) => crate::println!("acpi: GPE{} {} executed", i, path),
+                Err(e) => crate::println!("acpi: GPE{} {} failed: {}", i, path, e),
+            }
+        }
+        if POWER_BUTTON.swap(false, Ordering::AcqRel) {
+            crate::println!("acpi: power button pressed, shutting down");
+            match crate::vfs::shutdown() {
+                Ok(()) => {
+                    crate::println!("Powering off...");
+                    shutdown();
+                }
+                Err(error) => {
+                    crate::println!("acpi: power button shutdown cancelled: {}", error);
+                }
+            }
+        }
+    }
 }
 
 fn read<T: Copy>(phys: u64) -> T {
@@ -100,6 +327,7 @@ pub fn init(rsdp: u64) -> Option<&'static AcpiInfo> {
         return None;
     }
     let entries = (root_len - SDT_HEADER_LEN) as u64 / entry_size;
+    let mut ssdt_addrs: Vec<u64> = Vec::new();
     for i in 0..entries {
         let at = root + SDT_HEADER_LEN as u64 + i * entry_size;
         let table = if entry_size == 8 { read::<u64>(at) } else { u64::from(read::<u32>(at)) };
@@ -135,9 +363,11 @@ pub fn init(rsdp: u64) -> Option<&'static AcpiInfo> {
                     hpet::descriptor(&read::<[u8; hpet::TABLE_LEN]>(table))
                 });
             }
+            b"SSDT" if ssdt_addrs.len() < 16 => ssdt_addrs.push(table),
             _ => {}
         }
     }
+    load_aml(&mut info, &ssdt_addrs);
     Some(ACPI.call_once(|| info))
 }
 
@@ -201,8 +431,19 @@ fn parse_fadt(table: u64, len: usize, info: &mut AcpiInfo) {
         return;
     }
     let mut dsdt = u64::from(read::<u32>(table + 40));
+    info.sci_irq = read::<u16>(table + 46);
+    info.smi_cmd = read::<u32>(table + 48);
+    info.acpi_enable = read::<u8>(table + 52);
+    info.pm1a_evt = read::<u32>(table + 56) as u16;
+    info.pm1b_evt = read::<u32>(table + 60) as u16;
     info.pm1a_cnt = read::<u32>(table + 64) as u16;
     info.pm1b_cnt = read::<u32>(table + 68) as u16;
+    info.gpe0_blk = read::<u32>(table + 80) as u16;
+    info.fadt_flags = read::<u32>(table + 112);
+    if len >= 94 {
+        info.pm1_evt_len = read::<u8>(table + 88);
+        info.gpe0_len = read::<u8>(table + 92);
+    }
     info.century_reg = read::<u8>(table + 108);
     if len >= 129 {
         let flags = read::<u32>(table + 112);
@@ -220,46 +461,165 @@ fn parse_fadt(table: u64, len: usize, info: &mut AcpiInfo) {
             dsdt = x_dsdt;
         }
     }
-    if dsdt != 0 {
-        parse_s5(dsdt, info);
+    info.dsdt_addr = dsdt;
+}
+
+/// Копирует AML таблицы (DSDT/SSDT) из HHDM и разбирает в namespace.
+/// Контрольная сумма и сигнатура проверяются; кривая таблица не валит
+/// загрузку — объекты до ошибки остаются, ошибка видна в диагностике.
+fn load_aml(info: &mut AcpiInfo, ssdt_addrs: &[u64]) {
+    let mut ns = AML_NS.lock();
+    let load = |ns: &mut aml::Namespace, phys: u64, sig: &[u8; 4]| -> bool {
+        if phys == 0 {
+            return false;
+        }
+        let len = table_len(phys);
+        if !(SDT_HEADER_LEN..=0x100000).contains(&len)
+            || signature(phys) != *sig
+            || !checksum_ok(phys, len)
+        {
+            return false;
+        }
+        let mut aml_bytes = Vec::with_capacity(len - SDT_HEADER_LEN);
+        for i in SDT_HEADER_LEN..len {
+            aml_bytes.push(read::<u8>(phys + i as u64));
+        }
+        let _ = ns.load_table(&aml_bytes);
+        true
+    };
+    info.dsdt_found = load(&mut ns, info.dsdt_addr, b"DSDT");
+    for &ssdt in ssdt_addrs {
+        if load(&mut ns, ssdt, b"SSDT") {
+            info.ssdt_count += 1;
+        }
+    }
+    info.aml_objects = ns.objects.len();
+    info.aml_methods = ns.count_kind(|k| matches!(k, aml::ObjectKind::Method { .. }));
+    info.aml_errors = ns.parse_errors;
+    info.pts_found = matches!(
+        ns.lookup("\\_PTS").map(|o| &o.kind),
+        Some(aml::ObjectKind::Method { .. })
+    );
+    if let Some((typa, typb)) = ns.s5_sleep_types() {
+        info.slp_typa = typa;
+        info.slp_typb = typb;
+        info.s5_found = true;
     }
 }
 
-/// Ищет в AML DSDT объект `_S5_` и извлекает SLP_TYPa/SLP_TYPb.
-fn parse_s5(dsdt: u64, info: &mut AcpiInfo) {
-    let len = table_len(dsdt);
-    if len < SDT_HEADER_LEN || len > 0x100000 {
-        return;
-    }
-    let end = dsdt + len as u64;
-    let mut p = dsdt + SDT_HEADER_LEN as u64;
-    while p + 4 < end {
-        if read::<[u8; 4]>(p) == *b"_S5_" {
-            let name_op = read::<u8>(p - 1) == 0x08 || (read::<u8>(p - 2) == 0x08 && read::<u8>(p - 1) == b'\\');
-            if name_op && read::<u8>(p + 4) == 0x12 {
-                let mut q = p + 5;
-                let pkg_len_bytes = u64::from((read::<u8>(q) & 0xC0) >> 6);
-                q += pkg_len_bytes + 2;
-                let value = |q: &mut u64| -> u16 {
-                    if read::<u8>(*q) == 0x0A {
-                        *q += 1;
-                    }
-                    let v = read::<u8>(*q);
-                    *q += 1;
-                    u16::from(v)
-                };
-                info.slp_typa = value(&mut q) << 10;
-                info.slp_typb = value(&mut q) << 10;
-                info.s5_found = true;
+/// Доступ интерпретатора AML к регионам: SystemIO — порты,
+/// SystemMemory — MMIO через HHDM, прочие пространства — честный отказ
+/// (PCI_Config/EmbeddedControl — WP13.3.4).
+struct KernelRegionIo;
+
+impl aml::RegionIo for KernelRegionIo {
+    fn read(&mut self, space: u8, address: u64, width_bits: u32) -> Result<u64, aml::ExecError> {
+        let err = |reason| aml::ExecError { offset: 0, reason };
+        match (space, width_bits) {
+            (1, 8) if address <= 0xFFFF => {
+                // SAFETY: порт из OperationRegion прошивки (SystemIO).
+                Ok(u64::from(unsafe { Port::<u8>::new(address as u16).read() }))
             }
-            return;
+            (1, 16) if address <= 0xFFFE => {
+                // SAFETY: порт из OperationRegion прошивки (SystemIO).
+                Ok(u64::from(unsafe { Port::<u16>::new(address as u16).read() }))
+            }
+            (1, 32) if address <= 0xFFFC => {
+                // SAFETY: порт из OperationRegion прошивки (SystemIO).
+                Ok(u64::from(unsafe { Port::<u32>::new(address as u16).read() }))
+            }
+            (0, 8) | (0, 16) | (0, 32) | (0, 64) => {
+                // SAFETY: SystemMemory регион прошивки, отображён в HHDM;
+                // volatile чтение ширины поля.
+                let ptr = (HHDM_BASE + address) as *const u8;
+                // SAFETY: см. выше — HHDM-адрес региона прошивки.
+                Ok(unsafe {
+                    match width_bits {
+                        8 => u64::from(core::ptr::read_volatile(ptr)),
+                        16 => u64::from(core::ptr::read_volatile(ptr as *const u16)),
+                        32 => u64::from(core::ptr::read_volatile(ptr as *const u32)),
+                        _ => core::ptr::read_volatile(ptr as *const u64),
+                    }
+                })
+            }
+            (1, _) => Err(err("systemio access width/address unsupported")),
+            (0, _) => Err(err("systemmemory access width unsupported")),
+            _ => Err(err("region space unsupported (WP13.3.4)")),
         }
-        p += 1;
+    }
+
+    fn write(&mut self, space: u8, address: u64, width_bits: u32, value: u64) -> Result<(), aml::ExecError> {
+        let err = |reason| aml::ExecError { offset: 0, reason };
+        match (space, width_bits) {
+            (1, 8) if address <= 0xFFFF => {
+                // SAFETY: порт из OperationRegion прошивки (SystemIO).
+                unsafe { Port::<u8>::new(address as u16).write(value as u8) };
+                Ok(())
+            }
+            (1, 16) if address <= 0xFFFE => {
+                // SAFETY: порт из OperationRegion прошивки (SystemIO).
+                unsafe { Port::<u16>::new(address as u16).write(value as u16) };
+                Ok(())
+            }
+            (1, 32) if address <= 0xFFFC => {
+                // SAFETY: порт из OperationRegion прошивки (SystemIO).
+                unsafe { Port::<u32>::new(address as u16).write(value as u32) };
+                Ok(())
+            }
+            (0, 8) | (0, 16) | (0, 32) | (0, 64) => {
+                // SAFETY: SystemMemory регион прошивки, отображён в HHDM;
+                // volatile запись ширины поля.
+                let ptr = (HHDM_BASE + address) as *mut u8;
+                // SAFETY: см. выше — HHDM-адрес региона прошивки.
+                unsafe {
+                    match width_bits {
+                        8 => core::ptr::write_volatile(ptr, value as u8),
+                        16 => core::ptr::write_volatile(ptr as *mut u16, value as u16),
+                        32 => core::ptr::write_volatile(ptr as *mut u32, value as u32),
+                        _ => core::ptr::write_volatile(ptr as *mut u64, value),
+                    }
+                }
+                Ok(())
+            }
+            (1, _) => Err(err("systemio access width/address unsupported")),
+            (0, _) => Err(err("systemmemory access width unsupported")),
+            _ => Err(err("region space unsupported (WP13.3.4)")),
+        }
+    }
+}
+
+/// Исполняет метод AML по абсолютному пути (диагностика shell, GPE).
+pub fn eval_method(path: &str, args: &[aml::Value]) -> Result<aml::Value, aml::ExecError> {
+    let mut ns = AML_NS.lock();
+    let mut io = KernelRegionIo;
+    ns.call_method(path, args, &mut io)
+}
+
+/// Есть ли метод в namespace.
+pub fn has_method(path: &str) -> bool {
+    AML_NS.lock().has_method(path)
+}
+
+/// WP13.3.2: подготовка ко сну S5 — `_PTS(5)`, затем `_GTS(5)`, если
+/// прошивка их определяет. Отсутствие метода — не ошибка (QEMU DSDT их
+/// не определяет); ошибка исполнения логируется, выключение продолжается
+/// записью PM1_CNT: зависшая прошивка не должна блокировать shutdown.
+fn prepare_sleep_s5() {
+    for name in ["\\_PTS", "\\_GTS"] {
+        if !has_method(name) {
+            crate::println!("acpi: {} absent, skipping", name);
+            continue;
+        }
+        match eval_method(name, &[aml::Value::Integer(5)]) {
+            Ok(_) => crate::println!("acpi: {}(5) executed via AML interpreter", name),
+            Err(e) => crate::println!("acpi: {}(5) failed: {}; continuing shutdown", name, e),
+        }
     }
 }
 
 /// Выключает машину: ACPI S5, затем известные порты эмуляторов.
 pub fn shutdown() -> ! {
+    prepare_sleep_s5();
     cpu::disable_interrupts();
     const SLP_EN: u16 = 1 << 13;
     if let Some(info) = info()

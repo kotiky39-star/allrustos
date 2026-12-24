@@ -393,6 +393,8 @@ fn stage_inner(
         rsdp_addr: boot.rsdp_addr,
         efi_system_table: boot.efi_system_table,
         loader_pml4: pml4,
+        // WP13.1: Live/RAM переживает kexec — барьер нельзя снять переходом.
+        flags: boot.flags,
     };
     // SAFETY: страница BootInfo выделена guard-ом, отображена в HHDM,
     // размер BootInfo меньше страницы.

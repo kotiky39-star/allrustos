@@ -482,6 +482,8 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	build/wp166-preview-test
 	rustc --edition=2024 --test -D warnings tools/wp114_stdlib_test.rs -o build/wp114-stdlib-test
 	build/wp114-stdlib-test
+	rustc --edition=2024 --test -D warnings tools/wp133_aml_test.rs -o build/wp133-aml-test
+	build/wp133-aml-test
 	python3 -B tools/test_demo.py
 	python3 -B tools/test_wp124_capture.py
 	python3 -B tools/test_wp94_module_smoke.py

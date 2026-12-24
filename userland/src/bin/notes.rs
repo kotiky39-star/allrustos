@@ -29,6 +29,7 @@ const SAVE_BUSY: &[u8] = b"filesystem busy";
 const SAVE_NAME_LONG: &[u8] = b"name too long; not saved";
 const SAVE_NAME_EMPTY: &[u8] = b"enter a filename";
 const SAVE_FAILED: &[u8] = b"save failed";
+const SAVE_READONLY: &[u8] = b"read-only (live/ram)";
 /// F2: гьютер с нумерацией строк; текст правее разделителя.
 const GUT_W: usize = 24;
 const TEXT_X: usize = 36;
@@ -185,6 +186,7 @@ fn save_error(err: abi::sys::create_new_file::Error) -> &'static [u8] {
         ENOENT => SAVE_FOLDER,
         ENOTDIR | EINVAL | EPERM => SAVE_PATH,
         EBUSY => SAVE_BUSY,
+        EROFS => SAVE_READONLY,
         ENAMETOOLONG => SAVE_NAME_LONG,
         _ => SAVE_FAILED,
     }

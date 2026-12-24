@@ -18,6 +18,8 @@ mod root_observation;
 pub use root_volume::CloseError as ShutdownError;
 use root_volume::{AccessError, Registry, RootVolume};
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,6 +34,37 @@ use crate::ahci::{self, AhciDisk};
 use crate::nvme::{self, NvmeDisk};
 use crate::sync::{Mutex, Once};
 use crate::virtio::{self, VirtioDisk};
+
+/// WP13.1 Live/RAM: барьер нуля записей. Ставится в `init` из BootInfo
+/// до выбора диска и никогда не снимается в этой загрузке (kexec флаг
+/// сохраняет). Единственная точка записи на носитель в ядре — impl
+/// BlockDevice для Disk ниже: FAT, Notes/shell, dump-резерв и паник-дамп
+/// (raw_disk — та же копия Disk) ходят только через неё. Установщика в
+/// ядре нет (WP16.2 не сделан); будущий обязан идти через тот же гейт.
+static LIVE_RAM: AtomicBool = AtomicBool::new(false);
+/// Сколько попыток записи барьер отклонил за загрузку.
+static LIVE_DENIED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+pub fn live_ram() -> bool {
+    LIVE_RAM.load(Ordering::Acquire)
+}
+
+pub fn live_denied_writes() -> u64 {
+    LIVE_DENIED_WRITES.load(Ordering::Relaxed)
+}
+
+/// Отказ записи в Live/RAM: счётчик + журнал первых попыток (дальше —
+/// только счётчик, чтобы fsck/дамп не залили serial).
+fn deny_write(lba: u64, sectors: usize) -> FatError {
+    let n = LIVE_DENIED_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 8 {
+        crate::log_warn!(
+            "live-ram: write denied lba={} sectors={} attempt={} (EROFS, no disk writes in live mode)",
+            lba, sectors, n
+        );
+    }
+    FatError::ReadOnly
+}
 
 /// Блочное устройство под томом: ATA PIO, AHCI SATA, virtio-blk или NVMe.
 #[derive(Clone, Copy)]
@@ -52,6 +85,9 @@ impl BlockDevice for Disk {
         }
     }
     fn write_sector(&mut self, lba: u64, buf: &[u8; 512]) -> FatResult<()> {
+        if live_ram() {
+            return Err(deny_write(lba, 1));
+        }
         match self {
             Disk::Ata(d) => d.write_sector(lba, buf),
             Disk::Ahci(d) => d.write_sector(lba, buf),
@@ -68,6 +104,9 @@ impl BlockDevice for Disk {
         }
     }
     fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> FatResult<()> {
+        if live_ram() {
+            return Err(deny_write(lba, buf.len() / 512));
+        }
         match self {
             Disk::Ata(d) => d.write_sectors(lba, buf),
             Disk::Ahci(d) => d.write_sectors(lba, buf),
@@ -87,6 +126,10 @@ impl BlockDevice for Disk {
 
 impl DurableBlockDevice for Disk {
     fn flush_persistent(&mut self) -> FatResult<()> {
+        if live_ram() {
+            // Грязных данных быть не может: все записи отклонены выше.
+            return Ok(());
+        }
         match self {
             Disk::Ata(d) => d.flush_persistent(),
             Disk::Ahci(d) => d.flush_persistent(),
@@ -160,12 +203,22 @@ pub fn errno_of(e: FatError) -> i64 {
         FatError::NoSpace | FatError::DirectoryFull => errno::ENOSPC,
         FatError::InvalidName | FatError::InvalidPath => errno::EINVAL,
         FatError::NotEmpty => errno::ENOTEMPTY,
+        FatError::ReadOnly => errno::EROFS,
     }
 }
 
 /// Находит диск (AHCI, затем virtio-blk, NVMe, иначе ATA PIO) и монтирует том.
 /// Возвращает (описание диска, текст тома).
 pub fn init() -> Result<(String, String), &'static str> {
+    // WP13.1: барьер ставится до любого обращения к дискам. Выбор корня
+    // прежний (AHCI > virtio > NVMe > ATA, НЕ загрузочное устройство):
+    // в Live/RAM это безопасно именно потому, что записи запрещены все.
+    if crate::boot_info().flags & abi::boot::BOOT_FLAG_LIVE_RAM != 0 {
+        LIVE_RAM.store(true, Ordering::Release);
+        crate::log_warn!(
+            "live-ram: ON — root mounts read-only, all disk writes denied (EROFS)"
+        );
+    }
     // WP1.3: если есть AHCI-контроллер — используем его; WP6.3: затем virtio-blk;
     // WP6.4: затем NVMe; иначе ATA PIO.
     let disk: Disk = if ahci::init() > 0 {
@@ -213,15 +266,22 @@ pub fn init() -> Result<(String, String), &'static str> {
             let e = gpt_metadata::preserve_mount_error(disk, e);
             e.as_str()
         })?;
-    // WP6.7: том, закрытый не чисто (паника, сброс питания), проверяем до работы.
-    if fs.is_dirty().map_err(|e| e.as_str())? {
-        crate::log_warn!("volume dirty: checking FAT");
-        let (lost, cross) = fs.fsck().map_err(|e| e.as_str())?;
-        fs.set_clean(true).map_err(|e| e.as_str())?;
-        crate::log_ok!("fsck: {} lost cluster(s) freed, {} cross-link(s) found", lost, cross);
+    if live_ram() {
+        // WP13.1: ни fsck-ремонта, ни dirty-метки — только чтение состояния.
+        if fs.is_dirty().map_err(|e| e.as_str())? {
+            crate::log_warn!("live-ram: volume dirty; NOT checking/repairing (read-only)");
+        }
+    } else {
+        // WP6.7: том, закрытый не чисто (паника, сброс питания), проверяем до работы.
+        if fs.is_dirty().map_err(|e| e.as_str())? {
+            crate::log_warn!("volume dirty: checking FAT");
+            let (lost, cross) = fs.fsck().map_err(|e| e.as_str())?;
+            fs.set_clean(true).map_err(|e| e.as_str())?;
+            crate::log_ok!("fsck: {} lost cluster(s) freed, {} cross-link(s) found", lost, cross);
+        }
+        // Том снова «в работе»: чистой метка станет только при выключении.
+        fs.set_clean(false).map_err(|e| e.as_str())?;
     }
-    // Том снова «в работе»: чистой метка станет только при выключении.
-    fs.set_clean(false).map_err(|e| e.as_str())?;
     let stats = fs.stats().map_err(|e| e.as_str())?;
     let text = alloc::format!(
         "{} volume '{}', {} B clusters, {} MiB free of {} MiB",
@@ -804,6 +864,10 @@ pub fn volume_info() -> Result<(VolumeStats, String, (u64, u64), (u64, u64)), i6
 /// Явная команда sync: кэш FAT и ожидающий завершения барьер носителя,
 /// под одним замком тома. Это не commit протокола сохранения файла.
 pub fn sync() -> Result<(), i64> {
+    if live_ram() {
+        // Нечего сбрасывать: записи отклонялись, кэш чист по построению.
+        return Err(errno::EROFS);
+    }
     with_volume(|fs| fs.sync_durable().map_err(|e| match e {
         FatError::Unsupported => errno::ENOSYS,
         other => errno_of(other),
@@ -812,6 +876,10 @@ pub fn sync() -> Result<(), i64> {
 
 /// WP6.7: проверка тома; возвращает (освобождено кластеров, перекрёстных ссылок).
 pub fn fsck() -> Result<(u32, u32), i64> {
+    if live_ram() {
+        // fsck ремонтирует записью; в Live/RAM честный отказ.
+        return Err(errno::EROFS);
+    }
     with_volume(|fs| fs.fsck().map_err(errno_of))
 }
 
@@ -819,5 +887,13 @@ pub fn fsck() -> Result<(u32, u32), i64> {
 /// подтверждает оба барьера. Неуспех оставляет том в карантине;
 /// повтор этой же команды запускает сохранённый close, но не открывает том.
 pub fn shutdown() -> Result<(), ShutdownError> {
+    if live_ram() {
+        // Clean-метку не пишем: том не трогали, закрывать нечего.
+        crate::log_warn!(
+            "live-ram: shutdown without touching disk ({} write(s) denied this boot)",
+            live_denied_writes()
+        );
+        return Ok(());
+    }
     root_volume::close_root(&VOLUME, mapped::has_live_file_pages)
 }

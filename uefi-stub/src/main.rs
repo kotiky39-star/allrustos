@@ -33,6 +33,8 @@ use efi::*;
 /// Путь к ядру на загрузочном разделе (решение: ядро — отдельный файл на ESP,
 /// а не вкомпилированный blob, чтобы его можно было пересобирать без перелинковки загрузчика).
 const KERNEL_PATH: &str = "\\kernel.elf";
+/// WP13.1: маркер live-образа на загрузочном томе (содержимое не важно).
+const LIVE_MARKER_PATH: &str = "\\QAH-LIVE";
 /// Предпочтительный видеорежим.
 const PREFERRED_WIDTH: u32 = 1024;
 const PREFERRED_HEIGHT: u32 = 768;
@@ -117,6 +119,39 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     };
     println!("  loader image   : {:#x}, {} KiB", image_base, image_size / 1024);
     print_block_device(bs, image, device);
+
+    // WP13.1 Live/RAM: токен LoadOptions `qah.live=1` (запись загрузки
+    // прошивки) или файл-маркер `\QAH-LIVE` на загрузочном томе (live-
+    // образ). Ядро в этом режиме не пишет ни на одно блочное устройство.
+    // SAFETY: протокол LoadedImage получен выше; LoadOptions принадлежат
+    // прошивке и живут до ExitBootServices, размер — в байтах.
+    let load_options_live = unsafe {
+        let (ptr, size) = ((*loaded_image).load_options, (*loaded_image).load_options_size as usize);
+        if ptr.is_null() || size < 2 {
+            false
+        } else {
+            // SAFETY: прошивка гарантирует size байт UTF-16 по ptr.
+            let units = core::slice::from_raw_parts(ptr as *const u16, size / 2);
+            abi::boot::live_ram_requested(units)
+        }
+    };
+    let marker_live = match read_file(bs, image, device, LIVE_MARKER_PATH) {
+        Ok((ptr, _size)) => {
+            // SAFETY: буфер маркера выделен AllocatePool внутри read_file.
+            unsafe {
+                ((*bs).free_pool)(ptr as *mut c_void);
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    let live_ram = load_options_live || marker_live;
+    if live_ram {
+        println!(
+            "  live/ram       : ON ({}) — kernel will not write to any disk",
+            if load_options_live { "LoadOptions qah.live=1" } else { "\\QAH-LIVE marker" }
+        );
+    }
 
     println!(
         "  framebuffer    : {}x{} stride {} {} at {:#x} ({} KiB)",
@@ -244,6 +279,7 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         rsdp_addr: rsdp,
         efi_system_table: st as u64,
         loader_pml4: tables.pml4(),
+        flags: if live_ram { abi::boot::BOOT_FLAG_LIVE_RAM } else { 0 },
     };
     #[cfg(not(feature = "wp163-boot-origin"))]
     // SAFETY: страница BootInfo выделена выше (4 КиБ >= size_of::<BootInfo>()),

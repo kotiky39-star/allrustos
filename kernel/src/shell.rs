@@ -83,7 +83,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("affinity", "affinity [pid [mask]]: show/set allowed CPUs"),
     ("lockbench", "lockbench: MCS vs ticket lock under load"),
     ("irq", "irq: IRQ routing and per-CPU counters"),
-    ("usb", "usb: xHCI controller and port status (WP13.2)"),
+    ("usb", "usb [ls [path]|cat <path>]: xHCI status; read-only FAT on USB mass storage (WP13.2)"),
+    ("liveram", "liveram: Live/RAM zero-write barrier status (WP13.1)"),
+    ("acpi", "acpi: AML namespace, _S5/_PTS, SCI and power button (WP13.3)"),
     ("nslookup", "nslookup <name> [server [port]]: resolve A record via DNS (default: DHCP server)"),
     ("insmod", "insmod <file.ko>: load a kernel module"),
     ("rmmod", "rmmod <name>: unload a kernel module (frees pages and tables)"),
@@ -723,7 +725,9 @@ impl Shell {
             "affinity" => self.cmd_affinity(args),
             "lockbench" => self.cmd_lockbench(),
             "irq" => self.cmd_irq(),
-            "usb" => self.cmd_usb(),
+            "usb" => self.cmd_usb(args),
+            "liveram" => self.cmd_liveram(),
+            "acpi" => self.cmd_acpi(args),
             "nslookup" => self.cmd_nslookup(args),
             "history" => {
                 let history = self.history.clone();
@@ -2006,9 +2010,55 @@ impl Shell {
         outln!(self, "net: RX {} TX {} errors {}", rx, tx, errs);
     }
 
-    /// WP13.2.1/13.2.2: диагностика xHCI — контроллер, порты, устройство.
-    /// HID-ввод — задача usbkbd (13.2.3), mass storage — 13.2.4.
-    fn cmd_usb(&mut self) {
+    fn cmd_liveram(&mut self) {
+        if vfs::live_ram() {
+            outln!(
+                self,
+                "liveram: on (root read-only, writes denied={}, EROFS)",
+                vfs::live_denied_writes()
+            );
+        } else {
+            outln!(self, "liveram: off (normal read-write boot)");
+        }
+    }
+
+    /// WP13.2: диагностика xHCI и read-only FAT сменного образа:
+    /// `usb` — статус, `usb ls [path]`, `usb cat <path>` (13.2.4).
+    fn cmd_usb(&mut self, args: &[&str]) {
+        match args {
+            ["ls", rest @ ..] => {
+                let path = rest.first().copied().unwrap_or("/");
+                match crate::xhci::msc_ls(path) {
+                    Ok(entries) => {
+                        for (name, size, is_dir) in &entries {
+                            outln!(self, "usb: {}{} {}", name, if *is_dir { "/" } else { "" }, size);
+                        }
+                        outln!(self, "usb: {} entries on mass storage (read-only)", entries.len());
+                    }
+                    Err(e) => errln!("{}", e),
+                }
+                return;
+            }
+            ["cat", path] => {
+                match crate::xhci::msc_cat(path) {
+                    Ok(data) => {
+                        let text = String::from_utf8_lossy(&data).into_owned();
+                        out!(self, "{}", text);
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            outln!(self);
+                        }
+                    }
+                    Err(e) => errln!("{}", e),
+                }
+                return;
+            }
+            [] => {}
+            _ => {
+                errln!("usage: usb [ls [path]|cat <path>]");
+                return;
+            }
+        }
+
         let Some(st) = crate::xhci::status() else {
             outln!(self, "usb: no xHCI controller (PCI class 0c:03:30 not found)");
             return;
@@ -2034,7 +2084,8 @@ impl Shell {
                 );
             }
         }
-        if let Some(dev) = st.usb_device {
+        for entry in st.devices.iter().flatten() {
+            let dev = entry.status;
             outln!(
                 self,
                 "usb: device slot {} port {} speed={} vid:pid={:04x}:{:04x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={}",
@@ -2045,19 +2096,96 @@ impl Shell {
             if let Some(hid) = dev.hid {
                 outln!(self, "usb: hid boot keyboard interface {} ep {:#04x} maxpacket={} interval={} {} reports={}",
                     hid.interface, hid.ep_addr, hid.max_packet, hid.interval,
-                    if st.hid_active { "active" } else { "inactive" }, st.hid_reports);
+                    if entry.hid_active { "active" } else { "inactive" }, entry.hid_reports);
             }
-            if let Some(e) = st.hid_error {
+            if let Some(e) = entry.hid_error {
                 outln!(self, "usb: HID setup failed: {}", e);
             }
-        } else if let Some(e) = st.enum_error {
+            if let Some(msc) = dev.msc {
+                let vendor = core::str::from_utf8(&entry.msc_vendor).unwrap_or("?").trim();
+                let product = core::str::from_utf8(&entry.msc_product).unwrap_or("?").trim();
+                outln!(self, "usb: mass storage BOT interface {} ep-in {:#04x} ep-out {:#04x} {} {} {} blocks={} block-size={} reads={} read-only",
+                    msc.interface, msc.ep_in, msc.ep_out,
+                    if entry.msc_active { "active" } else { "inactive" },
+                    vendor, product, entry.msc_blocks, entry.msc_block_size, entry.msc_reads);
+            }
+            if let Some(e) = entry.msc_error {
+                outln!(self, "usb: mass storage setup failed: {}", e);
+            }
+        }
+        if let Some(e) = st.enum_error {
             outln!(self, "usb: enumeration failed: {}", e);
         }
-        outln!(self, "usb: {} of {} ports connected; mass storage pending (WP13.2.4)",
-            connected, st.max_ports);
+        outln!(self, "usb: {} of {} ports connected; {} device(s) enumerated; hotplug attach={} detach={} irq={} irqs={} (WP13.2.5: hubs pending)",
+            connected, st.max_ports, st.device_count, st.attaches, st.detaches,
+            if st.msix { "msi-x" } else if st.msi { "msi" } else { "polling" }, st.irqs);
     }
 
     /// WP1.4: ICMP echo.
+    /// WP13.3.1: диагностика ACPI/AML — namespace, _S5/_PTS, SCI.
+    fn cmd_acpi(&mut self, args: &[&str]) {
+        if args.first() == Some(&"call") {
+            // WP13.3.2: acpi call <\path> [int...] — исполнение метода AML.
+            let Some(path) = args.get(1) else {
+                outln!(self, "usage: acpi call <\\path> [int...]");
+                return;
+            };
+            let mut values = Vec::new();
+            for arg in &args[2..] {
+                match parse_number(arg) {
+                    Some(v) => values.push(acpi::aml::Value::Integer(v)),
+                    None => {
+                        outln!(self, "acpi: bad integer argument {}", arg);
+                        return;
+                    }
+                }
+            }
+            match acpi::eval_method(path, &values) {
+                Ok(acpi::aml::Value::Integer(v)) => outln!(self, "acpi: call {} -> {}", path, v),
+                Ok(acpi::aml::Value::String(text)) => {
+                    outln!(self, "acpi: call {} -> {:?}", path, String::from_utf8_lossy(&text))
+                }
+                Ok(other) => outln!(self, "acpi: call {} -> {:?}", path, other),
+                Err(e) => outln!(self, "acpi: call {} failed: {}", path, e),
+            }
+            return;
+        }
+        let Some(a) = acpi::info() else {
+            outln!(self, "acpi: no ACPI tables");
+            return;
+        };
+        outln!(self, "acpi: rev {} tables {} dsdt={} ssdt={} sci-irq={} pm1a-evt={:#x} pm1a-cnt={:#x} gpe0={:#x}",
+            a.revision, a.table_count, a.dsdt_found, a.ssdt_count, a.sci_irq,
+            a.pm1a_evt, a.pm1a_cnt, a.gpe0_blk);
+        let ns = acpi::namespace();
+        let devices = ns.count_kind(|k| matches!(k, acpi::aml::ObjectKind::Device));
+        let regions = ns.count_kind(|k| matches!(k, acpi::aml::ObjectKind::Region { .. }));
+        let fields = ns.count_kind(|k| matches!(k, acpi::aml::ObjectKind::Field { .. }));
+        outln!(self, "acpi: aml objects={} methods={} devices={} regions={} fields={} parse-errors={}",
+            ns.objects.len(), a.aml_methods, devices, regions, fields, ns.parse_errors);
+        if let Some(e) = ns.first_error {
+            outln!(self, "acpi: first aml error: {}", e);
+            if let Some(table) = ns.tables.first() {
+                let from = e.offset.saturating_sub(16);
+                let to = (e.offset + 48).min(table.len());
+                for chunk_start in (from..to).step_by(16) {
+                    let chunk = &table[chunk_start..(chunk_start + 16).min(to)];
+                    let hex: Vec<String> = chunk.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+                    outln!(self, "acpi: aml @{:#x}: {}", chunk_start, hex.join(" "));
+                }
+            }
+        }
+        match ns.s5_sleep_types() {
+            Some((typa, typb)) => outln!(self, "acpi: _S5_ slp-typa={} slp-typb={} (namespace)", typa >> 10, typb >> 10),
+            None => outln!(self, "acpi: _S5_ missing in namespace"),
+        }
+        outln!(self, "acpi: sci enabled={} count={} gpe-pending={:#x}",
+            acpi::sci_enabled(), acpi::sci_count(), acpi::gpe_pending());
+        outln!(self, "acpi: _PTS {} _GTS {}",
+            if a.pts_found { "method" } else { "missing" },
+            if matches!(ns.lookup("\\_GTS").map(|o| &o.kind), Some(acpi::aml::ObjectKind::Method { .. })) { "method" } else { "missing" });
+    }
+
     fn cmd_ping(&mut self, args: &[&str]) {
         if !crate::net::is_ready() {
             errln!("ping: no network device");

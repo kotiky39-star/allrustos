@@ -43,6 +43,11 @@ pub(super) enum EntryPublication {
 
 impl EntryPublication {
     fn error(self, cause: FatError) -> CreateNewFileError {
+        // WP13.1: read-only устройство отказало до записи сектора —
+        // публикация точно не произошла, неопределённости нет.
+        if cause == FatError::ReadOnly {
+            return CreateNewFileError::BeforePublish(cause);
+        }
         match self {
             Self::NotSubmitted => CreateNewFileError::BeforePublish(cause),
             Self::Submitted => CreateNewFileError::PublicationUncertain(cause),

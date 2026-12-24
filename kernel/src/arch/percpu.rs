@@ -59,7 +59,7 @@ pub struct PerCpu {
     pub last_irq: AtomicU32,
 }
 
-const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_E1000 - crate::interrupts::IRQ_BASE + 1) as usize;
+const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_XHCI - crate::interrupts::IRQ_BASE + 1) as usize;
 
 impl PerCpu {
     const fn new(cpu_id: u32) -> Self {

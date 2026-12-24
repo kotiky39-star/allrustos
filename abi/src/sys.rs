@@ -429,6 +429,8 @@ pub mod errno {
     pub const EFBIG: i64 = 27;
     pub const ENOSPC: i64 = 28;
     pub const ESPIPE: i64 = 29;
+    /// WP13.1: запись на read-only том Live/RAM.
+    pub const EROFS: i64 = 30;
     pub const EPIPE: i64 = 32;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
@@ -466,6 +468,7 @@ pub mod errno {
             EFBIG => "file too large",
             ENOSPC => "no space left on device",
             ESPIPE => "illegal seek",
+            EROFS => "read-only file system",
             EPIPE => "broken pipe",
             ENAMETOOLONG => "file name too long",
             ENOSYS => "function not implemented",

@@ -65,6 +65,7 @@ fn base() -> BootInfo {
         rsdp_addr: 0,
         efi_system_table: 0,
         loader_pml4: 0,
+        flags: 0,
     }
 }
 
@@ -80,7 +81,7 @@ fn legacy_and_unsupported_magic_never_access_tail() {
             BootSourceObservation::Malformed
         );
     }
-    assert_eq!(core::mem::size_of::<BootInfo>(), 136);
+    assert_eq!(core::mem::size_of::<BootInfo>(), 144);
 }
 #[test]
 fn v3_prefix_and_two_matching_gpt_reports_round_trip() {
@@ -89,8 +90,8 @@ fn v3_prefix_and_two_matching_gpt_reports_round_trip() {
     let packet = BootInfoWithSource::new(original, BootSourceWire::observed_read(Ok(p), Ok(p)));
     assert_eq!(original.magic, BOOT_INFO_MAGIC);
     assert_eq!(packet.base.magic, BOOT_INFO_WITH_SOURCE_MAGIC);
-    assert_eq!(BOOT_SOURCE_OFFSET, 136);
-    assert_eq!(core::mem::size_of::<BootInfoWithSource>(), 728);
+    assert_eq!(BOOT_SOURCE_OFFSET, 144);
+    assert_eq!(core::mem::size_of::<BootInfoWithSource>(), 736);
     let access = Cell::new(0);
     let BootSourceObservation::FirmwareGpt(v) = decode_handoff(packet.base.magic, || {
         access.set(access.get() + 1);

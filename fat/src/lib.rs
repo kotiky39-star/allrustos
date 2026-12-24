@@ -75,6 +75,8 @@ pub enum FatError {
     Corrupted,
     /// Недопустимый путь (например, удаление корня).
     InvalidPath,
+    /// WP13.1: устройство открыто read-only (Live/RAM), запись запрещена.
+    ReadOnly,
 }
 
 impl FatError {
@@ -94,6 +96,7 @@ impl FatError {
             FatError::NotEmpty => "directory not empty",
             FatError::Corrupted => "file system is corrupted",
             FatError::InvalidPath => "invalid path",
+            FatError::ReadOnly => "read-only device (live/ram)",
         }
     }
 }

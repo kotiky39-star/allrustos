@@ -482,6 +482,10 @@ fn save(
     if DUMPING.swap(true, Ordering::AcqRel) {
         return;
     }
+    if vfs::live_ram() {
+        crate::println!("crash dump: not saved (live-ram: disk writes denied)");
+        return;
+    }
     if !READY.load(Ordering::Acquire) {
         crate::println!("crash dump: not saved (no dump file reserved)");
         return;

@@ -25,7 +25,7 @@
 //! [7:0]   vector
 //! ```
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::arch::pci::{self, PciDevice};
 use crate::sync::Once;
 
@@ -36,15 +36,24 @@ pub struct Route {
     pub vector: u8,
     dev: Once<PciDevice>,
     dest: AtomicU32,
+    /// Физический адрес записи таблицы MSI-X; 0 — маршрут на MSI.
+    msix_entry: AtomicU64,
 }
 
 pub static AHCI: Route = Route::new("ahci", super::VECTOR_AHCI);
 pub static E1000: Route = Route::new("e1000", super::VECTOR_E1000);
-pub const ROUTES: [&Route; 2] = [&AHCI, &E1000];
+pub static XHCI: Route = Route::new("xhci", super::VECTOR_XHCI);
+pub const ROUTES: [&Route; 3] = [&AHCI, &E1000, &XHCI];
 
 impl Route {
     const fn new(name: &'static str, vector: u8) -> Self {
-        Self { name, vector, dev: Once::new(), dest: AtomicU32::new(u32::MAX) }
+        Self {
+            name,
+            vector,
+            dev: Once::new(),
+            dest: AtomicU32::new(u32::MAX),
+            msix_entry: AtomicU64::new(0),
+        }
     }
 
     pub fn enable(&self, dev: PciDevice) -> bool {
@@ -56,6 +65,38 @@ impl Route {
             return false;
         }
         self.dev.call_once(|| dev);
+        self.dest.store(dest, Ordering::Release);
+        true
+    }
+
+    /// WP13.2.5: маршрут через MSI-X (qemu-xhci MSI не умеет).
+    /// Страницу таблицы отображает вызывающий до вызова; запись 0
+    /// программируется под Function Mask, затем маски снимаются.
+    pub fn enable_msix(&self, dev: PciDevice, entry: u64) -> bool {
+        let dest = super::apic::id();
+        if dest >= 255 || entry == 0 {
+            return false;
+        }
+        let msg = MsiMessage::xapic(MsiTarget { dest, vector: self.vector });
+        if !pci::msix_control(&dev, true, true) {
+            return false;
+        }
+        // SAFETY: entry — запись таблицы MSI-X в отображённой UC-странице
+        // BAR; формат записи: адрес lo/hi, данные, vector control (mask).
+        unsafe {
+            let p = (abi::boot::HHDM_BASE + entry) as *mut u32;
+            core::ptr::write_volatile(p.add(3), 1); // mask на время записи
+            core::ptr::write_volatile(p, msg.address as u32);
+            core::ptr::write_volatile(p.add(1), (msg.address >> 32) as u32);
+            core::ptr::write_volatile(p.add(2), msg.data);
+            core::sync::atomic::fence(Ordering::Release);
+            core::ptr::write_volatile(p.add(3), 0); // unmask
+        }
+        if !pci::msix_control(&dev, true, false) {
+            return false;
+        }
+        self.dev.call_once(|| dev);
+        self.msix_entry.store(entry, Ordering::Release);
         self.dest.store(dest, Ordering::Release);
         true
     }
@@ -76,7 +117,20 @@ pub fn distribute(aps: &[u32]) {
         let Some(dev) = route.dev.get() else { continue };
         let dest = aps[i % aps.len()];
         let msg = MsiMessage::xapic(MsiTarget { dest, vector: route.vector });
-        if dest < 255 && pci::retarget_msi(dev, msg) {
+        // MSI-X: перенос — перезапись младшего слова адреса записи
+        // таблицы (страница отображена при enable_msix) с проверкой.
+        let entry = route.msix_entry.load(Ordering::Acquire);
+        let moved = if entry != 0 {
+            // SAFETY: см. enable_msix; запись адреса одним обращением.
+            unsafe {
+                let p = (abi::boot::HHDM_BASE + entry) as *mut u32;
+                core::ptr::write_volatile(p, msg.address as u32);
+                core::ptr::read_volatile(p) == msg.address as u32
+            }
+        } else {
+            pci::retarget_msi(dev, msg)
+        };
+        if dest < 255 && moved {
             route.dest.store(dest, Ordering::Release);
             crate::log_ok!("msi: {} vector {:#x} -> APIC {}", route.name, route.vector, dest);
         } else {

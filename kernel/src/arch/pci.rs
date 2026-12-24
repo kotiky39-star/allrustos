@@ -272,6 +272,41 @@ pub fn retarget_msi(dev: &PciDevice, msg: crate::interrupts::msi::MsiMessage) ->
     read32(b, d, f, reg) == msg.address as u32
 }
 
+/// WP13.2.5: физический адрес записи 0 таблицы MSI-X (capability
+/// 0x11): BIR в битах 2:0 dword cap+4, смещение таблицы в битах 31:3.
+/// `None` — MSI-X capability нет или BAR таблицы не memory.
+/// Запись таблицы пишет вызывающий (он отображает страницу таблицы).
+pub fn msix_table_entry(dev: &PciDevice) -> Option<u64> {
+    let cap = find_capability(dev, 0x11)?;
+    let table = read32(dev.bus, dev.dev, dev.func, cap + 4);
+    let bir = (table & 0x7) as u8;
+    let offset = u64::from(table & !0x7);
+    mmio_bar(dev, bir).map(|bar| bar + offset)
+}
+
+/// WP13.2.5: MSI-X Enable / Function Mask в Message Control
+/// (биты 15/14 слова cap+2) и отключение INTx при включении.
+/// false — MSI-X capability нет.
+pub fn msix_control(dev: &PciDevice, enable: bool, function_mask: bool) -> bool {
+    let Some(cap) = find_capability(dev, 0x11) else { return false };
+    let (b, d, f) = (dev.bus, dev.dev, dev.func);
+    let header = read32(b, d, f, cap);
+    let mut control = header >> 16;
+    control &= !(0b11 << 14);
+    if function_mask {
+        control |= 1 << 14;
+    }
+    if enable {
+        control |= 1 << 15;
+    }
+    write32(b, d, f, cap, (header & 0xFFFF) | (control << 16));
+    if enable {
+        let cmd = read32(b, d, f, 0x04);
+        write32(b, d, f, 0x04, cmd | (1 << 10));
+    }
+    true
+}
+
 /// Счётчик найденных устройств (для лога загрузки).
 pub fn count() -> u32 {
     let mut n = 0;

@@ -39,6 +39,8 @@ pub const VECTOR_STOP: u8 = 0x45;
 pub const VECTOR_AHCI: u8 = 0x46;
 /// WP7.4: MSI сетевого контроллера E1000.
 pub const VECTOR_E1000: u8 = 0x47;
+/// WP13.2.5: MSI контроллера xHCI (interrupter 0).
+pub const VECTOR_XHCI: u8 = 0x48;
 /// Delivery receipts belong to logical slots, never to the low bits of an APIC ID.
 const RESCHED_SLOTS: usize = crate::arch::percpu::CPU_SLOTS;
 static RESCHED_SEEN: [AtomicU64; RESCHED_SLOTS] = [const { AtomicU64::new(0) }; RESCHED_SLOTS];
@@ -200,6 +202,12 @@ pub fn dispatch(frame: &mut TrapFrame) {
                 crate::net::on_irq();
                 apic::eoi();
             }
+            // WP13.2.5: MSI xHCI — без замков и печати, будит usbkbd.
+            VECTOR_XHCI => {
+                count_irq(VECTOR_XHCI);
+                crate::xhci::on_irq();
+                apic::eoi();
+            }
             VECTOR_RESCHED => on_resched_ipi(),
         v if v == abi::sys::SYSCALL_VECTOR => crate::syscall::dispatch(frame),
         other => {
@@ -230,6 +238,8 @@ fn handle_irq(irq: u8) {
             IRQ_KEYBOARD => crate::keyboard::on_irq(),
             IRQ_MOUSE => crate::mouse::on_irq(),
             IRQ_COM1 => crate::serial::on_irq(),
+            // WP13.3.3: SCI — кнопка питания и GPE (флаги, без замков).
+            _ if crate::acpi::sci_irq() == Some(irq) => crate::acpi::on_sci_irq(),
             // WP7.4: PCI INTx E1000 приходит на назначенную линию IOAPIC.
             _ if crate::net::backend_irq_line() == Some(irq) => crate::net::on_irq(),
             _ => {}
@@ -245,6 +255,7 @@ fn handle_irq(irq: u8) {
         IRQ_KEYBOARD => crate::keyboard::on_irq(),
 IRQ_MOUSE => crate::mouse::on_irq(),
         IRQ_COM1 => crate::serial::on_irq(),
+        _ if crate::acpi::sci_irq() == Some(irq) => crate::acpi::on_sci_irq(),
         _ if crate::net::backend_irq_line() == Some(irq) => crate::net::on_irq(),
         _ => {}
     }

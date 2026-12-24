@@ -319,17 +319,23 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
 
     match acpi::init(info.rsdp_addr) {
         Some(a) => log_ok!(
-            "ACPI rev {}: OEM '{}', {} tables, {} CPU(s), S5 {}",
+            "ACPI rev {}: OEM '{}', {} tables, {} CPU(s), S5 {}, AML {} objects/{} methods, _PTS {}, parse errors {}",
             a.revision,
             core::str::from_utf8(&a.oem).unwrap_or("?").trim(),
             a.table_count,
             a.cpus.as_slice().len(),
-            if a.s5_found { "found" } else { "missing" }
+            if a.s5_found { "found" } else { "missing" },
+            a.aml_objects,
+            a.aml_methods,
+            if a.pts_found { "method" } else { "missing" },
+            a.aml_errors
         ),
         None => log_warn!("ACPI tables not found"),
     }
 
     interrupts::init(time::HZ as u32);
+    // WP13.3.3: SCI (кнопка питания, GPE) после маршрутизации IOAPIC.
+    log_ok!("{}", acpi::enable_sci());
     match interrupts::msi::self_test() {
         Ok(msg) => log_ok!("{}", msg),
         Err(e) => log_warn!("msi self-test failed: {}", e),
@@ -363,10 +369,11 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     match xhci::init() {
         Ok(Some(st)) => {
             log_ok!(
-                "xhci: {:04x}:{:04x} BAR {:#x} version {}.{:02x} slots {}/{} ports {} intrs {} ctx {}B, running, NoOp OK",
+                "xhci: {:04x}:{:04x} BAR {:#x} version {}.{:02x} slots {}/{} ports {} intrs {} ctx {}B, running, NoOp OK, irq={}",
                 st.vendor, st.device, st.bar, st.version >> 8, st.version & 0xFF,
                 st.slots_enabled, st.max_slots, st.max_ports, st.max_intrs,
-                if st.context_64 { 64 } else { 32 }
+                if st.context_64 { 64 } else { 32 },
+                if st.msix { "msi-x" } else if st.msi { "msi" } else { "polling" }
             );
             let mut any = false;
             for (i, port) in st.ports.iter().enumerate().take(st.max_ports as usize) {
@@ -381,8 +388,10 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             if !any {
                 log_info!("xhci: ports: none connected");
             }
-            // WP13.2.2: перечисленное устройство и HID-интерфейс, если есть.
-            if let Some(dev) = st.usb_device {
+            // WP13.2.5: все перечисленные устройства (HID и mass
+            // storage одновременно на разных портах).
+            for entry in st.devices.iter().flatten() {
+                let dev = entry.status;
                 log_ok!(
                     "xhci: device slot {} port {} speed={} vid:pid={:04x}:{:04x} usb={}.{:02x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={}",
                     dev.slot, dev.port + 1, xhci::speed_name(dev.speed),
@@ -394,13 +403,33 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
                     log_ok!(
                         "xhci: hid boot keyboard interface {} ep {:#04x} maxpacket={} interval={}{}",
                         hid.interface, hid.ep_addr, hid.max_packet, hid.interval,
-                        if st.hid_active { " active" } else { "" }
+                        if entry.hid_active { " active" } else { "" }
                     );
                 }
-                if let Some(e) = st.hid_error {
+                if let Some(e) = entry.hid_error {
                     log_warn!("xhci: HID setup failed: {}", e);
                 }
-            } else if let Some(e) = st.enum_error {
+                // WP13.2.4: mass storage BOT — интерфейс, INQUIRY, ёмкость.
+                if let Some(msc) = dev.msc {
+                    let vendor = core::str::from_utf8(&entry.msc_vendor).unwrap_or("?").trim();
+                    let product = core::str::from_utf8(&entry.msc_product).unwrap_or("?").trim();
+                    log_ok!(
+                        "xhci: mass storage BOT interface {} ep-in {:#04x} ep-out {:#04x} maxpacket={}/{} {}{}",
+                        msc.interface, msc.ep_in, msc.ep_out,
+                        msc.max_packet_in, msc.max_packet_out,
+                        if entry.msc_active { "active " } else { "" },
+                        if entry.msc_active {
+                            alloc::format!("{} {} blocks={} block-size={} read-only", vendor, product, entry.msc_blocks, entry.msc_block_size)
+                        } else {
+                            alloc::string::String::new()
+                        }
+                    );
+                }
+                if let Some(e) = entry.msc_error {
+                    log_warn!("xhci: mass storage setup failed: {}", e);
+                }
+            }
+            if let Some(e) = st.enum_error {
                 log_warn!("xhci: enumeration failed: {}", e);
             }
         }
@@ -428,9 +457,14 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         Err(e) => log_warn!("File system unavailable: {}", e),
     }
     // WP3.3: резерв файла дампа и LBA его секторов (до любой возможной паники задач).
-    match crashdump::init(now) {
-        Ok(msg) => log_ok!("{}", msg),
-        Err(e) => log_warn!("{}", e),
+    // WP13.1: в Live/RAM резерв не создаётся и дамп не пишется.
+    if vfs::live_ram() {
+        log_warn!("crashdump: disabled in live-ram (no disk writes)");
+    } else {
+        match crashdump::init(now) {
+            Ok(msg) => log_ok!("{}", msg),
+            Err(e) => log_warn!("{}", e),
+        }
     }
 
     scheduler::init();
@@ -449,12 +483,20 @@ deskicons::start();
     process::set_shell_pid(shell);
     let status = scheduler::spawn_kernel("statusd", status::statusd, 0).expect("cannot start statusd");
     log_ok!("Shell started (pid {}), statusd started (pid {})", shell, status);
+    // WP13.3.3: задача кнопки питания/GPE (чистое выключение не из IRQ).
+    if acpi::sci_enabled() {
+        match scheduler::spawn_kernel("acpid", acpi::power_task, 0) {
+            Ok(pid) => log_ok!("acpid started (pid {})", pid),
+            Err(e) => log_warn!("acpid spawn failed: {}", e),
+        }
+    }
     if net::is_ready() {
         let netd = scheduler::spawn_kernel("netd", net::netd, 0).expect("cannot start netd");
         log_ok!("netd started (pid {})", netd);
     }
-    // WP13.2.3: опросная задача USB HID клавиатуры.
-    if xhci::hid_ready() {
+    // WP13.2.3/13.2.5: опросная задача USB HID и hotplug; живёт при
+    // контроллере, даже если клавиатуры при загрузке нет.
+    if xhci::is_ready() {
         let usbkbd = scheduler::spawn_kernel("usbkbd", xhci::hid_task, 0)
             .expect("cannot start usbkbd");
         log_ok!("usbkbd started (pid {})", usbkbd);

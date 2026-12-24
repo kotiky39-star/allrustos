@@ -162,4 +162,32 @@ pub struct BootInfo {
     pub efi_system_table: u64,
     /// Физический адрес PML4 загрузчика.
     pub loader_pml4: u64,
+    /// Флаги загрузки (`BOOT_FLAG_*`); WP13.1 Live/RAM — бит 0.
+    /// Stub и ядро поставляются одним образом; kexec сохраняет флаги.
+    pub flags: u64,
+}
+
+/// WP13.1: Live/RAM — ядро не пишет ни на одно блочное устройство:
+/// корень монтируется read-only, записи получают EROFS, dump-резерв
+/// и clean/dirty-метки не трогаются. Ставится stub-ом по LoadOptions
+/// `qah.live=1` или файлу-маркеру `\QAH-LIVE` на загрузочном томе.
+pub const BOOT_FLAG_LIVE_RAM: u64 = 1 << 0;
+
+/// Ищет токен `qah.live=1` в UEFI LoadOptions (UTF-16LE, может быть
+/// без завершающего нуля; размер задаёт вызывающий). Токен должен быть
+/// отдельным словом: границы — начало/конец или пробел/таб/CR/LF/';'.
+pub fn live_ram_requested(load_options: &[u16]) -> bool {
+    const TOKEN: &[u8] = b"qah.live=1";
+    if load_options.len() < TOKEN.len() {
+        return false;
+    }
+    let boundary = |unit: Option<u16>| match unit {
+        None => true,
+        Some(u) => matches!(u, 0x20 | 0x09 | 0x0d | 0x0a | 0x3b | 0x00),
+    };
+    (0..=load_options.len() - TOKEN.len()).any(|at| {
+        TOKEN.iter().enumerate().all(|(i, &b)| load_options[at + i] == u16::from(b))
+            && boundary(at.checked_sub(1).map(|i| load_options[i]))
+            && boundary(load_options.get(at + TOKEN.len()).copied())
+    })
 }
