@@ -15,6 +15,8 @@
 mod con;
 mod efi;
 mod paging;
+#[cfg(feature = "wp163-boot-origin")]
+mod source_probe;
 
 use core::convert::Infallible;
 use core::ffi::c_void;
@@ -127,7 +129,19 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     );
 
     // Чтение и загрузка ядра.
+    #[cfg(feature = "wp163-boot-origin")]
+    // SAFETY: этот opt-in рассчитан только на квалифицированное доверенное EFI
+    // с резидентными протоколами/живым DevicePath (см. capture_trusted);
+    // фича выключена штатно и сама не удостоверяет предпосылки.
+    let source_before = unsafe { source_probe::capture_trusted(bs, image, device) };
     let (file_ptr, file_size) = read_file(bs, image, device, KERNEL_PATH)?;
+    #[cfg(feature = "wp163-boot-origin")]
+    let boot_source = {
+        // SAFETY: тот же доверенный Boot Services контекст, до выхода;
+        // заново получаем DevicePath, не сохраняем прежний protocol ptr.
+        let source_after = unsafe { source_probe::capture_trusted(bs, image, device) };
+        abi::boot_source::BootSourceWire::observed_read(source_before, source_after)
+    };
     // SAFETY: буфер выделен AllocatePool и заполнен ровно `file_size` байтами.
     let file = unsafe { core::slice::from_raw_parts(file_ptr, file_size) };
     let kernel = load_kernel(bs, file)?;
@@ -143,6 +157,9 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         kernel.virt_base + kernel.size,
         kernel.entry
     );
+    // WP10.3.2: та же строка продублирована ядром в serial после проверки
+    // слотов (вывод stub виден только на GOP).
+    println!("  kaslr: relocations {} applied slide 0x0", kernel.relocations);
 
     let rsdp = find_rsdp(st);
     println!("  ACPI RSDP      : {:#x}", rsdp);
@@ -229,10 +246,19 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         efi_system_table: st as u64,
         loader_pml4: tables.pml4(),
     };
+    #[cfg(not(feature = "wp163-boot-origin"))]
     // SAFETY: страница BootInfo выделена выше (4 КиБ >= size_of::<BootInfo>()),
     // тождественно отображена и принадлежит нам (EfiLoaderData).
+    // Выключенный вариант сохраняет прежнюю magic BootInfo.
     unsafe {
         core::ptr::write(boot_info_phys as *mut BootInfo, boot_info);
+    }
+    #[cfg(feature = "wp163-boot-origin")]
+    // SAFETY: та же выделенная и тождественно отображённая страница вмещает
+    // BootInfoWithSource (проверено ABI); указателей UEFI в расширении нет.
+    unsafe {
+        let packet = abi::boot_source::BootInfoWithSource::new(boot_info, boot_source);
+        core::ptr::write(boot_info_phys as *mut abi::boot_source::BootInfoWithSource, packet);
     }
     // SAFETY: таблицы отображают текущий код (identity), ядро и HHDM; точка входа
     // проверена в `load_kernel`; BootInfo заполнена.
@@ -403,11 +429,19 @@ struct LoadedKernel {
     virt_base: u64,
     size: u64,
     entry: u64,
+    /// WP10.3.2: применённых RELATIVE-релокаций (0 у прежнего ET_EXEC).
+    relocations: usize,
 }
 
 /// Копирует PT_LOAD-сегменты в один непрерывный физический блок.
+///
+/// WP10.3.2: образ ядра — перемещаемый ET_DYN (PIC + `-pie`): после
+/// копирования сегментов применяются RELATIVE-релокации при slide=0
+/// (случайный slide — 10.3.4; слоты в файле нулевые, поэтому применение
+/// обязательно и при нулевом slide). Прежний ET_EXEC принимается тем же
+/// путём без релокаций.
 fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, BootError> {
-    let elf = ElfFile::parse(data).map_err(|e| {
+    let elf = ElfFile::parse_kernel(data).map_err(|e| {
         println!("  ELF error: {}", e.as_str());
         fail("kernel.elf is not a valid x86_64 ELF executable", EFI_LOAD_ERROR)
     })?;
@@ -437,7 +471,16 @@ fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, Bo
     if entry < vmin || entry >= vmax {
         return Err(fail("kernel entry point outside of loaded image", EFI_LOAD_ERROR));
     }
-    Ok(LoadedKernel { phys_base: phys, virt_base: vmin, size, entry })
+    // WP10.3.2: релокации по физическому блоку до построения таблиц и
+    // W^X ядра; валидация целиком предшествует первой записи (abi::kaslr).
+    // SAFETY: блок [phys, phys + size) выделен выше, тождественно
+    // отображён и принадлежит нам; сегменты уже скопированы.
+    let image = unsafe { core::slice::from_raw_parts_mut(phys as *mut u8, size as usize) };
+    let relocations = abi::kaslr::apply_kernel_relocations(data, &elf, image, 0).map_err(|e| {
+        println!("  relocation error: {}", e.as_str());
+        fail("kernel.elf relocations are not a valid RELATIVE table", EFI_LOAD_ERROR)
+    })?;
+    Ok(LoadedKernel { phys_base: phys, virt_base: vmin, size, entry, relocations })
 }
 
 /// Выбирает видеорежим GOP и возвращает параметры фреймбуфера.

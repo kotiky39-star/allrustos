@@ -39,7 +39,8 @@ pub const SYS_UNLINK: u64 = 13;
 pub const SYS_SEEK: u64 = 14;
 /// `set_tls(addr) -> 0` — задать базу FS (локальное хранилище потока).
 pub const SYS_SET_TLS: u64 = 15;
-/// `kill(pid) -> 0`
+/// `kill(pid) -> 0` — WP10.6.2: только свой uid или root, иначе `-EPERM`
+/// (задачи ядра не убиваются никем).
 pub const SYS_KILL: u64 = 16;
 pub const SYS_CREATE_WINDOW: u64 = 17;
 pub const SYS_WINDOW_FILL: u64 = 18;
@@ -54,12 +55,21 @@ pub const SYS_WINDOW_TEXT: u64 = 21;
 pub const SYS_SYSINFO: u64 = 22;
 /// E3-fix: изменить размер поверхности окна (владелец).
 pub const SYS_WINDOW_RESIZE: u64 = 23;
+/// WP10.6.2: буфер обмена — по владельцу: у каждого uid свой слот,
+/// чужие данные не читаются и не затираются.
 pub const SYS_CLIPBOARD_SET: u64 = 24;
 pub const SYS_CLIPBOARD_GET: u64 = 25;
 pub const SYS_READDIR: u64 = 26;
+/// Старший бит buf_len: либо весь каталог, либо EFBIG без частичного ответа.
+pub const READDIR_COMPLETE: u64 = 1 << 63;
+pub const READDIR_MAX: usize = 64 * 1024;
 pub const SYS_SPAWN: u64 = 27;
 /// Старший бит args_len: строка целиком становится argv[1], включая пробелы.
 pub const SPAWN_ONE_ARG: u64 = 1 << 63;
+/// Максимальная длина строки системного вызова в байтах UTF-8.
+pub const MAX_PATH_BYTES: usize = 1024;
+/// WP10.6.2: настройки системные (мышь, палитра) — запись только root
+/// (`-EPERM` не-root), чтение открыто.
 pub const SYS_SETTINGS_SET: u64 = 28;
 pub const SYS_SETTINGS_GET: u64 = 29;
 /// `socket(domain, type, proto) -> fd` (только AF_INET/SOCK_DGRAM).
@@ -76,7 +86,8 @@ pub const SYS_SIGACTION: u64 = 34;
 pub const SYS_SIGPROCMASK: u64 = 35;
 /// `sigreturn()` — вернуться из обработчика сигнала.
 pub const SYS_SIGRETURN: u64 = 36;
-/// `kill_sig(pid, sig) -> 0`
+/// `kill_sig(pid, sig) -> 0` — WP10.6.2: только свой uid или root,
+/// иначе `-EPERM` (включая sig=0 — проверку права).
 pub const SYS_SIGSEND: u64 = 37;
 /// `mmap(addr, len, prot, flags, fd, offset) -> ptr`
 pub const SYS_MMAP: u64 = 38;
@@ -132,8 +143,140 @@ pub const SYS_ALARM: u64 = 58;
 /// or -ENOSPC without a partial write when the supplied buffer cannot fit it.
 // Номер 58 оставлен для SYS_ALARM (WP11.5).
 pub const SYS_GETENV: u64 = 59;
+/// WP16.1: create_new_file(path, path_len, data, data_len) -> byte count.
+/// Canonical absolute FAT path; fails if the name already exists. Both byte
+/// ranges are copied before VFS; requires exclusive caller VM. No descriptor,
+/// explicit close, flush, replacement, rollback, or power-loss guarantee.
+/// Read `create_new_file::decode` for the create-specific error encoding.
+pub const SYS_CREATE_NEW_FILE: u64 = 60;
+/// `waitpid(pid или -1, status_ptr или 0, options) -> pid | 0 (WNOHANG, нет события)`
+/// — WP11.3.2: статус кодируется по POSIX (см. [`wait`]), в отличие от
+/// исторического `SYS_WAIT`, который пишет сырой код выхода.
+pub const SYS_WAITPID: u64 = 61;
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 60;
+
+/// WP11.3.2: флаги и POSIX-кодировка статуса `waitpid` (значения как в Linux).
+pub mod wait {
+    /// Не блокироваться: нет события — вернуть 0.
+    pub const WNOHANG: u64 = 1;
+    /// Сообщать об остановке ребёнка (SIGSTOP/SIGTSTP), не только о выходе.
+    pub const WUNTRACED: u64 = 2;
+    /// Сообщать о продолжении остановленного ребёнка (SIGCONT).
+    pub const WCONTINUED: u64 = 8;
+    /// Все известные флаги; прочие биты — `EINVAL`.
+    pub const KNOWN: u64 = WNOHANG | WUNTRACED | WCONTINUED;
+
+    /// Ребёнок завершился: `(code & 0xff) << 8`. Ядро не отличает смерть от
+    /// сигнала от `exit(128 + sig)` (kill даёт код 137), поэтому кодировки
+    /// WIFSIGNALED здесь нет — честное ограничение WP11.3.2.
+    pub const fn encode_exited(code: i32) -> i32 {
+        ((code & 0xff) << 8) as i32
+    }
+    /// Ребёнок остановлен сигналом `sig`: `0x7f | sig << 8`.
+    pub const fn encode_stopped(sig: u32) -> i32 {
+        (0x7f | (sig << 8)) as i32
+    }
+    /// Ребёнок продолжен после остановки: `0xffff`.
+    pub const fn encode_continued() -> i32 {
+        0xffff
+    }
+    pub const fn wifexited(status: i32) -> bool {
+        status & 0x7f == 0
+    }
+    pub const fn wexitstatus(status: i32) -> i32 {
+        (status >> 8) & 0xff
+    }
+    pub const fn wifstopped(status: i32) -> bool {
+        status & 0xff == 0x7f
+    }
+    pub const fn wstopsig(status: i32) -> u32 {
+        ((status >> 8) & 0xff) as u32
+    }
+    pub const fn wifcontinued(status: i32) -> bool {
+        status == 0xffff
+    }
+}
+/// WP11.1.1: `so_next_init() -> addr` — следующий ожидающий конструктор
+/// загруженных `.so` (зависимости раньше зависимых, DT_INIT раньше
+/// INIT_ARRAY) или 0, если очередь пуста. Ядро не вызывает код ring 3 само:
+/// обёртка `load_so` в userland забирает адреса и вызывает их по одному.
+pub const SYS_SO_NEXT_INIT: u64 = 62;
+/// WP11.1.4: `unload_so(base) -> 0 | 1` — dlclose-эквивалент. Уменьшает
+/// явный счётчик ссылок библиотеки с базой `base` (каждая успешная
+/// `load_so` того же пути — одна ссылка; зависимости держит `DT_NEEDED`
+/// зависимых, главный PIE-образ закреплён). Возвращает 1, если начался
+/// каскад выгрузки: обёртка дренирует fini через `SYS_SO_NEXT_FINI` и
+/// завершает выгрузку `SYS_SO_FINISH_UNLOAD` (страницы/VMA/TLS-модуль
+/// освобождаются только там — fini исполняется из ещё отображённого
+/// образа). 0 — ссылки остались, библиотека жива, fini не вызывались.
+/// `base = 0` — подготовка выхода процесса: fini всех библиотек в
+/// обратном порядке загрузки (главный образ раньше зависимостей exec);
+/// вызывает обёртка `exit` в userland, завершение выгрузки не требуется.
+/// Ошибки: `-EINVAL` — нет такой библиотеки, главный образ или нет явной
+/// ссылки (повторный dlclose, зависимость без явной загрузки); `-EBUSY` —
+/// уже идёт выгрузка (в т.ч. рекурсивный вызов из fini) или адресное
+/// пространство разделяется потоками clone.
+pub const SYS_UNLOAD_SO: u64 = 63;
+/// WP11.1.4: `so_next_fini() -> addr` — следующий финализатор каскада
+/// выгрузки (зависимые раньше зависимостей, FINI_ARRAY в обратном
+/// порядке, DT_FINI последним в библиотеке) или 0, если очередь пуста.
+/// Ядро код ring 3 само не вызывает: адреса забирает обёртка `unload_so`.
+pub const SYS_SO_NEXT_FINI: u64 = 64;
+/// WP11.1.4: `so_finish_unload() -> 0` — завершает каскад после дренирования
+/// fini: снимает страницы, вырезает VMA и освобождает TLS-модули библиотек
+/// каскада. `-EBUSY`, пока fini не дренированы; `-EINVAL`, если выгрузка
+/// не идёт. После него `dlsym` по старой базе — `-EINVAL`, повторная
+/// `load_so` загружает библиотеку заново (конструкторы и шаблоны TLS —
+/// с чистого листа).
+pub const SYS_SO_FINISH_UNLOAD: u64 = 65;
+/// WP10.6.1: `getuid() -> uid` — идентификатор пользователя процесса
+/// (0 — root; задачи ядра и shell — 0). Наследуется при spawn/fork/clone,
+/// сохраняется при exec.
+pub const SYS_GETUID: u64 = 66;
+/// WP10.6.1: `getgid() -> gid` — идентификатор группы процесса.
+pub const SYS_GETGID: u64 = 67;
+/// WP10.6.1: `setuid(uid) -> 0` — сменить uid процесса. Только root
+/// (текущий uid 0), иначе `-EPERM`; аргумент вне u32 — `-EINVAL`.
+/// Отдельных ruid/euid нет: смена необратима для процесса и потомков.
+pub const SYS_SETUID: u64 = 68;
+/// WP10.6.1: `setgid(gid) -> 0` — сменить gid процесса. Только root
+/// (текущий uid 0), иначе `-EPERM`; аргумент вне u32 — `-EINVAL`.
+/// Порядок сброса привилегий: сначала setgid, затем setuid.
+pub const SYS_SETGID: u64 = 69;
+/// Количество системных вызовов.
+pub const SYSCALL_COUNT: u64 = 70;
+
+pub mod create_new_file {
+    use super::errno;
+
+    pub const MAX_PATH_BYTES: usize = 1024;
+    pub const MAX_DATA_BYTES: usize = 2048;
+
+    /// A returned negative errno carries this modifier only if the submitted
+    /// new name may already be visible (possibly with incomplete contents).
+    /// It is not part of the ordinary errno space or an overwrite indication.
+    pub const MAY_EXIST_MASK: i64 = 0x1_0000;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Error {
+        pub cause: i64,
+        pub new_name_may_exist: bool,
+    }
+
+    pub fn decode(raw: i64) -> Result<usize, Error> {
+        if raw >= 0 && raw <= MAX_DATA_BYTES as i64 {
+            return Ok(raw as usize);
+        }
+        if let Some(encoded) = raw.checked_neg() {
+            let code = encoded & !MAY_EXIST_MASK;
+            if raw < 0 && (1..=4095).contains(&code) {
+                return Err(Error { cause: code, new_name_may_exist: encoded & MAY_EXIST_MASK != 0 });
+            }
+        }
+        // A malformed result does not authorize assuming nothing was created.
+        Err(Error { cause: errno::EIO, new_name_may_exist: true })
+    }
+}
 
 /// Флаги защиты для mmap/mprotect.
 pub mod mman {
@@ -178,6 +321,7 @@ pub mod signals {
     pub const SIGCHLD: u32 = 17;
     pub const SIGCONT: u32 = 18;
     pub const SIGSTOP: u32 = 19;
+    pub const SIGTSTP: u32 = 20;
 }
 
 /// Семейства адресов и типы сокетов.
@@ -216,7 +360,27 @@ pub const EV_RESIZED: u64 = 3;
 pub const EV_CLOSED: u64 = 4;
 /// E2b: клавиша (bits 0..7 = ASCII, bit 8 = pressed, bits 16..23 = scancode).
 /// A1: bit 9 = Ctrl, bit 10 = Shift, bit 11 = Alt.
+/// WP12.2: для символов вне ASCII биты 32..52 содержат код Unicode,
+/// младший байт равен нулю. Формат всех прежних клавиш сохранён.
 pub const EV_KEY: u64 = 5;
+
+/// Текстовая часть события клавиатуры.
+pub const fn key_text_bits(ch: char) -> u64 {
+    if ch.is_ascii() { ch as u64 } else { (ch as u64) << 32 }
+}
+
+/// Печатный символ нажатой клавиши. Управляющие клавиши обрабатываются отдельно.
+pub fn key_text(event: u64) -> Option<char> {
+    if event >> 56 != EV_KEY || event & (1 << 8) == 0 { return None; }
+    let low = (event & 0xff) as u8;
+    let high = ((event >> 32) & 0xff_ffff) as u32;
+    let c = match (low, high) {
+        (0x20..=0x7e, 0) => low as char,
+        (0, 0x80..) => char::from_u32(high)?,
+        _ => return None,
+    };
+    (!c.is_control()).then_some(c)
+}
 /// F4: колесо мыши (bits 0..7 = дельта i8, вверх положительно).
 pub const EV_SCROLL: u64 = 6;
 
@@ -269,6 +433,8 @@ pub mod errno {
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
     pub const ENOTEMPTY: i64 = 39;
+    /// WP11.1.1: цикл в DT_NEEDED зависимостей `.so`.
+    pub const ELOOP: i64 = 40;
     pub const EADDRINUSE: i64 = 98;
     pub const ECONNRESET: i64 = 104;
     pub const ENOTCONN: i64 = 107;
@@ -304,6 +470,7 @@ pub mod errno {
             ENAMETOOLONG => "file name too long",
             ENOSYS => "function not implemented",
             ENOTEMPTY => "directory not empty",
+            ELOOP => "dependency cycle",
             EADDRINUSE => "address already in use",
             ECONNRESET => "connection reset",
             ENOTCONN => "socket not connected",

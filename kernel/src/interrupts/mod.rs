@@ -31,6 +31,8 @@ pub const VECTOR_TLB_PROBE: u8 = 0x42;
 pub const VECTOR_RESCHED: u8 = 0x43;
 /// WP1.1f-d: периодический таймер прикладного CPU (не трогает системный TICKS).
 pub const VECTOR_TIMER_AP: u8 = 0x44;
+#[cfg(feature="wp87-exact")]
+pub const VECTOR_DEADLINE_TRIAL: u8 = 0x4a;
 /// WP3.2: stop_machine — CPU останавливается в обработчике до разрешения.
 pub const VECTOR_STOP: u8 = 0x45;
 /// WP8.1: MSI контроллера AHCI.
@@ -140,9 +142,18 @@ pub fn init(hz: u32) {
 /// Обработка векторов >= 32.
 pub fn dispatch(frame: &mut TrapFrame) {
     let vector = frame.vector as u8;
+    #[cfg(feature="wp87-witness")]
+    crate::time::audit::note_irq(crate::arch::percpu::current().cpu_id,vector,frame.rip);
     match vector {
         v if (IRQ_BASE..IRQ_BASE + 16).contains(&v) => handle_irq(v - IRQ_BASE),
+        #[cfg(feature="wp87-exact")]
+        VECTOR_DEADLINE_TRIAL => {
+            apic::eoi();
+            crate::time::precise::vector(vector);
+        }
         VECTOR_TIMER => {
+            #[cfg(feature="wp87-exact")]
+            crate::time::precise::periodic_irq();
             apic::eoi();
             crate::time::on_tick();
         }
@@ -150,6 +161,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
             apic::eoi();
             let pc = crate::arch::percpu::current();
             pc.timer_ap_received.fetch_add(1, Ordering::Release);
+            #[cfg(feature="wp87-exact")]
+            if crate::time::precise::vector(vector){return;}
             if crate::smp::is_ap_irq_ready(pc.cpu_id) { crate::scheduler::on_ap_tick(); }
         }
         VECTOR_APIC_ERROR => {
@@ -178,7 +191,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
             // WP7.4: MSI E1000 — без замков и печати.
             VECTOR_E1000 => {
                 count_irq(VECTOR_E1000);
-                crate::net::e1000::on_irq();
+                crate::net::on_irq();
                 apic::eoi();
             }
             VECTOR_RESCHED => on_resched_ipi(),
@@ -199,6 +212,8 @@ fn count_irq(vector: u8) {
 }
 
 fn handle_irq(irq: u8) {
+    #[cfg(feature="wp87-exact")]
+    if irq==IRQ_PIT { crate::time::precise::pit_irq(); }
     count_irq(IRQ_BASE + irq);
     // WP1.2: при активном IOAPIC прерывание пришло как fixed-delivery в LAPIC,
     // и EOI идёт в LAPIC. В режиме virtual wire (нет IOAPIC) — 8259A + проверка
@@ -210,7 +225,7 @@ fn handle_irq(irq: u8) {
             IRQ_MOUSE => crate::mouse::on_irq(),
             IRQ_COM1 => crate::serial::on_irq(),
             // WP7.4: PCI INTx E1000 приходит на назначенную линию IOAPIC.
-            _ if crate::net::e1000::irq_line() == Some(irq) => crate::net::e1000::on_irq(),
+            _ if crate::net::backend_irq_line() == Some(irq) => crate::net::on_irq(),
             _ => {}
         }
         apic::eoi();
@@ -224,7 +239,7 @@ fn handle_irq(irq: u8) {
         IRQ_KEYBOARD => crate::keyboard::on_irq(),
 IRQ_MOUSE => crate::mouse::on_irq(),
         IRQ_COM1 => crate::serial::on_irq(),
-        _ if crate::net::e1000::irq_line() == Some(irq) => crate::net::e1000::on_irq(),
+        _ if crate::net::backend_irq_line() == Some(irq) => crate::net::on_irq(),
         _ => {}
     }
     pic::eoi(irq);

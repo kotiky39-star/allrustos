@@ -9,37 +9,13 @@
 #![no_std]
 #![no_main]
 
+use userland::net::{SocketAddrV4, UdpSocket};
 use userland::{Args, entry, println};
 
 entry!(main);
 
 /// Идентификатор DNS-запроса (ответ сверяется по нему).
 const QUERY_ID: u16 = 0x1234;
-
-/// Разбирает `a.b.c.d` строго: четыре десятичных октета 0..=255.
-fn parse_ipv4(text: &str) -> Option<[u8; 4]> {
-    let mut out = [0u8; 4];
-    let mut parts = text.split('.');
-    for slot in &mut out {
-        let part = parts.next()?;
-        if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        *slot = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(out)
-}
-
-/// Разбирает порт строго: десятичное число 1..=65535.
-fn parse_port(text: &str) -> Option<u16> {
-    if text.is_empty() || text.len() > 5 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match text.parse::<u16>() {
-        Ok(port) if port != 0 => Some(port),
-        _ => None,
-    }
-}
 
 /// Пропускает имя в DNS-сообщении (метки или указатель сжатия).
 fn skip_name(data: &[u8], mut i: usize) -> Option<usize> {
@@ -111,9 +87,11 @@ fn parse_answer(data: &[u8]) -> Option<[u8; 4]> {
 
 fn main(args: Args) -> i32 {
     // Необязательная цель: без аргументов — DNS QEMU (10.0.2.3:53).
+    // WP11.4.2: разбор адреса/порта и сокет — библиотечные (userland::net),
+    // гостевой вывод прежний.
     let server = match args.get(1) {
         None => [10, 0, 2, 3],
-        Some(text) => match parse_ipv4(text) {
+        Some(text) => match SocketAddrV4::parse_ip(text) {
             Some(ip) => ip,
             None => {
                 println!("usage: netdemo [ipv4 [port]]");
@@ -123,7 +101,7 @@ fn main(args: Args) -> i32 {
     };
     let server_port = match args.get(2) {
         None => 53,
-        Some(text) => match parse_port(text) {
+        Some(text) => match SocketAddrV4::parse_port(text) {
             Some(port) => port,
             None => {
                 println!("usage: netdemo [ipv4 [port]]");
@@ -136,17 +114,20 @@ fn main(args: Args) -> i32 {
         return 2;
     }
 
-    let fd = userland::socket_udp();
-    if fd < 0 {
-        println!("netdemo: socket failed: {}", userland::error_text(fd));
-        return 1;
-    }
-    let fd = fd as u64;
-    let port = userland::bind(fd, 0);
-    if port < 0 {
-        println!("netdemo: bind failed: {}", userland::error_text(port));
-        return 1;
-    }
+    let socket = match UdpSocket::new() {
+        Ok(socket) => socket,
+        Err(e) => {
+            println!("netdemo: socket failed: {}", e);
+            return 1;
+        }
+    };
+    let port = match socket.bind(0) {
+        Ok(port) => port,
+        Err(e) => {
+            println!("netdemo: bind failed: {}", e);
+            return 1;
+        }
+    };
     println!("netdemo: UDP socket bound to port {}", port);
 
     // Минимальный DNS-запрос: A? example.com.
@@ -159,50 +140,45 @@ fn main(args: Args) -> i32 {
     query[25..27].copy_from_slice(&1u16.to_be_bytes()); // A
     query[27..29].copy_from_slice(&1u16.to_be_bytes()); // IN
 
-    let dns = u64::from(server[0])
-        | (u64::from(server[1]) << 8)
-        | (u64::from(server[2]) << 16)
-        | (u64::from(server[3]) << 24)
-        | (u64::from(server_port) << 32);
-    let sent = userland::sendto(fd, &query, dns);
-    if sent < 0 {
-        println!("netdemo: sendto failed: {}", userland::error_text(sent));
+    let dns = SocketAddrV4::new(server, server_port);
+    if let Err(e) = socket.send_to(&query, dns) {
+        println!("netdemo: sendto failed: {}", e);
         return 1;
     }
 
     let mut buf = [0u8; 512];
-    let mut src = 0u64;
     // WP7.5: ждём ответ не опросом, а poll (сон до готовности сокета).
-    let ready = userland::poll_fd(fd, abi::sys::poll::POLLIN, 2000);
-    if ready < 0 {
-        println!("netdemo: poll failed: {}", userland::error_text(ready));
-        return 1;
-    }
-    println!("netdemo: poll ->{} readable", ready & i64::from(abi::sys::poll::POLLIN));
-    if ready & i64::from(abi::sys::poll::POLLIN) == 0 {
-        println!("netdemo: no UDP reply within 2000 ms");
-        userland::close(fd);
-        return 1;
-    }
-    let n = userland::recvfrom(fd, &mut buf, &mut src);
-    if n <= 0 {
-        println!("netdemo: no UDP reply: {}", userland::error_text(n));
-        return 1;
-    }
-    let src_ip = [src as u8, (src >> 8) as u8, (src >> 16) as u8, (src >> 24) as u8];
-    let src_port = (src >> 32) as u16;
+    let readable = match socket.poll_readable(2000) {
+        Ok(readable) => readable,
+        Err(e) => {
+            println!("netdemo: poll failed: {}", e);
+            return 1;
+        }
+    };
     println!(
-        "netdemo: UDP reply {} bytes from {}.{}.{}.{}:{}",
-        n, src_ip[0], src_ip[1], src_ip[2], src_ip[3], src_port
+        "netdemo: poll ->{} readable",
+        if readable { abi::sys::poll::POLLIN } else { 0 }
     );
-    userland::close(fd);
+    if !readable {
+        println!("netdemo: no UDP reply within 2000 ms");
+        return 1;
+    }
+    let (n, src) = match socket.recv_from(&mut buf) {
+        Ok(pair) => pair,
+        Err(e) => {
+            println!("netdemo: no UDP reply: {}", e);
+            return 1;
+        }
+    };
+    println!("netdemo: UDP reply {} bytes from {}", n, src);
+    drop(socket);
     // Ответ должен прийти именно от запрошенного сервера и быть валидным
     // DNS-ответом на наш вопрос, а не любой датаграммой.
-    if src_ip != server || src_port != server_port {
+    if src != dns {
         println!("netdemo: reply from unexpected source");
         return 1;
     }
-    match parse_answer(&buf[..n as usize]) {
+    match parse_answer(&buf[..n]) {
         Some(ip) => {
             println!("netdemo: DNS A example.com -> {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
             0

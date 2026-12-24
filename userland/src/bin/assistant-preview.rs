@@ -6,7 +6,7 @@
 #[path = "../assistant_preview.rs"]
 mod preview;
 
-use abi::sys::{EV_CLOSED, EV_KEY, EV_RESIZED, open_flags::O_RDONLY};
+use abi::sys::{EV_CLOSED, EV_KEY, EV_RESIZED};
 use core::fmt::{self, Write as _};
 use preview::{Body, DESTINATION, MARGIN, MAX_TEXT, Refusal, TEXT_TOP, Viewport};
 use userland::{Args, entry, println};
@@ -46,16 +46,12 @@ impl Banner {
 }
 
 fn local_body(path: &str) -> Result<Body, Refusal> {
-    let fd = userland::open(path, O_RDONLY);
-    if fd < 0 {
-        return Err(Refusal::File);
-    }
+    // WP11.4.2: io::File вместо ручных open/read/close; метки Refusal прежние.
+    let mut file = userland::io::File::open(path, userland::open_flags::O_RDONLY)
+        .map_err(|_| Refusal::File)?;
     let mut bytes = [0u8; MAX_TEXT];
-    let input = preview::load(&mut bytes, |out| {
-        usize::try_from(userland::read(fd as u64, out)).map_err(|_| Refusal::File)
-    });
-    let closed = userland::close(fd as u64);
-    if closed != 0 {
+    let input = preview::load(&mut bytes, |out| file.read(out).map_err(|_| Refusal::File));
+    if file.close().is_err() {
         return Err(Refusal::File);
     }
     preview::prepare(input?)

@@ -5,7 +5,7 @@
 #[path = "../boot_health.rs"]
 mod health;
 
-use abi::sys::{EV_CLOSED, EV_RESIZED, open_flags::O_RDONLY};
+use abi::sys::{EV_CLOSED, EV_RESIZED};
 use health::{DEFAULT_TIMEOUT, Failure, Probe, Update};
 use userland::{Args, entry, println};
 
@@ -17,19 +17,13 @@ const WIDTH: u32 = 416;
 const HEIGHT: u32 = 226;
 
 fn read_root() -> Result<(), Failure> {
-    let fd = userland::open("/readme.txt", O_RDONLY);
-    if fd < 0 {
-        return Err(Failure::RootOpen);
-    }
-    let compared = health::verify_root(|buf| {
-        usize::try_from(userland::read(fd as u64, buf)).map_err(|_| Failure::RootIo)
-    });
-    let closed = userland::close(fd as u64);
+    // WP11.4.2: io::File вместо ручных open/read/close; метки Failure прежние.
+    let mut file = userland::io::File::open("/readme.txt", userland::open_flags::O_RDONLY)
+        .map_err(|_| Failure::RootOpen)?;
+    let compared = health::verify_root(|buf| file.read(buf).map_err(|_| Failure::RootIo));
+    let closed = file.close();
     compared?;
-    if closed != 0 {
-        return Err(Failure::RootIo);
-    }
-    Ok(())
+    closed.map_err(|_| Failure::RootIo)
 }
 
 fn draw(win: u64, mouse_observed: bool) -> Result<(), Failure> {
@@ -145,7 +139,7 @@ fn run(milliseconds: u64) -> Result<(), Failure> {
 fn main(args: Args) -> i32 {
     let milliseconds = match args.count() {
         1 => Some(DEFAULT_TIMEOUT),
-        3 if args.get(1) == Some("--timeout-ms") => args.get(2).and_then(health::timeout),
+        3 if args.get(1) == Some("--timeout-ms") => args.value_after("--timeout-ms").and_then(health::timeout),
         _ => None,
     };
     let Some(milliseconds) = milliseconds else {

@@ -8,6 +8,15 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
+pub(crate) mod create_new;
+#[cfg(feature = "wp163-gpt-metadata")]
+mod gpt_metadata;
+mod root_volume;
+#[cfg(feature = "wp163-root-observation")]
+mod root_observation;
+
+pub use root_volume::CloseError as ShutdownError;
+use root_volume::{AccessError, Registry, RootVolume};
 
 use alloc::format;
 use alloc::string::String;
@@ -58,6 +67,14 @@ impl BlockDevice for Disk {
             Disk::Nvme(d) => d.read_sectors(lba, buf),
         }
     }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> FatResult<()> {
+        match self {
+            Disk::Ata(d) => d.write_sectors(lba, buf),
+            Disk::Ahci(d) => d.write_sectors(lba, buf),
+            Disk::Virtio(d) => d.write_sectors(lba, buf),
+            Disk::Nvme(d) => d.write_sectors(lba, buf),
+        }
+    }
     fn timestamp(&self) -> FatTimestamp {
         match self {
             Disk::Ata(d) => d.timestamp(),
@@ -92,10 +109,36 @@ impl Disk {
     }
 }
 
+#[cfg(feature = "wp163-root-observation")]
+impl Disk {
+    fn root_endpoint(self) -> root_observation::Endpoint {
+        use root_observation::Endpoint;
+        match self {
+            Disk::Ata(d) => Endpoint::Ata(d.legacy_target()),
+            Disk::Ahci(d) => {
+                let (abar, port) = d.selected_endpoint();
+                Endpoint::Ahci(abar, port)
+            }
+            Disk::Virtio(d) => Endpoint::Virtio(d.selected_io_base()),
+            Disk::Nvme(d) => {
+                let (bar, nsid) = d.selected_endpoint();
+                Endpoint::Nvme(bar, nsid)
+            }
+        }
+    }
+}
+
 /// Смонтированный том.
 pub type Volume = FatFs<Disk>;
 
-static VOLUME: Mutex<Option<Volume>> = Mutex::new("vfs", None);
+static VOLUME: Mutex<RootVolume<Disk>> = Mutex::new("vfs", RootVolume::NotMounted);
+
+impl Registry<Disk> for Mutex<RootVolume<Disk>> {
+    fn locked<R>(&self, f: impl FnOnce(&mut RootVolume<Disk>) -> R) -> R {
+        let mut guard = self.lock();
+        f(&mut guard)
+    }
+}
 /// WP3.3: копия дескриптора диска для записи дампа при панике — без замка тома.
 static RAW_DISK: Once<Disk> = Once::new();
 // Published once after the ordinary root mount succeeds. Reading it never
@@ -158,9 +201,18 @@ pub fn init() -> Result<(String, String), &'static str> {
     };
     RAW_DISK.call_once(|| disk);
     #[cfg(not(feature = "volume-inventory"))]
-    let mut fs = FatFs::mount(disk).map_err(|e| e.as_str())?;
+    let mut fs = FatFs::mount(disk).map_err(|e| {
+        #[cfg(feature = "wp163-gpt-metadata")]
+        let e = gpt_metadata::preserve_mount_error(disk, e);
+        e.as_str()
+    })?;
     #[cfg(feature = "volume-inventory")]
-    let (mut fs, inventory) = FatFs::mount_with_inventory(disk, disk.reported_lbas()).map_err(|e| e.as_str())?;
+    let (mut fs, inventory) =
+        FatFs::mount_with_inventory(disk, disk.reported_lbas()).map_err(|e| {
+            #[cfg(feature = "wp163-gpt-metadata")]
+            let e = gpt_metadata::preserve_mount_error(disk, e);
+            e.as_str()
+        })?;
     // WP6.7: том, закрытый не чисто (паника, сброс питания), проверяем до работы.
     if fs.is_dirty().map_err(|e| e.as_str())? {
         crate::log_warn!("volume dirty: checking FAT");
@@ -179,9 +231,19 @@ pub fn init() -> Result<(String, String), &'static str> {
         u64::from(stats.free_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
         u64::from(stats.total_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
     );
-    *VOLUME.lock() = Some(fs);
+    let installed = VOLUME.lock().install(fs);
+    installed.map_err(|_uninstalled| "root volume already set")?;
+    #[cfg(feature = "wp163-root-observation")]
+    let root_endpoint = disk.root_endpoint();
     #[cfg(feature = "volume-inventory")]
-    VOLUMES_TEXT.call_once(|| inventory.report(&label));
+    VOLUMES_TEXT.call_once(|| {
+        let text = inventory.report(&label);
+        // Same copied Disk that mounted the VOLUME, not the pre-mount
+        // RAW_DISK witness. No other disk/partition is opened or read.
+        #[cfg(feature = "wp163-root-observation")]
+        let text = root_observation::append(text, root_endpoint, &inventory);
+        text
+    });
     Ok((label, text))
 }
 
@@ -219,13 +281,33 @@ pub fn disk_bench(total: usize) -> Result<(u64, u64), i64> {
     })
 }
 
+/// WP9.8a: создаёт/пересоздаёт файл резерва заданного размера без записи
+/// данных (кластеры выделены, содержимое не определено — см. fat preallocate).
+pub fn reserve_file(cwd: &str, path: &str, size: u32) -> Result<(), i64> {
+    let abs = resolve(cwd, path);
+    with_volume(|fs| {
+        let mut entry = fs.open_or_create(&abs, true).map_err(errno_of)?;
+        fs.preallocate(&mut entry, size).map_err(errno_of)
+    })
+}
+
+/// WP9.8a: выбрасывает кэш данных тома для диапазона секторов, переписанных
+/// напрямую мимо ФС (резерв дампа при init).
+pub fn invalidate_disk_range(lba: u64, sectors: usize) -> Result<(), i64> {
+    with_volume(|fs| {
+        fs.invalidate_data_range(lba, sectors);
+        Ok(())
+    })
+}
+
 /// Выполняет `f` над томом.
 pub fn with_volume<R>(f: impl FnOnce(&mut Volume) -> Result<R, i64>) -> Result<R, i64> {
     let mut guard = VOLUME.lock();
-    match guard.as_mut() {
-        Some(fs) => f(fs),
-        None => Err(errno::EIO),
-    }
+    let fs = guard.ordinary().map_err(|e| match e {
+        AccessError::NotMounted => errno::EIO,
+        AccessError::Unavailable => errno::EBUSY,
+    })?;
+    f(fs)
 }
 
 /// Абсолютный нормализованный путь из `cwd` и относительного `path`.
@@ -267,6 +349,7 @@ pub enum Pseudo {
     Zero,
     Meminfo,
     Tasks,
+    Kaslr,
     #[cfg(feature = "volume-inventory")]
     Volumes,
 }
@@ -279,6 +362,7 @@ impl Pseudo {
             Pseudo::Zero => "zero",
             Pseudo::Meminfo => "meminfo",
             Pseudo::Tasks => "tasks",
+            Pseudo::Kaslr => "kaslr",
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => "volumes",
         }
@@ -290,6 +374,7 @@ impl Pseudo {
         match self {
             Pseudo::Meminfo => Some(proc_meminfo()),
             Pseudo::Tasks => Some(proc_tasks()),
+            Pseudo::Kaslr => Some(crate::kaslr::proc_text()),
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => Some(String::from(proc_volumes())),
             Pseudo::Null | Pseudo::Zero => None,
@@ -317,6 +402,7 @@ fn pseudo_of(abs: &str) -> Option<Pseudo> {
         "/dev/zero" => Pseudo::Zero,
         "/proc/meminfo" => Pseudo::Meminfo,
         "/proc/tasks" => Pseudo::Tasks,
+        "/proc/kaslr" => Pseudo::Kaslr,
         _ => return None,
     })
 }
@@ -538,7 +624,7 @@ pub fn read(of: &mut OpenFile, buf: &mut [u8]) -> Result<usize, i64> {
                 buf[..n].copy_from_slice(&content[start..start + n]);
                 n
             }
-            Pseudo::Meminfo | Pseudo::Tasks => {
+            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr => {
                 let content = p.content().unwrap_or_default();
                 let start = (of.pos as usize).min(content.len());
                 let data = &content.as_bytes()[start..];
@@ -571,7 +657,7 @@ pub fn write(of: &mut OpenFile, data: &[u8]) -> Result<usize, i64> {
         // WP6.5: /dev/null и /dev/zero поглощают запись; /proc только читается.
         return match p {
             Pseudo::Null | Pseudo::Zero => Ok(data.len()),
-            Pseudo::Meminfo | Pseudo::Tasks => Err(errno::EPERM),
+            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr => Err(errno::EPERM),
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => Err(errno::EPERM),
         };
@@ -631,6 +717,7 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
         return Ok(alloc::vec![
             pseudo_entry("meminfo", false, Pseudo::Meminfo.size()),
             pseudo_entry("tasks", false, Pseudo::Tasks.size()),
+            pseudo_entry("kaslr", false, Pseudo::Kaslr.size()),
             #[cfg(feature = "volume-inventory")]
             pseudo_entry("volumes", false, Pseudo::Volumes.size()),
         ]);
@@ -679,7 +766,7 @@ pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
             // /dev/null пуст, а /dev/zero бесконечен: его читают порциями через read.
             Pseudo::Null => Ok(Vec::new()),
             Pseudo::Zero => Err(errno::EINVAL),
-            Pseudo::Meminfo | Pseudo::Tasks => Ok(p.content().unwrap_or_default().into_bytes()),
+            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr => Ok(p.content().unwrap_or_default().into_bytes()),
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => Ok(proc_volumes().as_bytes().to_vec()),
         };
@@ -728,10 +815,9 @@ pub fn fsck() -> Result<(u32, u32), i64> {
     with_volume(|fs| fs.fsck().map_err(errno_of))
 }
 
-/// WP6.7: закрытие тома перед выключением — сброс кэша и метка «закрыт чисто».
-pub fn shutdown() -> Result<(), i64> {
-    with_volume(|fs| {
-        fs.sync().map_err(errno_of)?;
-        fs.set_clean(true).map_err(errno_of)
-    })
+/// Отсоединяет смонтированный FAT от обычного ввода-вывода и
+/// подтверждает оба барьера. Неуспех оставляет том в карантине;
+/// повтор этой же команды запускает сохранённый close, но не открывает том.
+pub fn shutdown() -> Result<(), ShutdownError> {
+    root_volume::close_root(&VOLUME, mapped::has_live_file_pages)
 }

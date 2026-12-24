@@ -14,14 +14,9 @@ fn emit_if_matching(line: &[u8], pattern: &[u8]) -> Result<bool, ()> {
     if !pattern.is_empty() && !text.windows(pattern.len()).any(|s| s == pattern) {
         return Ok(false);
     }
-    let mut bytes = line;
-    while !bytes.is_empty() {
-        let n = userland::write(1, bytes);
-        if n <= 0 {
-            eprintln!("grep: error writing stdout");
-            return Err(());
-        }
-        bytes = &bytes[n as usize..];
+    if userland::io::write_all_fd(abi::sys::STDOUT, line).is_err() {
+        eprintln!("grep: error writing stdout");
+        return Err(());
     }
     Ok(true)
 }
@@ -35,11 +30,13 @@ fn main(args: Args) -> i32 {
     let mut buffer = [0; 1024];
     let mut found = false;
     loop {
-        let n = userland::read(0, &mut buffer);
-        if n < 0 {
-            eprintln!("grep: {}", userland::error_text(n));
-            return 2;
-        }
+        let n = match userland::io::read_fd(abi::sys::STDIN, &mut buffer) {
+            Ok(n) => n,
+            Err(error) => {
+                eprintln!("grep: {}", error);
+                return 2;
+            }
+        };
         if n == 0 {
             if !line.is_empty() {
                 match emit_if_matching(&line, pattern.as_bytes()) {
@@ -49,7 +46,7 @@ fn main(args: Args) -> i32 {
             }
             return i32::from(!found);
         }
-        for chunk in buffer[..n as usize].split_inclusive(|&b| b == b'\n') {
+        for chunk in buffer[..n].split_inclusive(|&b| b == b'\n') {
             if line.try_reserve(chunk.len()).is_err() {
                 eprintln!("grep: out of memory");
                 return 2;

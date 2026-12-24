@@ -18,8 +18,8 @@ fn main(args: Args) -> i32 {
     }
     let mut x: u64 = 1;
     for second in 1..=seconds {
-        let deadline = userland::uptime_ms() + 1000;
-        while userland::uptime_ms() < deadline {
+        let deadline = userland::time::Deadline::after_ms(1000);
+        while !deadline.expired() {
             for _ in 0..200_000 {
                 x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             }

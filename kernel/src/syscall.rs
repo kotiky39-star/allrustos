@@ -5,7 +5,6 @@
 //! страниц текущего процесса (диапазон, бит USER, для записи — WRITABLE)
 //! до обращения; ядро не доверяет ни одному адресу пользователя.
 
-use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
@@ -25,10 +24,11 @@ use crate::vfs::{self, Handle};
 use crate::window;
 use crate::{time, tty};
 
+mod new_file;
+
 /// Порция копирования между ядром и пользователем.
 const CHUNK: usize = 4096;
-/// Предел длины пути.
-const MAX_PATH: usize = 1024;
+mod user_files;
 
 type SysResult = Result<u64, i64>;
 
@@ -85,7 +85,7 @@ fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {
 
 /// Строка UTF-8 из памяти пользователя (указатель + длина).
 fn user_string(ptr: u64, len: u64) -> Result<String, i64> {
-    if len as usize > MAX_PATH {
+    if len as usize > MAX_PATH_BYTES {
         return Err(errno::ENAMETOOLONG);
     }
     let bytes = copy_from_user(ptr, len as usize)?;
@@ -112,6 +112,30 @@ fn current_cwd() -> String {
     scheduler::with_current(|t| t.cwd.clone())
 }
 
+/// WP10.6.1: setuid — только root; смена необратима (ruid/euid нет).
+fn sys_setuid(uid: u64) -> SysResult {
+    let uid = u32::try_from(uid).map_err(|_| errno::EINVAL)?;
+    scheduler::with_current(|t| {
+        if t.uid != 0 {
+            return Err(errno::EPERM);
+        }
+        t.uid = uid;
+        Ok(0)
+    })
+}
+
+/// WP10.6.1: setgid — только root (проверяется uid, не gid).
+fn sys_setgid(gid: u64) -> SysResult {
+    let gid = u32::try_from(gid).map_err(|_| errno::EINVAL)?;
+    scheduler::with_current(|t| {
+        if t.uid != 0 {
+            return Err(errno::EPERM);
+        }
+        t.gid = gid;
+        Ok(0)
+    })
+}
+
 /// Точка входа из `trap_dispatch` (вектор 0x80).
 pub fn dispatch(frame: &mut TrapFrame) {
     percpu::current().syscalls.fetch_add(1, Ordering::Relaxed);
@@ -131,11 +155,18 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_FORK => process::fork(frame).map(u64::from),
         SYS_GETPID => Ok(u64::from(scheduler::current_pid())),
         SYS_GETPPID => Ok(u64::from(scheduler::with_current(|t| t.parent))),
+        SYS_GETUID => Ok(u64::from(scheduler::with_current(|t| t.uid))),
+        SYS_GETGID => Ok(u64::from(scheduler::with_current(|t| t.gid))),
+        SYS_SETUID => sys_setuid(a1),
+        SYS_SETGID => sys_setgid(a1),
         SYS_SLEEP => {
-            time::sleep_ms(a1.min(86_400_000));
-            if scheduler::current_killed() { Err(errno::EINTR) } else { Ok(0) }
+            match time::sleep_native(a1.min(86_400_000)) {
+                scheduler::SleepOutcome::Elapsed => Ok(0),
+                scheduler::SleepOutcome::Interrupted => Err(errno::EINTR),
+            }
         }
         SYS_WAIT => sys_wait(a1 as i64, a2),
+        SYS_WAITPID => sys_waitpid(a1 as i64, a2, a3),
         SYS_UPTIME => Ok(time::uptime_ms()),
         SYS_EXEC => sys_exec(frame, a1, a2, a3, a4),
         SYS_UNLINK => user_string(a1, a2).and_then(|p| vfs::unlink(&current_cwd(), &p)).map(|_| 0),
@@ -175,6 +206,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_MPROTECT => sys_mprotect(a1, a2, a3),
         SYS_LOAD_SO => sys_load_so(a1, a2),
         SYS_DLSYM => sys_dlsym(a1, a2, a3),
+        SYS_SO_NEXT_INIT => Ok(scheduler::with_current(|t| crate::ld::next_init(&mut t.libs))),
+        SYS_UNLOAD_SO => sys_unload_so(a1),
+        SYS_SO_NEXT_FINI => Ok(scheduler::with_current(|t| crate::ld::next_fini(&mut t.libs))),
+        SYS_SO_FINISH_UNLOAD => sys_finish_unload(),
         SYS_PIPE => sys_pipe(a1),
         SYS_DUP2 => sys_dup2(a1, a2),
         SYS_NOTIFY => sys_notify(a1, a2),
@@ -191,6 +226,7 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_SEND => sys_send(a1, a2, a3),
         SYS_RECV => sys_recv(a1, a2, a3),
         SYS_GETENV => sys_getenv(a1, a2, a3, a4),
+        SYS_CREATE_NEW_FILE => new_file::create(a1, a2, a3, a4),
         SYS_ALARM => scheduler::replace_current_alarm(a1),
         _ => Err(errno::ENOSYS),
     };
@@ -390,6 +426,26 @@ fn sys_wait(pid: i64, status_ptr: u64) -> SysResult {
     Ok(u64::from(child))
 }
 
+fn sys_waitpid(pid: i64, status_ptr: u64, options: u64) -> SysResult {
+    if options & !abi::sys::wait::KNOWN != 0 {
+        return Err(errno::EINVAL);
+    }
+    if status_ptr != 0 {
+        check_user(status_ptr, 4, true)?;
+    }
+    let filter = if pid < 0 { None } else { Some(pid as Pid) };
+    match process::waitpid(filter, options)? {
+        Some((child, status)) => {
+            if status_ptr != 0 {
+                copy_to_user(status_ptr, &status.to_le_bytes())?;
+            }
+            Ok(u64::from(child))
+        }
+        // WNOHANG без события: 0, статус не трогаем.
+        None => Ok(0),
+    }
+}
+
 fn sys_exec(frame: &mut TrapFrame, path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
     let args = if args_len > 0 { user_string(args_ptr, args_len)? } else { String::new() };
@@ -488,35 +544,32 @@ fn sys_window_resize(id: u64, size: u64) -> SysResult {
     Ok(0)
 }
 
+/// WP10.6.2: буфер обмена принадлежит uid вызывающего (см. clipboard.rs).
 fn sys_clipboard_set(ptr: u64, len: u64) -> SysResult {
+    let uid = scheduler::with_current(|t| t.uid);
     let len = (len as usize).min(crate::clipboard::MAX_CLIPBOARD);
-    if len == 0 { crate::clipboard::set(&[]); return Ok(0); }
+    if len == 0 { crate::clipboard::set(uid, &[]); return Ok(0); }
     let data = copy_from_user(ptr, len)?;
-    crate::clipboard::set(&data);
+    crate::clipboard::set(uid, &data);
     Ok(0)
 }
 fn sys_clipboard_get(ptr: u64, len: u64) -> SysResult {
+    let uid = scheduler::with_current(|t| t.uid);
     let len = (len as usize).min(crate::clipboard::MAX_CLIPBOARD);
     check_user(ptr, len as u64, true)?;
     let mut buf = vec![0u8; len];
-    let n = crate::clipboard::get(&mut buf);
+    let n = crate::clipboard::get(uid, &mut buf);
     if n > 0 { copy_to_user(ptr, &buf[..n])?; }
     Ok(n as u64)
 }
 fn sys_readdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
     let entries = vfs::list(&current_cwd(), &path)?;
-    let cap = (buf_len as usize).min(64 * 1024);
+    let cap = ((buf_len & !READDIR_COMPLETE) as usize).min(READDIR_MAX);
     check_user(buf_ptr, cap as u64, true)?;
     let mut out = vec![0u8; cap];
-    let mut n = 0usize;
-    for e in entries {
-        let line = format!("{}\t{}\t{}\n", if e.is_dir() { 'D' } else { 'F' }, e.size, e.name);
-        let b = line.as_bytes();
-        if n + b.len() > cap { break; }
-        out[n..n + b.len()].copy_from_slice(b);
-        n += b.len();
-    }
+    let entries = entries.iter().map(|e| (e.is_dir(), e.size, e.name.as_str()));
+    let n = user_files::listing(entries, &mut out, buf_len & READDIR_COMPLETE != 0)?;
     if n > 0 { copy_to_user(buf_ptr, &out[..n])?; }
     Ok(n as u64)
 }
@@ -524,21 +577,21 @@ fn sys_spawn(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> SysR
     let path = user_string(path_ptr, path_len)?;
     let len = args_len & !SPAWN_ONE_ARG;
     let args = if len > 0 { user_string(args_ptr, len)? } else { String::new() };
-    let abs = vfs::resolve(&current_cwd(), &path);
-    let mut argv = vec![process::program_name(&abs)];
-    if args_len & SPAWN_ONE_ARG != 0 {
-        // Строки argv на стеке завершаются NUL, укороченный путь недопустим.
-        if args.contains('\0') {
-            return Err(errno::EINVAL);
-        }
-        argv.push(args);
-    } else {
-        argv.extend(args.split_whitespace().map(String::from));
-    }
     let cwd = current_cwd();
+    let abs = vfs::resolve(&cwd, &path);
+    let argv = user_files::arguments(process::program_name(&abs), args, args_len & SPAWN_ONE_ARG != 0)?;
     process::spawn(&abs, &argv, &cwd).map(u64::from)
 }
+/// WP10.6.2: настройки здесь — системные, а не личные: чувствительность
+/// мыши и палитра темы глобальны для всей машины (персонального хранилища
+/// настроек нет), поэтому запись — только root, иначе `-EPERM`. Чтение
+/// (`sys_settings_get`) открыто: GUI любого uid рисуется текущей темой.
+/// Следствие для WP10.6.6: settings-приложение не-root сессии тему не
+/// сменит, пока не появятся личные настройки или root-помощник.
 fn sys_settings_set(key: u64, value: u64) -> SysResult {
+    if scheduler::with_current(|t| t.uid) != 0 {
+        return Err(errno::EPERM);
+    }
     match key {
         0 => { crate::mouse::set_sensitivity(value as u32); Ok(0) }
         1 => { crate::mouse::set_wheel_gain(value as u32); Ok(0) }
@@ -1019,8 +1072,28 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
         user_pages(addr & !(page - 1), aligned_len)?;
     }
     let hint = if user_pages(addr & !(page - 1), aligned_len).is_ok() { addr } else { 0 };
+    // WP10.2: без явной подсказки адрес случаен в окне mmap
+    // (abi::aslr::MMAP_WINDOW, не пересекается с PIE/.so/стеком): коллизия
+    // с VMA — повтор, после 32 попыток поиск свободного места по окну,
+    // нет места — ENOMEM. Явная подсказка и MAP_FIXED не рандомизируются:
+    // адрес выбрал вызывающий (семантика подсказки прежняя).
     let virt = scheduler::with_current(|t| {
-        if fixed { Some(addr & !(page - 1)) } else { t.vmas.find_free(aligned_len, hint) }
+        if fixed {
+            Some(addr & !(page - 1))
+        } else if hint != 0 {
+            t.vmas.find_free(aligned_len, hint, 0x0000_7FFF_FFFF_F000)
+        } else {
+            let window = abi::aslr::MMAP_WINDOW;
+            let mut placed = None;
+            for _ in 0..32 {
+                let Some(base) = crate::aslr::pick_base(window, aligned_len) else { break };
+                if !t.vmas.overlaps(base, base + aligned_len) {
+                    placed = Some(base);
+                    break;
+                }
+            }
+            placed.or_else(|| t.vmas.find_free(aligned_len, window.0, window.1))
+        }
     })
     .ok_or(errno::ENOMEM)?;
     // Нельзя изменять таблицы, когда ими владеет ещё один поток.
@@ -1185,33 +1258,204 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
 
 // ─── WP2.3: динамическая загрузка .so ────────────────────────────────────────
 
+/// WP11.1.1: пределы пакета зависимостей одного `load_so`.
+const MAX_SO_BATCH: usize = 32;
+const MAX_SO_DEPTH: usize = 16;
+
 /// `load_so(path) -> base`: загружает разделяемый объект в текущий процесс.
 /// Повторная загрузка того же пути возвращает ту же базу (как dlopen).
+/// WP11.1.1: DT_NEEDED разрешаются рекурсивно поиском в `/lib`, зависимости
+/// компонуются раньше зависимых; отсутствующая зависимость — её -errno
+/// (обычно ENOENT), цикл — -ELOOP, частичной загрузки не остаётся.
+/// Конструкторы не вызываются ядром: их забирает обёртка через
+/// `SYS_SO_NEXT_INIT` (см. ld.rs).
 fn sys_load_so(path_ptr: u64, path_len: u64) -> SysResult {
     let path = user_string(path_ptr, path_len)?;
     let abs = vfs::resolve(&current_cwd(), &path);
-    if let Some(base) = scheduler::with_current(|t| t.libs.iter().find(|l| l.path == abs).map(|l| l.base)) {
+    // WP11.1.4: во время каскада выгрузки загрузка запрещена (рекурсия
+    // из fini — честный EBUSY, очередь fini не портится).
+    if scheduler::with_current(|t| crate::ld::unloading(&t.libs)) {
+        return Err(errno::EBUSY);
+    }
+    let loaded: Vec<String> = scheduler::with_current(|t| t.libs.iter().map(|l| l.path.clone()).collect());
+    // WP11.1.4: повторная загрузка — та же база и ещё одна явная ссылка
+    // (dlopen-семантика: unload_so нужен на каждую успешную load_so).
+    if let Some(base) = scheduler::with_current(|t| {
+        t.libs.iter_mut().find(|l| l.path == abs).map(|l| {
+            l.explicit_refs = l.explicit_refs.saturating_add(1);
+            l.base
+        })
+    }) {
         return Ok(base);
     }
     // Диск читаем ДО замка планировщика: with_current держит SCHED с IF=0.
-    let data = vfs::read_all("/", &abs)?;
-    let (base, start, end, pages, relocs, relro) = scheduler::with_current(|t| {
+    // Пакет собирается в порядке «зависимости раньше зависимых».
+    let mut batch: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut stack: Vec<String> = Vec::new();
+    collect_so(&abs, &loaded, &mut batch, &mut stack, 0)?;
+    // WP11.1.3: пакет и блок TLS текущего потока — атомарно: новые модули
+    // расширяют блок с сохранением значений старых, FS переключается на
+    // новый TP здесь же, под замком планировщика (иначе переключение
+    // задач сохранило бы старую аппаратную базу поверх новой).
+    let summaries = scheduler::with_current(|t| {
+        // Разделяем заимствования полей задачи до эксклюзивного пространства.
+        let tls_state = t.tls_state.clone();
+        let old_block = t.tls_block;
         let space = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).ok_or(errno::EINVAL)?;
-        let lib = crate::ld::load_shared_object(&data, space, &mut t.vmas, &abs)?;
-        let summary = (lib.base, lib.start, lib.end, lib.pages, lib.relocs, lib.relro_pages);
-        t.libs.push(lib);
-        Ok::<_, i64>(summary)
+        let mut tls = tls_state.lock();
+        let (summaries, block) = crate::ld::load_batch_install_tls(
+            &batch,
+            &mut t.libs,
+            space,
+            &mut t.vmas,
+            &mut tls,
+            old_block,
+        )?;
+        drop(tls);
+        if block != old_block {
+            t.tls_block = block;
+            if let Some(block) = block {
+                t.fs_base = block.tp;
+                cpu::write_fs_base(block.tp);
+            }
+        }
+        Ok::<_, i64>(summaries)
     })?;
-    crate::println!(
-        "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s)",
-        abs,
-        start,
-        end,
-        pages,
-        relocs,
-        relro
-    );
-    Ok(base)
+    for lib in &summaries {
+        if lib.needed.is_empty() {
+            crate::println!(
+                "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s)",
+                lib.path,
+                lib.start,
+                lib.end,
+                lib.pages,
+                lib.relocs,
+                lib.relro_pages
+            );
+        } else {
+            crate::println!(
+                "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s); needs {}",
+                lib.path,
+                lib.start,
+                lib.end,
+                lib.pages,
+                lib.relocs,
+                lib.relro_pages,
+                lib.needed.join(", ")
+            );
+        }
+    }
+    // WP11.1.4: запрошенная библиотека получает явную ссылку; зависимости
+    // пакета явных ссылок не получают — их держит DT_NEEDED зависимых.
+    scheduler::with_current(|t| {
+        t.libs.iter_mut().find(|l| l.path == abs).map(|l| {
+            l.explicit_refs = l.explicit_refs.saturating_add(1);
+            l.base
+        })
+    })
+    .ok_or(errno::EINVAL)
+}
+
+/// WP11.1.4: `unload_so(base) -> 0 | 1` — dlclose-эквивалент (семантика —
+/// `abi::sys::SYS_UNLOAD_SO`, каскад — `ld::begin_unload`). `base = 0` —
+/// fini всех библиотек перед выходом (обёртка `exit`). Адресное
+/// пространство обязано быть эксклюзивным: при живых потоках clone
+/// другой поток мог бы исполнять код или трогать TLS выгружаемой
+/// библиотеки — честный `EBUSY`, как эксклюзивность `load_so`.
+fn sys_unload_so(base: u64) -> SysResult {
+    scheduler::with_current(|t| {
+        if t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).is_none() {
+            return Err(errno::EBUSY);
+        }
+        let started = if base == 0 {
+            crate::ld::begin_exit_finis(&mut t.libs)?
+        } else {
+            crate::ld::begin_unload(&mut t.libs, base)?
+        };
+        Ok(u64::from(started))
+    })
+}
+
+/// WP11.1.4: `so_finish_unload() -> 0` — завершение каскада после
+/// дренирования fini обёрткой: страницы/VMA/TLS-модули освобождаются,
+/// блок TLS текущего потока переставляется под замком планировщика
+/// (как при `load_so`), записи библиотек удаляются.
+fn sys_finish_unload() -> SysResult {
+    let removed = scheduler::with_current(|t| {
+        let tls_state = t.tls_state.clone();
+        let old_block = t.tls_block;
+        let space = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).ok_or(errno::EBUSY)?;
+        let mut tls = tls_state.lock();
+        let (removed, block) =
+            crate::ld::finish_unload(&mut t.libs, space, &mut t.vmas, &mut tls, old_block)?;
+        drop(tls);
+        if block != old_block {
+            t.tls_block = block;
+            if let Some(block) = block {
+                t.fs_base = block.tp;
+                cpu::write_fs_base(block.tp);
+            }
+        }
+        Ok::<_, i64>(removed)
+    })?;
+    for lib in &removed {
+        crate::println!("ld: unloaded {} at {:#x}-{:#x}", lib.path, lib.start, lib.end);
+    }
+    Ok(0)
+}
+
+/// WP11.1.1: рекурсивно читает библиотеку и её DT_NEEDED из `/lib` в пакет
+/// (post-order). Уже загруженные и уже собранные пропускаются (ромб — одна
+/// копия); путь, встреченный в текущем стеке DFS, — цикл (-ELOOP).
+fn collect_so(
+    path: &str,
+    loaded: &[String],
+    batch: &mut Vec<(String, Vec<u8>)>,
+    stack: &mut Vec<String>,
+    depth: usize,
+) -> Result<(), i64> {
+    if loaded.iter().any(|p| p == path) || batch.iter().any(|(p, _)| p == path) {
+        return Ok(());
+    }
+    if stack.iter().any(|p| p == path) {
+        crate::println!("ld: dependency cycle at {}", path);
+        return Err(errno::ELOOP);
+    }
+    if depth > MAX_SO_DEPTH {
+        return Err(errno::ELOOP);
+    }
+    if batch.len() >= MAX_SO_BATCH {
+        return Err(errno::ENOMEM);
+    }
+    let data = vfs::read_all("/", path)?;
+    let needed = crate::ld::needed_libraries(&data)?;
+    stack.push(String::from(path));
+    let mut result = Ok(());
+    for name in &needed {
+        // Зависимость ищется только в /lib по простому имени: путь из
+        // DT_NEEDED не должен уводить загрузчик в другой каталог.
+        if name.contains('/') || name == "." || name == ".." {
+            result = Err(errno::ENOEXEC);
+            break;
+        }
+        // Уже загруженная библиотека с тем же именем файла удовлетворяет
+        // зависимость, даже если её открыли по другому пути.
+        if loaded.iter().any(|p| p.rsplit('/').next() == Some(name.as_str())) {
+            continue;
+        }
+        let dep = alloc::format!("/lib/{}", name);
+        if let Err(e) = collect_so(&dep, loaded, batch, stack, depth + 1) {
+            if e == errno::ENOENT {
+                crate::println!("ld: {}: missing dependency {}", path, name);
+            }
+            result = Err(e);
+            break;
+        }
+    }
+    stack.pop();
+    result?;
+    batch.push((String::from(path), data));
+    Ok(())
 }
 
 /// `dlsym(base, name) -> addr`: адрес экспорта; base = 0 — поиск во всех библиотеках.
@@ -1222,7 +1466,9 @@ fn sys_dlsym(handle: u64, name_ptr: u64, name_len: u64) -> SysResult {
         if handle != 0 && !t.libs.iter().any(|l| l.base == handle) {
             return Err(errno::EINVAL);
         }
-        crate::ld::dlsym(&t.libs, space, handle, &name).ok_or(errno::ESRCH)
+        // WP11.1.3: TLS-экспорт — адрес в блоке вызывающего потока.
+        let tp = if t.fs_base != 0 { Some(t.fs_base) } else { None };
+        crate::ld::dlsym(&t.libs, space, handle, &name, tp).ok_or(errno::ESRCH)
     })
 }
 
@@ -1262,6 +1508,8 @@ fn sys_pipe(out: u64) -> SysResult {
 
 /// `dup2(oldfd, newfd)`: копия дескриптора под заданным номером.
 fn sys_dup2(old: u64, new: u64) -> SysResult {
+    #[cfg(feature = "wp116-statusd-restart")]
+    if scheduler::statusd_restricted() { return Err(errno::EPERM); }
     if new as usize >= vfs::MAX_FDS {
         return Err(errno::EBADF);
     }

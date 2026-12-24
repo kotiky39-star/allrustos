@@ -12,13 +12,35 @@ test = false
 bench = false
 
 [features]
+# WP9.4: учёт памяти модулей включён в обычной сборке; наблюдатель — opt-in.
+default = ["wp94-module-heap"]
+wp94-module-heap = []
+wp94-heap-witness = ["wp94-module-heap"]
 # Qualification only, normal builds retain 32-slot admission.
 wp86-scale = []
 volume-inventory = []
+# WP16.3 (PARTIAL, без WP16.2 пакета и установщика): только наблюдение.
+# Диагностическое наблюдение EFI-источника загрузки, не разрешение записи;
+# требует той же фичи у uefi-stub (Makefile пробрасывает её из KERNEL_FEATURES).
+wp163-boot-origin = []
+wp163-root-observation = ["volume-inventory"]
+# Observe GPT metadata on the already selected 512-byte NVMe only after NotFat.
+wp163-gpt-metadata = []
+# Локальный планировщик дедлайнов включается явно до независимой приёмки SMP.
+wp87-exact = []
+wp87-witness = ["wp87-exact"]
+wp87-rollback = ["wp87-witness"]
+# Отдельные образы отрицательного контроля; обычная матрица их не использует.
+wp87-edge-wide = ["wp87-witness"]
+wp87-edge-late = ["wp87-witness"]
+# Qualification only: the production kernel renderer remains the fallback.
+wp116-boot-elf-pair = []
+wp116-statusd-restart = ["wp116-boot-elf-pair", "dep:qah-status-v1"]
 
 [dependencies]
 abi = { path = "../abi" }
 fat = { path = "../fat" }
+qah-status-v1 = { path = "../userland/services/status-v1", optional = true }
 
 [lints]
 workspace = true

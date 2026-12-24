@@ -17,7 +17,7 @@ use format::*;
 fn fixture(build_id: u64, address: u64) -> DumpHeader {
     let boot = rtc::DateTime { year: 2026, month: 12, day: 17, hour: 10, minute: 0, second: 0 };
     let mut header = DumpHeader {
-        magic: MAGIC, version: VERSION, size: HEADER_SIZE as u32, seq: 1, kind: KIND_PANIC,
+        magic: MAGIC, version: 2, size: HEADER_SIZE as u32, seq: 1, kind: KIND_PANIC,
         cpu: 0, pid: 1, vector: 0, frames: 2, error_code: 0, uptime_ms: 5000,
         boot_rtc: boot.pack(), crash_rtc: rtc::DateTime { second: 5, ..boot }.pack(), build_id,
         regs_valid: 0, halted: 1, halt_targets: 1, msg_len: 12, loc_len: 0,
@@ -25,6 +25,10 @@ fn fixture(build_id: u64, address: u64) -> DumpHeader {
         code_off: HEADER_SIZE as u32, log_off: HEADER_SIZE as u32, checksum: 0,
         regs: [0; 20], cr: [0; 4], backtrace: [0; MAX_FRAMES], stack_addr: 0,
         code_addr: address.wrapping_sub(CODE_BEFORE), msg: [0; 256], loc: [0; 128],
+        mem_flags: 0, region_count: 0, regions_off: 0, regions_len: 0,
+        mem_data_off: 0, mem_data_len: 0, index_off: 0, index_len: 0,
+        chunk_count: 0, zero_pages: 0, ram_total: 0, ram_saved: 0,
+        first_unsaved: u64::MAX, stream_checksum: 0, reserved: 0,
     };
     header.msg[..12].copy_from_slice(b"host fixture");
     header.regs[16] = address;
@@ -39,7 +43,7 @@ fn no_lookup(data: &[u8], current: u64) -> String {
 
 #[test]
 fn legacy_and_unknown() {
-    let mut data = [0; DUMP_SIZE];
+    let mut data = vec![0u8; 65536];
     assert!(header_of(&data).unwrap().is_none());
     for (version, saved, current) in [(1, 7, 7), (2, 0, 7), (2, 7, 0), (2, 0, 0), (2, 7, 8)] {
         let mut header = fixture(saved, 0x1234);
@@ -55,7 +59,7 @@ fn legacy_and_unknown() {
 
 #[test]
 fn corrupt_header() {
-    let mut data = [0; DUMP_SIZE];
+    let mut data = vec![0u8; 65536];
     let mut header = fixture(7, 42);
     encode(&mut data, header);
     for length in [0, 8, 112, 896, 1023] {
@@ -71,9 +75,150 @@ fn corrupt_header() {
     header.log_off = u32::MAX;
     encode(&mut data, header);
     assert!(no_lookup(&data, 7).contains("invalid section"));
-    header.version = 3;
+    header.version = 4;
     encode(&mut data, header);
     assert!(no_lookup(&data, 7).contains("unsupported version"));
+}
+
+
+/// Собирает валидный v3-дамп: регион 0x100000..0x104000 (4 страницы):
+/// магия+RLE, нулевая, raw-паттерн, нулевая. truncated=true добавляет
+/// флаг и first_unsaved на третьей странице (её чанк при этом не пишем).
+#[cfg(test)]
+fn fixture_v3(truncated: bool) -> Vec<u8> {
+    let mut page0 = [0u8; CHUNK_PAGE as usize];
+    page0[..15].copy_from_slice(b"QAH-WP98-MARKER");
+    page0[2048..2063].copy_from_slice(b"QAH-WP98-MARKER");
+    let mut page2 = [0u8; CHUNK_PAGE as usize];
+    for (i, b) in page2.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    let pages: [(u32, &[u8; CHUNK_PAGE as usize]); 2] = [(0x100, &page0), (0x102, &page2)];
+    let stored = if truncated { 1 } else { 2 };
+
+    let mut header = fixture(7, 0x1234);
+    header.version = VERSION;
+    header.regions_off = HEADER_SIZE as u32;
+    header.region_count = 1;
+    header.regions_len = REGION_BYTES as u32;
+    header.mem_data_off = header.regions_off + header.regions_len;
+    header.ram_total = 4 * CHUNK_PAGE;
+    header.zero_pages = 2;
+    if truncated {
+        header.mem_flags = FLAG_TRUNCATED;
+        header.first_unsaved = 0x102000;
+        header.ram_saved = 2 * CHUNK_PAGE;
+    } else {
+        header.ram_saved = 4 * CHUNK_PAGE;
+    }
+
+    let mut data = vec![0u8; HEADER_SIZE];
+    let mut region = [0u8; REGION_BYTES];
+    MemRegion { start: 0x100000, len: 4 * CHUNK_PAGE, ty: 7, pad: 0 }.encode(&mut region);
+    data.extend_from_slice(&region);
+    let mut index = Vec::new();
+    for (page_no, page) in &pages[..stored] {
+        let mut encoded = [0u8; CHUNK_PAGE as usize];
+        let (kind, len) = encode_chunk(page, &mut encoded);
+        let mut fnv = Fnv::new();
+        fnv.update(&encoded[..len]);
+        index.push(ChunkEntry {
+            page: *page_no,
+            off: (data.len() - header.mem_data_off as usize) as u32,
+            len: len as u16,
+            kind,
+            pad: 0,
+            fnv: fnv.get(),
+        });
+        data.extend_from_slice(&encoded[..len]);
+    }
+    header.mem_data_len = (data.len() - header.mem_data_off as usize) as u32;
+    header.index_off = data.len() as u32;
+    header.chunk_count = stored as u32;
+    for entry in &index {
+        let mut bytes = [0u8; CHUNK_ENTRY_BYTES];
+        entry.encode(&mut bytes);
+        data.extend_from_slice(&bytes);
+    }
+    header.index_len = (data.len() - header.index_off as usize) as u32;
+    header.size = data.len() as u32;
+    let mut stream = Fnv::new();
+    stream.update(&data[HEADER_SIZE..]);
+    header.stream_checksum = stream.get();
+    header.checksum = header_checksum(&header);
+    // SAFETY: заголовок помещается в первые HEADER_SIZE байт.
+    unsafe { core::ptr::write_unaligned(data.as_mut_ptr() as *mut DumpHeader, header) };
+    data
+}
+
+#[test]
+fn v3_mem_image() {
+    let data = fixture_v3(false);
+    let h = header_of(&data).unwrap().unwrap();
+    assert_eq!((h.version, h.chunk_count, h.zero_pages), (3, 2, 2));
+    // Префикс (только заголовок) тоже валиден: dumpcat/init не читают весь резерв.
+    assert!(header_of(&data[..HEADER_SIZE]).unwrap().is_some());
+    let text = render(&data, 7, |_| None, &[""; 32]).unwrap().join("\n");
+    assert!(text.contains("WARNING: crash dump contains raw RAM"));
+    assert!(text.contains("mem: 1 regions, 2 chunks (2 zero pages skipped)"));
+    assert!(text.contains("build-id: 0000000000000007 (match)"));
+    // Магия страницы кучи, нулевая страница, raw-страница, переход через границу.
+    assert_eq!(&mem_read(&data, 0x100000, 15).unwrap(), b"QAH-WP98-MARKER");
+    assert_eq!(&mem_read(&data, 0x100800, 15).unwrap(), b"QAH-WP98-MARKER");
+    assert!(mem_read(&data, 0x101000, 256).unwrap().iter().all(|b| *b == 0));
+    let raw = mem_read(&data, 0x102000, 512).unwrap();
+    assert!(raw.iter().enumerate().all(|(i, b)| *b == (i % 251) as u8));
+    assert_eq!(mem_read(&data, 0x100ff0, 32).unwrap().len(), 32);
+    // Вне регионов — честная ошибка.
+    assert!(mem_read(&data, 0x40000000, 16).unwrap_err().contains("not in a saved RAM region"));
+}
+
+#[test]
+fn v3_truncated_and_corrupt() {
+    let data = fixture_v3(true);
+    let text = render(&data, 7, |_| None, &[""; 32]).unwrap().join("\n");
+    assert!(text.contains("TRUNCATED at phys 0x102000"));
+    assert_eq!(&mem_read(&data, 0x100000, 15).unwrap(), b"QAH-WP98-MARKER");
+    assert!(mem_read(&data, 0x102000, 16).unwrap_err().contains("was not saved"));
+    // Порча данных чанка ловится stream checksum на полном образе.
+    let mut bad = fixture_v3(false);
+    let at = bad.len() - CHUNK_ENTRY_BYTES - 1;
+    bad[at] ^= 1;
+    assert!(matches!(header_of(&bad), Err(e) if e.contains("stream checksum MISMATCH")));
+    // Порча заголовка ловится checksum заголовка даже на префиксе.
+    let mut bad = fixture_v3(false);
+    bad[40] ^= 1;
+    assert!(matches!(header_of(&bad[..HEADER_SIZE]), Err(e) if e.contains("checksum MISMATCH")));
+}
+
+#[test]
+fn chunk_codec_roundtrip() {
+    let mut cases: Vec<[u8; CHUNK_PAGE as usize]> = vec![[0; CHUNK_PAGE as usize], [0xAB; CHUNK_PAGE as usize]];
+    let mut pattern = [0u8; CHUNK_PAGE as usize];
+    for (i, b) in pattern.iter_mut().enumerate() {
+        *b = (i * 37 % 256) as u8;
+    }
+    cases.push(pattern);
+    let mut sparse = [0u8; CHUNK_PAGE as usize];
+    sparse[0] = 1;
+    sparse[4095] = 2;
+    cases.push(sparse);
+    for page in &cases {
+        let mut encoded = [0u8; CHUNK_PAGE as usize];
+        let (kind, len) = encode_chunk(page, &mut encoded);
+        let mut decoded = [0xFFu8; CHUNK_PAGE as usize];
+        decode_chunk(kind, &encoded[..len], &mut decoded).unwrap();
+        assert_eq!(&decoded, page);
+        assert_eq!(page_is_zero(page), page.iter().all(|b| *b == 0));
+    }
+    // Нулевая и однотонная страницы сжимаются в десятки байт.
+    let mut encoded = [0u8; CHUNK_PAGE as usize];
+    assert!(encode_chunk(&[0; CHUNK_PAGE as usize], &mut encoded).1 <= 64);
+    assert!(encode_chunk(&[0xAB; CHUNK_PAGE as usize], &mut encoded).1 <= 64);
+    // Битый RLE не декодируется молча.
+    let mut out = [0u8; CHUNK_PAGE as usize];
+    assert!(decode_chunk(CHUNK_RLE, &[200, 1], &mut out).is_err());
+    assert!(decode_chunk(CHUNK_RAW, &[1, 2, 3], &mut out).is_err());
 }
 
 #[test]
@@ -117,7 +262,7 @@ fn main() {
     assert_ne!(current, 0);
     let address = args.next();
     if let Some(hex) = &address {
-        let mut data = [0; DUMP_SIZE];
+        let mut data = vec![0u8; 65536];
         encode(&mut data, fixture(current, u64::from_str_radix(hex, 16).unwrap()));
         std::fs::write(&dump, data).unwrap();
     }

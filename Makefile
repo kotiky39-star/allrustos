@@ -18,12 +18,33 @@ CARGO ?= cargo
 IMG := build/disk.img
 IMG_SIZE_MB ?= 64
 FAT ?= 32
+# WP16.1: воспроизводимый образ. FAT-метки времени в mkimage берутся из
+# SOURCE_DATE_EPOCH (по умолчанию 315532800 = 1980-01-01 UTC, эпоха FAT),
+# серийный номер тома фиксирован (-i), а mkfs.fat --invariant убирает
+# остальные зависящие от времени/случайности значения, если dosfstools
+# его поддерживает (>= 4.2). Две чистые `make image` на одних входах
+# обязаны давать одинаковый sha256.
+SOURCE_DATE_EPOCH ?= 315532800
+export SOURCE_DATE_EPOCH
+MKFS_FAT_INVARIANT := $(shell mkfs.fat --help 2>&1 | grep -q -- --invariant && echo --invariant)
 # Opt-in boot inventory; never mounts or probes another volume.
 VOLUME_INVENTORY ?= 0
 ifeq ($(VOLUME_INVENTORY),1)
 VOLUME_FEATURE := volume-inventory
 VOLUME_SMOKE := --volume-inventory
 endif
+# WP16.3 (PARTIAL): opt-in наблюдение GPT/слотов, без установщика.
+# KERNEL_FEATURES=wp163-boot-origin также собирает uefi-stub с той же фичей;
+# wp163-root-observation тянет volume-inventory через Cargo и добавляет
+# проверку QAHROOT в smoketest; wp163-gpt-metadata — только serial QAHGPTMETA.
+WP163_COMMA := ,
+WP163_FEATURES := $(subst $(WP163_COMMA), ,$(KERNEL_FEATURES))
+WP163_BOOT_ORIGIN := $(filter wp163-boot-origin,$(WP163_FEATURES))
+WP163_ROOT_OBSERVATION := $(filter wp163-root-observation,$(WP163_FEATURES))
+ifneq ($(WP163_ROOT_OBSERVATION),)
+VOLUME_SMOKE += --wp163-root-observation
+endif
+WP163_MODE := $(strip $(WP163_FEATURES))
 MEM ?= 256M
 SMP ?= 2
 KVM ?= 0
@@ -32,14 +53,22 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv stdlibtest uidtest permtest
+WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
+WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
+ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
+USER_PROGRAMS += pmsleep
+endif
 USER_ELFS := $(addprefix $(USER_DIR)/,$(USER_PROGRAMS))
 MKIMAGE := target/$(HOST)/release/mkimage
 DISK_FILES := $(shell find disk -type f 2>/dev/null | sed 's/ /\\ /g')
 BUILD_STD := -Zjson-target-spec -Z build-std=core,alloc,compiler_builtins -Z build-std-features=compiler-builtins-mem
 # WP9.1: 5-байтовый NOP на входе каждой функции ядра (и build-std) — любой вход
 # заменяется одной инструкцией `jmp rel32`; цель ищется по имени через kallsyms.
-KERNEL_RUSTFLAGS := -Zpatchable-function-entry=5
+# WP10.5: канарейка стека в ядре и в build-std (core/alloc/compiler_builtins
+# получают те же RUSTFLAGS, поэтому partial-mitigations предупреждения нет);
+# __stack_chk_guard/__stack_chk_fail определены в kernel/src/stack_protector.rs.
+KERNEL_RUSTFLAGS := -Zpatchable-function-entry=5 -Zstack-protector=strong
 
 # Прошивка: единый образ OVMF для -bios или пара CODE/VARS для pflash.
 OVMF ?= $(firstword $(wildcard /usr/share/edk2/x64/OVMF.4m.fd /usr/share/edk2-ovmf/x64/OVMF.fd \
@@ -57,7 +86,9 @@ endif
 
 QEMU ?= qemu-system-x86_64
 # WP10.1: SMEP и SMAP в TCG включаются явно (KVM=1 переопределяет -cpu host).
-QEMU_BASE := -machine pc -m $(MEM) -smp $(SMP) -cpu qemu64,+smep,+smap $(FIRMWARE) \
+# WP10.5: +rdrand — источник канарейки стека в TCG (на железе без него ядро
+# честно падает в tsc-mix и пишет это в журнал).
+QEMU_BASE := -machine pc -m $(MEM) -smp $(SMP) -cpu qemu64,+smep,+smap,+rdrand $(FIRMWARE) \
 	-device ich9-ahci,id=ahci \
 	-drive file=$(IMG),format=raw,if=none,id=sata0 \
 	-device ide-hd,bus=ahci.0,drive=sata0 \
@@ -89,19 +120,52 @@ endef
 # PLT) и компоновка rust-lld из тулчейна (-shared, SysV-хэш для DT_HASH,
 # RELRO + немедленное связывание).
 SO_DIR := build/so
-SO_NAMES := libdemo
+# WP11.1.1: liba/libb — цепочка DT_NEEDED с конструкторами; libneedmissing и
+# пара libcyca/libcycb — негативные стенды (нет зависимости / цикл).
+# WP11.1.2: libgnu — только DT_GNU_HASH (без SysV DT_HASH), libgnubad — её
+# копия с битой корзиной .gnu.hash (tools/gnu_hash_break.py).
+# WP11.1.3: libtls — PT_TLS initial-exec, libtlsuser — global-dynamic с
+# DT_NEEDED libtls; libtlsbad1/libtlsbad2 — копии libtls с битым PT_TLS
+# (tools/tls_break.py: filesz > memsz и align не степень двойки).
+SO_NAMES := libdemo liba libb libneedmissing libcyca libcycb libgnu libgnubad \
+	libtls libtlsuser libtlsbad1 libtlsbad2 libfinia libfinib
 SO_LIBS := $(addprefix $(SO_DIR)/,$(addsuffix .so,$(SO_NAMES)))
+# Стабы только для линковки стендов: soname задаёт DT_NEEDED, в образ не идут.
+SO_STUB_DIR := build/so-stub
 RUST_LLD := $(LLVM_BIN)/rust-lld
 # WP4.2: -D warnings — как [workspace.lints] у крейтов cargo.
 SO_RUSTC := rustc --edition 2024 --target x86_64-unknown-none --crate-type lib --emit=obj \
 	-C opt-level=2 -C relocation-model=pic -C panic=abort -Z plt=yes -D warnings
+# WP10.5: модули .ko — с канарейкой ядра: __stack_chk_guard/__stack_chk_fail
+# остаются неопределёнными символами и разрешаются загрузчиком (lkm.rs) в
+# адреса ядра. Пользовательская libdemo.so канарейку НЕ получает: её
+# загрузчик не разрешает символы основного образа (см. карточку WP10.5).
+# allow-partial: precompiled core для x86_64-unknown-none без канарейки.
+MOD_RUSTC := $(SO_RUSTC) -Z stack-protector=strong -Z allow-partial-mitigations=stack-protector
 SO_LINK := $(RUST_LLD) -flavor gnu -shared --hash-style=sysv -z relro -z now
+# WP11.1.2: стенд только с GNU hash — DT_HASH в файле нет вообще.
+SO_LINK_GNU := $(RUST_LLD) -flavor gnu -shared --hash-style=gnu -z relro -z now
+# WP11.2.1: PIE-программа без зависимостей (ET_DYN, -pie) для /bin:
+# тот же PIC-объект, что у .so, компоновка rust-lld -pie. piebad.elf —
+# её копия с битым DT_RELA (tools/pie_break.py), негатив exec -> ENOEXEC.
+# WP11.2.2: piedep — PIE с DT_NEEDED libb+liba и PT_INTERP /lib/ld-qah.so;
+# piemissing/piecycle — негативы exec (нет зависимости / цикл);
+# piecopy — static-модель, R_X86_64_COPY на данные libb.
+PIE_DIR := build/pie
+PIE_ELFS := $(PIE_DIR)/pietest.elf $(PIE_DIR)/piebad.elf $(PIE_DIR)/piedep.elf \
+	$(PIE_DIR)/piemissing.elf $(PIE_DIR)/piecycle.elf $(PIE_DIR)/piecopy.elf \
+	$(PIE_DIR)/pietls.elf
+PIE_LINK := $(RUST_LLD) -flavor gnu -pie --hash-style=sysv -z relro -z now -e _start
 
 # WP3.1: модули ядра (.ko) — тот же PIC ET_DYN, но под требования ядра:
 # x86_64-unknown-none уже soft-float и без red zone; frame pointer нужен для
 # бэктрейсов ядра. Модуль с SSE/AVX-регистрами отвергается при сборке.
 MOD_DIR := build/modules
-MOD_NAMES := hello badimport lpfix
+MOD_NAMES := hello badimport lpfix lpsleep lpbad lpunknown lpstale wp94_leakcheck wp94_initfail wp95_base wp95_user wp95_failuser wp95_heapdep
+# WP9.4: наблюдатель кучи — opt-in (KERNEL_FEATURES=wp94-heap-witness);
+# штамп режима заставляет пересобрать образ при переключении.
+WP94_WITNESS := $(filter wp94-heap-witness,$(KERNEL_FEATURES))
+WP94_MODE := $(if $(WP94_WITNESS),witness,heap)
 MOD_KOS := $(addprefix $(MOD_DIR)/,$(addsuffix .ko,$(MOD_NAMES)))
 
 .PHONY: all build cargo kernel stub user tools image run run-nographic debug gdb test unit backup addr2line \
@@ -119,11 +183,27 @@ kernel:
 		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE)),--features "$(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE))")
 	$(call check_soft_float,$(KERNEL_ELF))
 
+# Only this opt-in feature stages the byte-pinned payloads before kernel build.
+WP116_COMMA := ,
+ifneq ($(filter wp116-boot-elf-pair wp116-statusd-restart,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
+kernel: wp116-boot-elf-inputs
+endif
+
+.PHONY: wp116-boot-elf-inputs
+wp116-boot-elf-inputs:
+	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin init
+	$(CARGO) build --locked -p userland --release --target x86_64-unknown-none --bin statusd --features wp116-statusd-protocol
+	@mkdir -p build/wp116-boot-elf-pair
+	cp $(USER_DIR)/init build/wp116-boot-elf-pair/init.elf.tmp
+	cp $(USER_DIR)/statusd build/wp116-boot-elf-pair/statusd.elf.tmp
+	mv build/wp116-boot-elf-pair/init.elf.tmp build/wp116-boot-elf-pair/init.elf
+	mv build/wp116-boot-elf-pair/statusd.elf.tmp build/wp116-boot-elf-pair/statusd.elf
+
 stub:
-	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
+	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi $(if $(WP163_BOOT_ORIGIN),--features wp163-boot-origin)
 
 user:
-	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins
+	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins $(if $(WP87_EDGE_WIDE),--features wp87-edge-wide)
 
 tools:
 	$(CARGO) build -p mkimage --release --target $(HOST)
@@ -135,10 +215,160 @@ $(SO_DIR)/%.so: userland/so/%.rs
 	$(SO_RUSTC) --crate-name $* $< -o $(SO_DIR)/$*.o
 	$(SO_LINK) -soname $*.so -o $@ $(SO_DIR)/$*.o
 
+# WP11.1.1: liba получает DT_INIT (-init) в дополнение к .init_array;
+# libb линкуется с liba.so — rust-lld записывает DT_NEEDED liba.so.
+$(SO_DIR)/liba.so: userland/so/liba.rs
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name liba $< -o $(SO_DIR)/liba.o
+	$(SO_LINK) -init liba_dt_init -soname liba.so -o $@ $(SO_DIR)/liba.o
+
+$(SO_DIR)/libb.so: userland/so/libb.rs $(SO_DIR)/liba.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libb $< -o $(SO_DIR)/libb.o
+	$(SO_LINK) -soname libb.so -o $@ $(SO_DIR)/libb.o $(SO_DIR)/liba.so
+
+# WP11.1.1: негативные стенды. libneedmissing зависит от libmissing.so,
+# которой нет в образе; libcycb линкуется со стабом libcyca, а настоящая
+# libcyca — с libcycb: в образе взаимная зависимость (цикл).
+$(SO_STUB_DIR)/%.so: userland/so/stub.rs
+	@mkdir -p $(SO_STUB_DIR)
+	$(SO_RUSTC) --crate-name stub $< -o $(SO_STUB_DIR)/stub.o
+	$(SO_LINK) -soname $*.so -o $@ $(SO_STUB_DIR)/stub.o
+
+$(SO_DIR)/libneedmissing.so: userland/so/libneedmissing.rs $(SO_STUB_DIR)/libmissing.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libneedmissing $< -o $(SO_DIR)/libneedmissing.o
+	$(SO_LINK) -soname libneedmissing.so -o $@ $(SO_DIR)/libneedmissing.o $(SO_STUB_DIR)/libmissing.so
+
+$(SO_DIR)/libcycb.so: userland/so/libcycb.rs $(SO_STUB_DIR)/libcyca.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libcycb $< -o $(SO_DIR)/libcycb.o
+	$(SO_LINK) -soname libcycb.so -o $@ $(SO_DIR)/libcycb.o $(SO_STUB_DIR)/libcyca.so
+
+$(SO_DIR)/libcyca.so: userland/so/libcyca.rs $(SO_DIR)/libcycb.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libcyca $< -o $(SO_DIR)/libcyca.o
+	$(SO_LINK) -soname libcyca.so -o $@ $(SO_DIR)/libcyca.o $(SO_DIR)/libcycb.so
+
+# WP11.1.2: libgnu линкуется только с --hash-style=gnu; libgnubad — та же
+# библиотека с заведомо битой корзиной .gnu.hash (негатив: ENOEXEC).
+$(SO_DIR)/libgnu.so: userland/so/libgnu.rs
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libgnu $< -o $(SO_DIR)/libgnu.o
+	$(SO_LINK_GNU) -soname libgnu.so -o $@ $(SO_DIR)/libgnu.o
+
+$(SO_DIR)/libgnubad.so: $(SO_DIR)/libgnu.so tools/gnu_hash_break.py
+	@mkdir -p $(SO_DIR)
+	cp $(SO_DIR)/libgnu.so $@.tmp
+	python3 tools/gnu_hash_break.py $@.tmp
+	mv $@.tmp $@
+
+# WP11.1.3: libtls собирается в модели initial-exec (TPOFF64 в GOT);
+# libtlsuser — модель по умолчанию global-dynamic (__tls_get_addr,
+# DTPMOD/DTPOFF), линкуется с libtls.so (DT_NEEDED + чужой TLS-символ).
+$(SO_DIR)/libtls.so: userland/so/libtls.rs
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) -Z tls-model=initial-exec --crate-name libtls $< -o $(SO_DIR)/libtls.o
+	$(SO_LINK) -soname libtls.so -o $@ $(SO_DIR)/libtls.o
+
+$(SO_DIR)/libtlsuser.so: userland/so/libtlsuser.rs $(SO_DIR)/libtls.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libtlsuser $< -o $(SO_DIR)/libtlsuser.o
+	$(SO_LINK) -soname libtlsuser.so -o $@ $(SO_DIR)/libtlsuser.o $(SO_DIR)/libtls.so
+
+# WP11.1.4: libfinia/libfinib — цепочка DT_NEEDED с финализаторами обоих
+# видов (DT_FINI через -fini + .fini_array); libfinib линкуется с libfinia.
+$(SO_DIR)/libfinia.so: userland/so/libfinia.rs
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libfinia $< -o $(SO_DIR)/libfinia.o
+	$(SO_LINK) -fini libfinia_dt_fini -soname libfinia.so -o $@ $(SO_DIR)/libfinia.o
+
+$(SO_DIR)/libfinib.so: userland/so/libfinib.rs $(SO_DIR)/libfinia.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libfinib $< -o $(SO_DIR)/libfinib.o
+	$(SO_LINK) -fini libfinib_dt_fini -soname libfinib.so -o $@ $(SO_DIR)/libfinib.o $(SO_DIR)/libfinia.so
+
+# WP11.1.3 негативы: битый PT_TLS — ENOEXEC при load_so, не паника.
+$(SO_DIR)/libtlsbad1.so: $(SO_DIR)/libtls.so tools/tls_break.py
+	@mkdir -p $(SO_DIR)
+	cp $(SO_DIR)/libtls.so $@.tmp
+	python3 tools/tls_break.py filesz $@.tmp
+	mv $@.tmp $@
+
+$(SO_DIR)/libtlsbad2.so: $(SO_DIR)/libtls.so tools/tls_break.py
+	@mkdir -p $(SO_DIR)
+	cp $(SO_DIR)/libtls.so $@.tmp
+	python3 tools/tls_break.py align $@.tmp
+	mv $@.tmp $@
+
+# WP11.2.1: pietest — PIE без DT_NEEDED; piebad — битый DT_RELA (ENOEXEC).
+$(PIE_DIR)/pietest.elf: userland/pie/pietest.rs
+	@mkdir -p $(PIE_DIR)
+	$(SO_RUSTC) --crate-name pietest $< -o $(PIE_DIR)/pietest.o
+	$(PIE_LINK) -o $@ $(PIE_DIR)/pietest.o
+
+$(PIE_DIR)/piebad.elf: $(PIE_DIR)/pietest.elf tools/pie_break.py
+	@mkdir -p $(PIE_DIR)
+	cp $(PIE_DIR)/pietest.elf $@.tmp
+	python3 tools/pie_break.py $@.tmp
+	mv $@.tmp $@
+
+# WP11.2.2: piedep линкуется с libb.so и liba.so (DT_NEEDED обеих),
+# PT_INTERP — /lib/ld-qah.so (компонует ядро), DT_INIT главного образа.
+$(PIE_DIR)/piedep.elf: userland/pie/piedep.rs $(SO_DIR)/libb.so $(SO_DIR)/liba.so
+	@mkdir -p $(PIE_DIR)
+	$(SO_RUSTC) --crate-name piedep $< -o $(PIE_DIR)/piedep.o
+	$(PIE_LINK) --dynamic-linker /lib/ld-qah.so -init piedep_dt_init -o $@ $(PIE_DIR)/piedep.o $(SO_DIR)/libb.so $(SO_DIR)/liba.so
+
+$(PIE_DIR)/piemissing.elf: userland/pie/piemissing.rs $(SO_STUB_DIR)/libmissing.so
+	@mkdir -p $(PIE_DIR)
+	$(SO_RUSTC) --crate-name piemissing $< -o $(PIE_DIR)/piemissing.o
+	$(PIE_LINK) --dynamic-linker /lib/ld-qah.so -o $@ $(PIE_DIR)/piemissing.o $(SO_STUB_DIR)/libmissing.so
+
+$(PIE_DIR)/piecycle.elf: userland/pie/piecycle.rs $(SO_DIR)/libcyca.so
+	@mkdir -p $(PIE_DIR)
+	$(SO_RUSTC) --crate-name piecycle $< -o $(PIE_DIR)/piecycle.o
+	$(PIE_LINK) --dynamic-linker /lib/ld-qah.so -o $@ $(PIE_DIR)/piecycle.o $(SO_DIR)/libcyca.so
+
+# WP11.2.2: piecopy — объект static-модели: доступ к LIBB_DATA даёт
+# R_X86_64_COPY, вызов libb_answer — JUMP_SLOT через PLT.
+# WP11.1.3: pietls — PIE с собственным PT_TLS (local-exec, модель по
+# умолчанию) и DT_NEEDED libtls.so (initial-exec зависимость).
+$(PIE_DIR)/pietls.elf: userland/pie/pietls.rs $(SO_DIR)/libtls.so
+	@mkdir -p $(PIE_DIR)
+	$(SO_RUSTC) --crate-name pietls $< -o $(PIE_DIR)/pietls.o
+	$(PIE_LINK) --dynamic-linker /lib/ld-qah.so -o $@ $(PIE_DIR)/pietls.o $(SO_DIR)/libtls.so
+
+$(PIE_DIR)/piecopy.elf: userland/pie/piecopy.rs $(SO_DIR)/libb.so
+	@mkdir -p $(PIE_DIR)
+	rustc --edition 2024 --target x86_64-unknown-none --crate-type lib --emit=obj \
+		-C opt-level=2 -C relocation-model=static -C panic=abort -Z plt=yes -D warnings \
+		--crate-name piecopy $< -o $(PIE_DIR)/piecopy.o
+	$(PIE_LINK) --dynamic-linker /lib/ld-qah.so -o $@ $(PIE_DIR)/piecopy.o $(SO_DIR)/libb.so
+
 $(MOD_DIR)/%.ko: kernel/modules/%.rs
 	@mkdir -p $(MOD_DIR)
-	$(SO_RUSTC) -C force-frame-pointers=yes --crate-name $* $< -o $(MOD_DIR)/$*.o
+	$(MOD_RUSTC) -C force-frame-pointers=yes --crate-name $* $< -o $(MOD_DIR)/$*.o
 	$(SO_LINK) -soname $*.ko -o $@ $(MOD_DIR)/$*.o
+
+# WP9.5: зависимые модули линкуются с базовым .ko как с разделяемой
+# библиотекой — rust-lld записывает DT_NEEDED <base>.ko (soname базового),
+# а импорт wp95_answer остаётся неопределённым до резолва ядром.
+# wp95_heapdep зависит от heap-модуля WP9.4: insmod обязан отказать (EPERM).
+$(MOD_DIR)/wp95_user.ko: kernel/modules/wp95_user.rs $(MOD_DIR)/wp95_base.ko
+	@mkdir -p $(MOD_DIR)
+	$(MOD_RUSTC) -C force-frame-pointers=yes --crate-name wp95_user $< -o $(MOD_DIR)/wp95_user.o
+	$(SO_LINK) -soname wp95_user.ko -o $@ $(MOD_DIR)/wp95_user.o $(MOD_DIR)/wp95_base.ko
+
+$(MOD_DIR)/wp95_failuser.ko: kernel/modules/wp95_failuser.rs $(MOD_DIR)/wp95_base.ko
+	@mkdir -p $(MOD_DIR)
+	$(MOD_RUSTC) -C force-frame-pointers=yes --crate-name wp95_failuser $< -o $(MOD_DIR)/wp95_failuser.o
+	$(SO_LINK) -soname wp95_failuser.ko -o $@ $(MOD_DIR)/wp95_failuser.o $(MOD_DIR)/wp95_base.ko
+
+$(MOD_DIR)/wp95_heapdep.ko: kernel/modules/wp95_heapdep.rs $(MOD_DIR)/wp94_leakcheck.ko
+	@mkdir -p $(MOD_DIR)
+	$(MOD_RUSTC) -C force-frame-pointers=yes --crate-name wp95_heapdep $< -o $(MOD_DIR)/wp95_heapdep.o
+	$(SO_LINK) -soname wp95_heapdep.ko -o $@ $(MOD_DIR)/wp95_heapdep.o $(MOD_DIR)/wp94_leakcheck.ko
 
 .PHONY: check-modules
 check-modules: $(MOD_KOS)
@@ -153,7 +383,17 @@ build/.volume-inventory-mode: volume-inventory-mode-check
 		printf '%s\n' "$(if $(VOLUME_FEATURE),on,off)" > $@.tmp && mv -- $@.tmp $@; \
 	fi
 
-$(IMG): build/.volume-inventory-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
+.PHONY: wp94-heap-mode-check
+build/.wp94-heap-mode: wp94-heap-mode-check
+	@mkdir -p build
+	@if [[ "$$(cat $@ 2>/dev/null)" != "$(WP94_MODE)" ]]; then printf '%s\n' "$(WP94_MODE)" > $@.tmp && mv -- $@.tmp $@; fi
+
+.PHONY: wp163-mode-check
+build/.wp163-mode: wp163-mode-check
+	@mkdir -p build
+	@if [[ "$$(cat $@ 2>/dev/null)" != "$(WP163_MODE)" ]]; then printf '%s\n' "$(WP163_MODE)" > $@.tmp && mv -- $@.tmp $@; fi
+
+$(IMG): build/.volume-inventory-mode build/.wp94-heap-mode build/.wp163-mode $(KERNEL_ELF) tools/kallsyms.py tools/check_kernel_relocs.py $(STUB_EFI) $(USER_ELFS) $(SO_LIBS) $(PIE_ELFS) $(MOD_KOS) $(MKIMAGE) $(DISK_FILES) | check-modules
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
@@ -161,13 +401,24 @@ $(IMG): build/.volume-inventory-mode $(KERNEL_ELF) tools/kallsyms.py $(STUB_EFI)
 	cp $(STUB_EFI) build/root/EFI/BOOT/BOOTX64.EFI
 	cp $(KERNEL_ELF) build/kernel.elf
 	python3 tools/kallsyms.py $(LLVM_BIN)/llvm-nm build/kernel.elf
+	# WP10.3.2: полнота релокаций перемещаемого образа — ни одного
+	# абсолютного указателя на образ вне слотов RELATIVE (kallsyms-таблица
+	# исключена до WP10.3.3).
+	python3 tools/check_kernel_relocs.py build/kernel.elf
 	cp build/kernel.elf build/root/kernel.elf
+	# WP9.7.1: обрезанный образ ядра — негативная фикстура kexec --check
+	head -c 4096 build/kernel.elf > build/root/kernel-trunc.elf
 	for p in $(USER_PROGRAMS); do cp $(USER_DIR)/$$p build/root/bin/$$p.elf; done
+	cp $(PIE_ELFS) build/root/bin/
 	cp $(SO_LIBS) build/root/lib/
 	cp $(MOD_KOS) build/root/lib/modules/
+	# WP9.2: штамп build-id этой сборки ядра в копии патч-модулей образа
+	# (исходные .ko остаются с заполнителем и не зависят от kernel.elf).
+	# lpstale намеренно НЕ штампуется: негативный модуль чужой сборки.
+	python3 tools/stamp_patch.py build/kernel.elf build/root/lib/modules/lpfix.ko build/root/lib/modules/lpbad.ko build/root/lib/modules/lpunknown.ko build/root/lib/modules/lpsleep.ko
 	cp -r disk/. build/root/
 	rm -f build/disk.img.tmp
-	mkfs.fat -F $(FAT) -n COSDISK -C build/disk.img.tmp $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
+	mkfs.fat -F $(FAT) -n COSDISK $(MKFS_FAT_INVARIANT) -i 51414831 -C build/disk.img.tmp $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/disk.img.tmp build/root
 	mv build/disk.img.tmp $(IMG)
 	@echo "Disk image ready: $(IMG) (FAT$(FAT), $(IMG_SIZE_MB) MiB)"
@@ -196,27 +447,56 @@ gdb:
 	gdb build/kernel.elf -ex "target remote localhost:1234" -ex "hbreak _start" -ex "continue"
 
 # WP4.3: хост-тесты abi (ELF, sysv_hash против таблицы rust-lld) и fat (mkfs.fat-образ).
-unit: $(SO_LIBS)
+unit: $(SO_LIBS) $(PIE_ELFS)
 	$(CARGO) test -p abi -p fat --target $(HOST)
 	@mkdir -p build
 	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
 	build/crashdump-test
 	rustc --edition=2024 --test -D warnings tools/scheduler_affinity_test.rs -o build/scheduler-affinity-test
 	build/scheduler-affinity-test
+	rustc --edition=2024 --test -D warnings tools/wp116_gui_reaper_test.rs -o build/wp116-gui-reaper-test
+	build/wp116-gui-reaper-test
+	python3 -B tools/test_wp116_gui_smoke.py
+	$(MAKE) --no-print-directory unit-wp116-status
 	rustc --edition=2024 --test -D warnings tools/wp86_lapic_test.rs -o build/wp86-lapic-test
 	build/wp86-lapic-test
-	rustc --edition=2024 --test tools/slot_preview_test.rs -o build/slot-preview-test
-	build/slot-preview-test
 	@mkdir -p build/boot-health-test
 	rustc --edition=2024 --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/boot-health-test/libabi.rlib
+	rustc --edition=2024 --crate-type=rlib --crate-name fat fat/src/lib.rs -o build/libfat.rlib
+	rustc --edition=2024 --test -D warnings tools/slot_preview_test.rs --extern abi=build/boot-health-test/libabi.rlib -o build/slot-preview-test
+	build/slot-preview-test
+	rustc --edition=2024 --test -D warnings tools/gpt_geometry_test.rs --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib -o build/gpt-geometry-test
+	build/gpt-geometry-test
+	rustc --edition=2024 --test -D warnings tools/wp163_gpt_metadata_test.rs --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib -o build/wp163-gpt-metadata-test
+	build/wp163-gpt-metadata-test
 	rustc --edition=2024 --test tools/boot_health_test.rs --extern abi=build/boot-health-test/libabi.rlib -o build/boot-health-test/suite
 	build/boot-health-test/suite
+	rustc --edition=2024 --test -D warnings tools/wp122_input_test.rs --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib -o build/wp122-input-test
+	build/wp122-input-test
 	rustc --edition=2024 --test tools/wp165_cert_test.rs -o build/wp165-cert-test
 	build/wp165-cert-test
 	python3 -B tools/wp166_preview_fixtures.py
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
 	build/wp166-preview-test
+	rustc --edition=2024 --test -D warnings tools/wp114_stdlib_test.rs -o build/wp114-stdlib-test
+	build/wp114-stdlib-test
 	python3 -B tools/test_demo.py
+	python3 -B tools/test_wp94_module_smoke.py
+	python3 -B tools/test_stamp_patch.py
+	python3 -B tools/test_gnu_hash_break.py
+	python3 -B tools/test_pie_break.py
+	python3 -B tools/test_tls_break.py
+	python3 -B tools/test_check_kernel_relocs.py
+
+.PHONY: unit-wp116-status
+unit-wp116-status:
+	@mkdir -p build/wp116-status-host
+	rustc --edition=2024 -D warnings --crate-type=rlib --crate-name abi abi/src/lib.rs -o build/wp116-status-host/libabi.rlib
+	rustc --edition=2024 -D warnings --crate-type=rlib --crate-name qah_status_v1 userland/services/status-v1/status_v1.rs -o build/wp116-status-host/libqah_status_v1.rlib
+	rustc --edition=2024 --test -D warnings --extern qah_status_v1=build/wp116-status-host/libqah_status_v1.rlib tools/wp116_statusd_protocol_test.rs -o build/wp116-status-host/protocol
+	build/wp116-status-host/protocol --test-threads=1
+	rustc --edition=2024 --test -D warnings --cfg 'feature="wp116-statusd-restart"' --extern abi=build/wp116-status-host/libabi.rlib --extern qah_status_v1=build/wp116-status-host/libqah_status_v1.rlib tools/wp116_status_restart_host.rs -o build/wp116-status-host/restart
+	build/wp116-status-host/restart --test-threads=1
 
 # WP4.9: механическая проверка INV-10 - у каждого unsafe есть // SAFETY: или # Safety.
 safety:

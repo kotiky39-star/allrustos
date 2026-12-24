@@ -12,22 +12,15 @@ use userland::{Args, entry, eprintln, println};
 
 entry!(main);
 
-struct File(u64);
-impl File {
-    fn open_read_only(path: &str) -> Result<Self, i64> {
-        let fd = userland::open(path, O_RDONLY);
-        if fd < 0 { Err(fd) } else { Ok(Self(fd as u64)) }
-    }
-}
-impl Drop for File {
-    fn drop(&mut self) {
-        userland::close(self.0);
-    }
-}
-impl Input for File {
+// WP11.4.2: библиотечный io::File вместо локальной обёртки дескриптора.
+impl Input for userland::io::File {
     fn read(&mut self, bytes: &mut [u8]) -> Result<usize, Reject> {
-        usize::try_from(userland::read(self.0, bytes)).map_err(|_| Reject::Io)
+        userland::io::File::read(self, bytes).map_err(|_| Reject::Io)
     }
+}
+
+fn open_read_only(path: &str) -> Result<userland::io::File, userland::io::Error> {
+    userland::io::File::open(path, O_RDONLY)
 }
 
 fn main(args: Args) -> i32 {
@@ -36,10 +29,10 @@ fn main(args: Args) -> i32 {
         return 2;
     }
     let (Some(pkg), Some(policy)) = (args.get(1), args.get(2)) else { return 2; };
-    let mut policy_file = match File::open_read_only(policy) {
+    let mut policy_file = match open_read_only(policy) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("release preflight: cannot open policy: {}", userland::error_text(e));
+            eprintln!("release preflight: cannot open policy: {}", e);
             return 2;
         }
     };
@@ -50,10 +43,10 @@ fn main(args: Args) -> i32 {
             return 1;
         }
     };
-    let mut package = match File::open_read_only(pkg) {
+    let mut package = match open_read_only(pkg) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("release preflight: cannot open package: {}", userland::error_text(e));
+            eprintln!("release preflight: cannot open package: {}", e);
             return 2;
         }
     };

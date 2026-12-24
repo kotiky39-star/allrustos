@@ -25,14 +25,6 @@ extern "C" fn on_usr1(_sig: u64) {
     userland::sigreturn();
 }
 
-fn check(what: &str, cond: bool) -> bool {
-    if cond {
-        println!("  {}: OK", what);
-    } else {
-        println!("  FAIL: {}", what);
-    }
-    cond
-}
 
 /// Читает канал до EOF; возвращает (байт, байт с верным узором).
 fn drain(fd: u64) -> io::Result<(usize, usize, [u8; 128])> {
@@ -88,7 +80,7 @@ fn main(_args: userland::Args) -> i32 {
     };
     let code = userland::wait(child).map(|(_, c)| c).unwrap_or(-1);
     userland::close(r);
-    ok &= check("64 KiB through a 4 KiB pipe, then EOF", total == TOTAL && good == TOTAL && code == 0);
+    ok &= userland::check("64 KiB through a 4 KiB pipe, then EOF", total == TOTAL && good == TOTAL && code == 0);
 
     // ─── 2. Блокирующее чтение ──────────────────────────────────────────────
     let Ok((r, w)) = userland::pipe() else { return 1 };
@@ -99,18 +91,18 @@ fn main(_args: userland::Args) -> i32 {
         userland::exit(if io::write_all_fd(w, b"late").is_ok() { 0 } else { 4 });
     }
     userland::close(w);
-    let t0 = userland::uptime_ms();
+    let t0 = userland::time::Instant::now();
     let mut buf = [0u8; 8];
     let n = io::read_fd(r, &mut buf);
-    let waited = userland::uptime_ms() - t0;
+    let waited = t0.elapsed_ms();
     let _ = userland::wait(child);
     userland::close(r);
-    ok &= check("read blocks until the writer writes", n == Ok(4) && &buf[..4] == b"late" && waited >= 50);
+    ok &= userland::check("read blocks until the writer writes", n == Ok(4) && &buf[..4] == b"late" && waited >= 50);
 
     // ─── 3. EPIPE ───────────────────────────────────────────────────────────
     let Ok((r, w)) = userland::pipe() else { return 1 };
     userland::close(r);
-    ok &= check("write without readers = EPIPE", io::write_all_fd(w, b"x") == Err(io::Error::Os(errno::EPIPE)));
+    ok &= userland::check("write without readers = EPIPE", io::write_all_fd(w, b"x") == Err(io::Error::Os(errno::EPIPE)));
     userland::close(w);
 
     // ─── 4. dup2 на stdout ──────────────────────────────────────────────────
@@ -133,7 +125,7 @@ fn main(_args: userland::Args) -> i32 {
     let _ = userland::wait(child);
     userland::close(r);
     let text = core::str::from_utf8(&head[..total.min(head.len())]).unwrap_or("");
-    ok &= check("dup2(pipe, stdout) redirects println!", text.starts_with("hello through dup2"));
+    ok &= userland::check("dup2(pipe, stdout) redirects println!", text.starts_with("hello through dup2"));
 
     // ─── 5. Сигнал прерывает ожидание ───────────────────────────────────────
     let sigusr1 = abi::sys::signals::SIGUSR1;
@@ -152,23 +144,23 @@ fn main(_args: userland::Args) -> i32 {
     let n = io::read_fd(r, &mut buf);
     let _ = userland::wait(child);
     userland::close(r);
-    ok &= check("signal with a handler interrupts a blocked read (EINTR)", n == Err(io::Error::Os(errno::EINTR)) && GOT_USR1.load(Ordering::Relaxed));
+    ok &= userland::check("signal with a handler interrupts a blocked read (EINTR)", n == Err(io::Error::Os(errno::EINTR)) && GOT_USR1.load(Ordering::Relaxed));
 
     // ─── 6. WP7.5: poll ─────────────────────────────────────────────────────
     let Ok((r, w)) = userland::pipe() else { return 1 };
     let po = i64::from(abi::sys::poll::POLLOUT);
     let pi = i64::from(abi::sys::poll::POLLIN);
-    ok &= check("poll(write end) = POLLOUT", userland::poll_fd(w, abi::sys::poll::POLLOUT, 0) == po);
-    let t0 = userland::uptime_ms();
+    ok &= userland::check("poll(write end) = POLLOUT", userland::poll_fd(w, abi::sys::poll::POLLOUT, 0) == po);
+    let t0 = userland::time::Instant::now();
     let idle = userland::poll_fd(r, abi::sys::poll::POLLIN, 50);
-    let waited = userland::uptime_ms() - t0;
-    ok &= check("poll(empty pipe) times out without spinning", idle == 0 && waited >= 40);
+    let waited = t0.elapsed_ms();
+    ok &= userland::check("poll(empty pipe) times out without spinning", idle == 0 && waited >= 40);
     let wrote = io::write_all_fd(w, b"hi").is_ok();
-    ok &= check("poll(read end) = POLLIN after write", userland::poll_fd(r, abi::sys::poll::POLLIN, 0) == pi);
+    ok &= userland::check("poll(read end) = POLLIN after write", userland::poll_fd(r, abi::sys::poll::POLLIN, 0) == pi);
     let mut buf = [0u8; 8];
     let n = io::read_fd(r, &mut buf);
     userland::close(w);
-    ok &= check(
+    ok &= userland::check(
         "poll(read end) = POLLIN at EOF",
         wrote && n == Ok(2) && userland::poll_fd(r, abi::sys::poll::POLLIN, 0) == pi,
     );

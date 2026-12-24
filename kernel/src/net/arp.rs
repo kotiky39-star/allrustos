@@ -45,6 +45,12 @@ fn packet(oper: u16, sha: Mac, spa: Ipv4, tha: Mac, tpa: Ipv4) -> [u8; 28] {
     p
 }
 
+/// WP9.6.2: сброс кэша при остановке бэкенда — после start MAC шлюза
+/// резолвится заново (конфиг IP при этом сохраняется).
+pub fn flush() {
+    *CACHE.lock() = [None; CACHE_SIZE];
+}
+
 /// Отправляет ARP-запрос «кто такой `ip`?».
 pub fn request(ip: Ipv4) {
     let p = packet(ARP_REQUEST, mac(), super::ip(), [0; 6], ip);
@@ -66,6 +72,11 @@ pub fn handle(payload: &[u8]) {
 /// Резолвит MAC; при промахе шлёт запрос и опрашивает сеть до 1.5 с
 /// (QEMU e1000 держит очередь RX закрытой ~1 с после включения RCTL).
 pub fn resolve(ip: Ipv4) -> Option<Mac> {
+    // WP9.6.2: без бэкенда резолвить некому — честный отказ сразу,
+    // а не 1.5 с опроса остановленного устройства.
+    if !super::is_ready() {
+        return None;
+    }
     if let Some(mac) = lookup(ip) {
         return Some(mac);
     }

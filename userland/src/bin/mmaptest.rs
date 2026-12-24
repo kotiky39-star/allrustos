@@ -1,14 +1,58 @@
-//! mmaptest — демонстрация WP2.2: mmap, munmap, mprotect.
+//! mmaptest — демонстрация WP2.2: mmap, munmap, mprotect. WP10.2: первый
+//! запуск exec-ит себя с базой mmap без подсказки и адресом стека, второй
+//! проверяет, что обе базы другие и в своих окнах ASLR.
 #![no_std]
 #![no_main]
 
-use userland::{entry, println};
+extern crate alloc;
+
+use userland::{entry, expect, println};
 use abi::sys::mman::*;
 
 entry!(main);
 
-fn main(_args: userland::Args) -> i32 {
+fn main(args: userland::Args) -> i32 {
     let mut ok = true;
+
+    // ─── 0. WP10.2: ASLR подсказки mmap и вершины стека ─────────────────────
+    // mmap без подсказки обязан попасть в окно mmap, стек — в своё окно;
+    // второй запуск (exec себя) сравнивает базы с первым.
+    let probe = userland::mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
+    let stack_mark = 0u64;
+    let stack_addr = &stack_mark as *const u64 as u64;
+    if probe <= 0 {
+        println!("  FAIL: ASLR mmap probe = {}", probe);
+        return 1;
+    }
+    if args.get(1) != Some("aslr2") {
+        let prev = alloc::format!("aslr2 {} {}", probe, stack_addr);
+        let err = userland::exec("/bin/mmaptest.elf", &prev);
+        println!("  FAIL: exec mmaptest aslr2 = {}", err);
+        return 1;
+    }
+    let (mmap_lo, mmap_hi) = abi::aslr::MMAP_WINDOW;
+    let prev_mmap = args.decimal_u64(2).unwrap_or(0);
+    let prev_stack = args.decimal_u64(3).unwrap_or(0);
+    let probe = probe as u64;
+    if prev_mmap != 0 && prev_mmap != probe && probe % 4096 == 0
+        && (mmap_lo..mmap_hi).contains(&probe) && (mmap_lo..mmap_hi).contains(&prev_mmap)
+    {
+        println!("  ASLR mmap base different in window: OK");
+    } else {
+        println!("  FAIL: ASLR mmap bases {:#x} -> {:#x}", prev_mmap, probe);
+        ok = false;
+    }
+    let stack_lo = abi::aslr::STACK_TOP_MIN - 64 * 1024;
+    if prev_stack != 0 && prev_stack != stack_addr
+        && (stack_lo..abi::aslr::STACK_TOP_MAX).contains(&stack_addr)
+        && (stack_lo..abi::aslr::STACK_TOP_MAX).contains(&prev_stack)
+    {
+        println!("  ASLR stack different in window: OK");
+    } else {
+        println!("  FAIL: ASLR stack {:#x} -> {:#x}", prev_stack, stack_addr);
+        ok = false;
+    }
+    userland::munmap(probe, 4096);
 
     // ─── 1. Анонимный mmap: 4 страницы RW ────────────────────────────────────
     let ptr = userland::mmap(0, 4 * 4096, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
@@ -58,22 +102,19 @@ fn main(_args: userland::Args) -> i32 {
     }
 
     // ─── 4. Файловый mmap (MAP_SHARED) ───────────────────────────────────────
-    // Создаём файл через write syscall.
+    // WP11.4.2: создаём файл библиотечным fs::write.
     let data = b"Hello mmap file test data for shared mapping!";
-    let fd = userland::open("/mmaptest.txt", userland::open_flags::O_WRONLY | userland::open_flags::O_CREAT);
-    if fd >= 0 {
-        userland::write(fd as u64, data);
-        userland::close(fd as u64);
-    }
-    let fd = userland::open("/mmaptest.txt", userland::open_flags::O_RDONLY);
-    if fd < 0 {
-        println!("  FAIL: open /mmaptest.txt");
-        return 1;
-    }
-    let fptr = userland::mmap(0, 4096, PROT_READ, MAP_SHARED, fd as u64, 0);
+    let _ = userland::fs::write("/mmaptest.txt", data);
+    let file = match userland::io::File::open("/mmaptest.txt", userland::open_flags::O_RDONLY) {
+        Ok(file) => file,
+        Err(_) => {
+            println!("  FAIL: open /mmaptest.txt");
+            return 1;
+        }
+    };
+    let fptr = userland::mmap(0, 4096, PROT_READ, MAP_SHARED, file.as_raw_fd(), 0);
     if fptr < 0 {
         println!("  FAIL: mmap(file) = {}", fptr);
-        userland::close(fd as u64);
         return 1;
     }
     // SAFETY: fptr указывает на страницу с данными файла.
@@ -88,7 +129,7 @@ fn main(_args: userland::Args) -> i32 {
         ok = false;
     }
     userland::munmap(fptr as u64, 4096);
-    userland::close(fd as u64);
+    drop(file);
     userland::unlink("/mmaptest.txt");
 
     // ─── 5. Множественные mmap ───────────────────────────────────────────────
@@ -369,12 +410,9 @@ fn independent_maps() -> bool {
 fn shared_file_writeback() -> bool {
     let page = 4096u64;
     let data = b"shared mapping original content";
-    let fd = userland::open("/sharedtest.txt", userland::open_flags::O_WRONLY | userland::open_flags::O_CREAT);
-    if fd < 0 {
+    if userland::fs::write("/sharedtest.txt", data).is_err() {
         return expect("open(/sharedtest.txt, create)", false);
     }
-    userland::write(fd as u64, data);
-    userland::close(fd as u64);
     let fd = userland::open("/sharedtest.txt", userland::open_flags::O_RDWR);
     if fd < 0 {
         userland::unlink("/sharedtest.txt");
@@ -390,14 +428,8 @@ fn shared_file_writeback() -> bool {
     unsafe { core::ptr::write_volatile(p as *mut u8, b'S') };
     let synced = expect("msync = 0", userland::msync(p as u64, page) == 0);
     // Читаем файл заново, пока отображение ещё живо: msync уже записал данные.
-    let mut buf = [0u8; 8];
-    let fd = userland::open("/sharedtest.txt", userland::open_flags::O_RDONLY);
-    let mut in_file = false;
-    if fd >= 0 {
-        let n = userland::read(fd as u64, &mut buf);
-        userland::close(fd as u64);
-        in_file = n > 0 && buf[0] == b'S';
-    }
+    let mut buf = [0u8; 64];
+    let in_file = matches!(userland::fs::read_bounded("/sharedtest.txt", &mut buf), Ok(n) if n > 0 && buf[0] == b'S');
     userland::munmap(p as u64, page);
     userland::unlink("/sharedtest.txt");
     synced && expect("file contains the mapped write", in_file)
@@ -433,14 +465,6 @@ fn child_code(f: impl FnOnce()) -> i32 {
         Ok((_, code)) => code,
         Err(e) => e as i32,
     }
-}
-
-/// Проверка с печатью.
-fn expect(what: &str, cond: bool) -> bool {
-    if !cond {
-        println!("  FAIL: {}", what);
-    }
-    cond
 }
 
 /// WP5.3: разрез VMA при частичных munmap/mprotect, замена MAP_FIXED, PROT_NONE.

@@ -1,36 +1,40 @@
-//! WP3.3: crash dump — сохранение состояния ядра на диск при панике.
+//! WP3.3/WP9.8a: crash dump — состояние ядра и образ RAM на диск при панике.
 //!
 //! Как kdump/дампы Windows, запись идёт МИМО файловой системы: при загрузке
-//! ([`init`]) резервируется файл `/crash.dmp` фиксированного размера и
-//! вычисляются LBA всех его секторов. При панике или фатальном исключении
-//! ядра ([`save_panic`], [`save_exception`]):
+//! ([`init`]) резервируется файл `/crash.dmp` фиксированного размера
+//! (резерв-кап 32 МиБ в текущем образе, не размер RAM — гарантия «резерв =
+//! RAM» это WP9.8b), вычисляются LBA его секторов (раны непрерывных секторов)
+//! и снимается снимок карты памяти UEFI: регионы `is_ram` внутри HHDM,
+//! слитые и выровненные по страницам. На пути паники карта не парсится.
+//! При панике или фатальном исключении ядра ([`save_panic`],
+//! [`save_exception`]):
 //! 1. остальные CPU навсегда останавливаются (`smp::halt_others`);
 //! 2. замки дисковых драйверов принудительно освобождаются (их владелец мёртв
 //!    или остановлен), замок тома FAT не нужен вовсе;
-//! 3. дамп собирается в статическом буфере (без кучи), пишется сырыми
-//!    секторами по заранее известным LBA опросным драйвером (AHCI/ATA) и
-//!    сбрасывается из кэша диска (FLUSH CACHE EXT).
+//! 3. первый сектор резерва затирается (оборванная запись не валидна), затем
+//!    потоковым писателем секторов пишутся секции стек/код/журнал, таблица
+//!    регионов, чанки RAM (страница = чанк; нулевые пропускаются, остальные
+//!    RLE/raw) и индекс чанков; checksum потока считается инкрементно;
+//! 4. заголовок v3 пишется последним, диск сбрасывается из кэша (FLUSH).
 //!
-//! После перезагрузки `dumpcat` читает `/crash.dmp` обычным путём VFS.
-//!
-//! Формат (little-endian): [`DumpHeader`] в первых 1024 байтах, затем секции
-//! (смещения и длины — в заголовке): стек от RSP, код вокруг RIP, хвост
-//! журнала консоли (кольцевой буфер [`klog_append`]). Контрольная сумма —
-//! FNV-1a по всем `size` байтам с обнулённым полем `checksum`.
+//! При переполнении резерва-капа запись обрывается честно: флаг truncation и
+//! первый несохранённый phys в заголовке. После перезагрузки `dumpcat`
+//! читает заголовок и секции, `dumpcat mem <phys> [длина]` — страницы RAM
+//! по индексу (с проверкой FNV чанка). Дамп содержит сырую RAM, включая
+//! возможные секреты процессов: dumpcat предупреждает об этом.
 
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use fat::BlockDevice;
 
+use crate::arch::cpu;
 use crate::arch::exceptions::{self, EXCEPTION_NAMES};
 use crate::arch::idt::TrapFrame;
-use crate::arch::cpu;
 use crate::sync::StaticCell;
 use crate::vfs;
 
@@ -71,50 +75,214 @@ fn klog_tail(out: &mut [u8]) -> usize {
     n
 }
 
-// ─── Резерв на диске ────────────────────────────────────────────────────────
+// ─── Резерв на диске и снимок карты памяти ──────────────────────────────────
 
 static READY: AtomicBool = AtomicBool::new(false);
-static LBAS: [AtomicU64; DUMP_SECTORS] = [const { AtomicU64::new(0) }; DUMP_SECTORS];
+/// Рана непрерывных секторов резерва: (первый LBA, число секторов).
+#[derive(Clone, Copy)]
+struct Run {
+    lba: u64,
+    sectors: u32,
+}
+const MAX_RUNS: usize = 512;
+static RUNS: StaticCell<[Run; MAX_RUNS]> = StaticCell::new([Run { lba: 0, sectors: 0 }; MAX_RUNS]);
+static RUN_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Секторов резерва реально покрыто ранами (<= DUMP_SECTORS).
+static RESERVE_SECTORS: AtomicUsize = AtomicUsize::new(0);
 static NEXT_SEQ: AtomicU32 = AtomicU32::new(1);
 static BOOT_RTC: AtomicU64 = AtomicU64::new(0);
 /// Дамп пишется ровно один раз (паника на двух CPU, паника внутри записи).
 static DUMPING: AtomicBool = AtomicBool::new(false);
-/// Буфер дампа в .bss: на пути паники куча недоступна.
-static BUF: StaticCell<[u8; DUMP_SIZE]> = StaticCell::new([0; DUMP_SIZE]);
+/// Статика секций (заголовок+стек+код+журнал) в .bss: на пути паники кучи нет.
+static BUF: StaticCell<[u8; 32768]> = StaticCell::new([0; 32768]);
+/// Снимок регионов RAM при init (is_ram внутри HHDM, слитые, по страницам).
+static REGIONS: StaticCell<[MemRegion; MAX_REGIONS]> =
+    StaticCell::new([MemRegion { start: 0, len: 0, ty: 0, pad: 0 }; MAX_REGIONS]);
+static REGION_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Вся RAM по карте (байт) и флаг, что регионов оказалось больше потолка.
+static RAM_TOTAL: AtomicU64 = AtomicU64::new(0);
+static REGIONS_TRUNCATED: AtomicBool = AtomicBool::new(false);
+/// Индекс чанков собирается здесь и пишется в конце потока.
+static INDEX: StaticCell<[ChunkEntry; MAX_CHUNKS]> =
+    StaticCell::new([ChunkEntry { page: 0, off: 0, len: 0, kind: 0, pad: 0, fnv: 0 }; MAX_CHUNKS]);
+/// Служебный маркер WP9.8a: страница кучи с магией (leak, живёт до паники).
+static MARKER_PHYS: AtomicU64 = AtomicU64::new(0);
+pub const MARKER_MAGIC: &str = "QAH-WP98-MARKER";
 
-/// Резервирует `/crash.dmp` и запоминает LBA его секторов (нормальный контекст).
-/// Возвращает строку для журнала загрузки.
+/// LBA сектора резерва по его индексу в файле.
+fn lba_of(sector: usize) -> Option<u64> {
+    let count = RUN_COUNT.load(Ordering::Relaxed);
+    // SAFETY: раны записаны в init до READY и дальше не меняются.
+    let runs = unsafe { &*RUNS.get() };
+    let mut at = sector;
+    for run in &runs[..count] {
+        if at < run.sectors as usize {
+            return Some(run.lba + at as u64);
+        }
+        at -= run.sectors as usize;
+    }
+    None
+}
+
+/// Снимок карты памяти: только is_ram внутри HHDM, выравнивание внутрь по
+/// страницам, сортировка и слияние соседних/перекрывающихся регионов.
+fn snapshot_regions() {
+    let info = crate::boot_info();
+    let hhdm = info.hhdm_size;
+    let mut found: Vec<MemRegion> = Vec::new();
+    for d in crate::memory::memory_map(info) {
+        if !abi::boot::efi_memory_type::is_ram(d.ty) {
+            continue;
+        }
+        let start = d.physical_start;
+        let end = start.saturating_add(d.number_of_pages.saturating_mul(CHUNK_PAGE)).min(hhdm);
+        let start = start.div_ceil(CHUNK_PAGE) * CHUNK_PAGE;
+        let end = end / CHUNK_PAGE * CHUNK_PAGE;
+        if end <= start {
+            continue;
+        }
+        found.push(MemRegion { start, len: end - start, ty: d.ty, pad: 0 });
+    }
+    found.sort_by_key(|r| r.start);
+    let mut merged: Vec<MemRegion> = Vec::new();
+    for r in found {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.start + last.len => {
+                let end = (last.start + last.len).max(r.start + r.len);
+                last.len = end - last.start;
+            }
+            _ => merged.push(r),
+        }
+    }
+    // Итог — по слитым регионам (перекрытия не двоятся); хвост сверх
+    // потолка таблицы в total входит, в снимок — нет (флаг truncation).
+    RAM_TOTAL.store(merged.iter().map(|r| r.len).sum(), Ordering::Relaxed);
+    REGIONS_TRUNCATED.store(merged.len() > MAX_REGIONS, Ordering::Relaxed);
+    let keep = merged.len().min(MAX_REGIONS);
+    // SAFETY: init выполняется один раз до READY; читатель — путь паники.
+    let regions = unsafe { &mut *REGIONS.get() };
+    regions[..keep].copy_from_slice(&merged[..keep]);
+    REGION_COUNT.store(keep, Ordering::Relaxed);
+}
+
+/// Читает диапазон файла дампа через VFS (нормальный контекст).
+fn read_range(off: u64, len: usize) -> Result<Vec<u8>, i64> {
+    let mut file = vfs::open("/", DUMP_PATH, abi::sys::open_flags::O_RDONLY)?;
+    vfs::seek(&mut file, off as i64, abi::sys::seek::SEEK_SET)?;
+    let mut data = alloc::vec![0u8; len];
+    let mut done = 0;
+    while done < len {
+        let n = vfs::read(&mut file, &mut data[done..])?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    data.truncate(done);
+    Ok(data)
+}
+
+/// Резервирует `/crash.dmp`, запоминает раны LBA и снимок регионов RAM
+/// (нормальный контекст). Возвращает строку для журнала загрузки.
 pub fn init(boot: crate::rtc::DateTime) -> Result<String, String> {
     BOOT_RTC.store(boot.pack(), Ordering::Relaxed);
+    snapshot_regions();
     let err = |what: &str, e: i64| format!("crashdump: {}: {}", what, abi::sys::errno::describe(e));
     // Файл создаётся один раз; существующий дамп при загрузке НЕ затирается.
-    if vfs::stat("/", DUMP_PATH).map(|e| e.size as usize) != Ok(DUMP_SIZE) {
-        vfs::write_file("/", DUMP_PATH, &vec![0u8; DUMP_SIZE], false).map_err(|e| err("cannot create", e))?;
+    // Новый резерв: кластеры выделяются без записи данных (preallocate),
+    // затем секторы затираются напрямую по LBA пачками — запись 32 МиБ нулей
+    // через FAT на первой загрузке в TCG занимала десятки секунд.
+    let fresh = vfs::stat("/", DUMP_PATH).map(|e| e.size as usize) != Ok(DUMP_SIZE);
+    if fresh {
+        vfs::reserve_file("/", DUMP_PATH, DUMP_SIZE as u32).map_err(|e| err("cannot create", e))?;
     }
     let lbas = vfs::file_sectors("/", DUMP_PATH).map_err(|e| err("cannot map sectors", e))?;
     if lbas.len() < DUMP_SECTORS || vfs::raw_disk().is_none() {
         return Err(String::from("crashdump: dump file is too short or no raw disk"));
     }
-    for (slot, lba) in LBAS.iter().zip(&lbas) {
-        slot.store(*lba, Ordering::Relaxed);
+    // Сжимаем LBA в раны; если ран больше потолка — резерв честно урезается
+    // до покрытого префикса (дамп отметит truncation).
+    let mut runs: Vec<Run> = Vec::new();
+    for &lba in &lbas[..DUMP_SECTORS] {
+        match runs.last_mut() {
+            Some(run) if run.lba + u64::from(run.sectors) == lba => run.sectors += 1,
+            _ => runs.push(Run { lba, sectors: 1 }),
+        }
     }
-    let data = vfs::read_all("/", DUMP_PATH).map_err(|e| err("cannot read", e))?;
-    let previous = header_of(&data).ok().flatten();
+    let fragmented = runs.len() > 1;
+    let keep = runs.len().min(MAX_RUNS);
+    // SAFETY: init один раз до READY; читатель — путь паники после остановки CPU.
+    let slots = unsafe { &mut *RUNS.get() };
+    slots[..keep].copy_from_slice(&runs[..keep]);
+    RUN_COUNT.store(keep, Ordering::Relaxed);
+    let covered: usize = runs[..keep].iter().map(|r| r.sectors as usize).sum();
+    RESERVE_SECTORS.store(covered, Ordering::Relaxed);
+    if fresh {
+        // Затираем резерв напрямую (содержимое preallocate не определено, а
+        // чужие данные удалённых файлов в резерве оставаться не должны) и
+        // выбрасываем кэш тома по этим секторам.
+        let mut disk = vfs::raw_disk().expect("raw disk checked above");
+        let zero = [0u8; 65536];
+        for run in &runs[..keep] {
+            let mut done = 0usize;
+            while done < run.sectors as usize {
+                let batch = (run.sectors as usize - done).min(zero.len() / SECTOR);
+                disk.write_sectors(run.lba + done as u64, &zero[..batch * SECTOR])
+                    .map_err(|_| err("cannot zero reserve", abi::sys::errno::EIO))?;
+                done += batch;
+            }
+            vfs::invalidate_disk_range(run.lba, run.sectors as usize)
+                .map_err(|e| err("cannot invalidate cache", e))?;
+        }
+    }
+    // Предыдущий дамп: нужен только заголовок, весь резерв не перечитываем.
+    let head = read_range(0, HEADER_SIZE).map_err(|e| err("cannot read", e))?;
+    let previous = header_of(&head).ok().flatten();
     NEXT_SEQ.store(previous.map_or(1, |h| h.seq.wrapping_add(1)), Ordering::Relaxed);
     READY.store(true, Ordering::Release);
-    let contiguous = lbas.windows(2).all(|w| w[1] == w[0] + 1);
     let mut text = format!(
-        "crashdump: {} reserved: {} sectors (LBA {:#x}..{:#x}{})",
+        "crashdump: {} reserved: {} sectors (LBA {:#x}..{:#x}{}); RAM regions {} ({} MiB)",
         DUMP_PATH,
-        DUMP_SECTORS,
+        covered,
         lbas[0],
-        lbas[DUMP_SECTORS - 1],
-        if contiguous { ", contiguous" } else { ", fragmented" }
+        lbas[covered - 1],
+        if fragmented { ", fragmented" } else { ", contiguous" },
+        REGION_COUNT.load(Ordering::Relaxed),
+        RAM_TOTAL.load(Ordering::Relaxed) / (1024 * 1024)
     );
     if let Some(h) = previous {
         let _ = write!(text, "; previous crash dump #{} found ({}): run 'dumpcat'", h.seq, kind_name(&h));
     }
     Ok(text)
+}
+
+/// Служебный маркер приёмки WP9.8a: страница кучи с магией, возвращает её
+/// phys. Страница намеренно утекает и живёт до паники; повторный вызов
+/// возвращает тот же адрес.
+pub fn arm_marker() -> Result<u64, String> {
+    let existing = MARKER_PHYS.load(Ordering::Relaxed);
+    if existing != 0 {
+        return Ok(existing);
+    }
+    let layout = alloc::alloc::Layout::from_size_align(CHUNK_PAGE as usize, CHUNK_PAGE as usize)
+        .map_err(|_| String::from("bad marker layout"))?;
+    // SAFETY: layout валиден; результат проверяем на null; страница утекает
+    // намеренно (маркер должен дожить до паники), освобождения не будет.
+    let ptr = unsafe { alloc::alloc::alloc(layout) };
+    if ptr.is_null() {
+        return Err(String::from("out of memory for marker page"));
+    }
+    // SAFETY: ptr — страница кучи размером CHUNK_PAGE, эксклюзивно наша.
+    let page = unsafe { core::slice::from_raw_parts_mut(ptr, CHUNK_PAGE as usize) };
+    for (i, b) in page.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    page[..MARKER_MAGIC.len()].copy_from_slice(MARKER_MAGIC.as_bytes());
+    page[2048..2048 + MARKER_MAGIC.len()].copy_from_slice(MARKER_MAGIC.as_bytes());
+    let (phys, _) = crate::memory::paging::translate(ptr as u64)
+        .ok_or_else(|| String::from("marker page is not mapped"))?;
+    MARKER_PHYS.store(phys, Ordering::Relaxed);
+    Ok(phys)
 }
 
 // ─── Запись при панике ──────────────────────────────────────────────────────
@@ -156,7 +324,7 @@ fn copy_memory(dst: &mut [u8], addr: u64) -> usize {
     dst.len()
 }
 
-/// Регистры в порядке [`REG_NAMES`].
+/// Регистры в порядке [`REG_NAMES`] формата.
 fn regs_of(f: &TrapFrame) -> [u64; 20] {
     [
         f.rax, f.rbx, f.rcx, f.rdx, f.rsi, f.rdi, f.rbp, f.rsp, f.r8, f.r9, f.r10, f.r11, f.r12, f.r13, f.r14, f.r15,
@@ -200,6 +368,106 @@ pub fn save_exception(frame: &TrapFrame, stopped: crate::smp::CrashStop) {
     });
 }
 
+/// Батч-буфер потокового писателя: сектора уходят многосекторными
+/// командами (AHCI — до 128 секторов), а не по одному.
+static STREAM_BUF: StaticCell<[u8; 65536]> = StaticCell::new([0; 65536]);
+
+/// Потоковый писатель секторов резерва: байты -> сектора по ранам LBA,
+/// инкрементная FNV потока. Заголовок (сектора 0..2) пишется отдельно,
+/// последним; поток начинается со смещения HEADER_SIZE.
+struct StreamWriter<'a> {
+    disk: &'a mut vfs::Disk,
+    /// Следующий сектор файла для записи.
+    sector: usize,
+    /// Байт в батч-буфере (кратно сектору, кроме хвоста перед finish).
+    fill: usize,
+    /// Байт потока подано (смещение в файле = HEADER_SIZE + pos).
+    pos: u64,
+    fnv: Fnv,
+    failed: bool,
+}
+
+impl StreamWriter<'_> {
+    fn feed(&mut self, mut data: &[u8]) {
+        self.fnv.update(data);
+        self.pos += data.len() as u64;
+        // SAFETY: DUMPING гарантирует единственного писателя статики дампа.
+        let buf = unsafe { &mut *STREAM_BUF.get() };
+        while !data.is_empty() {
+            let n = (buf.len() - self.fill).min(data.len());
+            buf[self.fill..self.fill + n].copy_from_slice(&data[..n]);
+            self.fill += n;
+            data = &data[n..];
+            if self.fill == buf.len() {
+                self.flush_full();
+            }
+        }
+    }
+
+    /// Пишет все полные сектора батча, режа по границам ран LBA.
+    fn flush_full(&mut self) {
+        let sectors = self.fill / SECTOR;
+        if sectors == 0 {
+            return;
+        }
+        // SAFETY: см. feed; буфер не пересекается с другими статиками дампа.
+        let buf = unsafe { &mut *STREAM_BUF.get() };
+        let mut done = 0usize;
+        while done < sectors {
+            match run_at(self.sector + done) {
+                Some((lba, room)) => {
+                    let batch = room.min(sectors - done);
+                    if !self.failed
+                        && self.disk.write_sectors(lba, &buf[done * SECTOR..(done + batch) * SECTOR]).is_err()
+                    {
+                        self.failed = true;
+                    }
+                    done += batch;
+                }
+                None => {
+                    self.failed = true;
+                    break;
+                }
+            }
+        }
+        self.sector += sectors;
+        let tail = self.fill - sectors * SECTOR;
+        buf.copy_within(sectors * SECTOR..self.fill, 0);
+        self.fill = tail;
+    }
+
+    /// Дописывает последний неполный сектор (хвост — нули вне `size`).
+    fn finish(&mut self) {
+        if self.fill % SECTOR != 0 {
+            // SAFETY: см. feed.
+            let buf = unsafe { &mut *STREAM_BUF.get() };
+            let padded = self.fill.div_ceil(SECTOR) * SECTOR;
+            buf[self.fill..padded].fill(0);
+            self.fill = padded;
+        }
+        self.flush_full();
+    }
+
+    fn file_pos(&self) -> u64 {
+        HEADER_SIZE as u64 + self.pos
+    }
+}
+
+/// Рана, содержащая сектор файла: (LBA этого сектора, секторов до конца раны).
+fn run_at(sector: usize) -> Option<(u64, usize)> {
+    let count = RUN_COUNT.load(Ordering::Relaxed);
+    // SAFETY: раны записаны в init до READY и дальше не меняются.
+    let runs = unsafe { &*RUNS.get() };
+    let mut at = sector;
+    for run in &runs[..count] {
+        if at < run.sectors as usize {
+            return Some((run.lba + at as u64, run.sectors as usize - at));
+        }
+        at -= run.sectors as usize;
+    }
+    None
+}
+
 /// Сборка и запись дампа. Никаких замков, кроме принудительно освобождённых,
 /// и никакой кучи.
 fn save(
@@ -229,7 +497,7 @@ fn save(
         crate::ahci::force_unlock_io();
         crate::ata::force_unlock_io();
     }
-    // SAFETY: DUMPING гарантирует единственного писателя буфера.
+    // SAFETY: DUMPING гарантирует единственного писателя статики дампа.
     let buf = unsafe { &mut *BUF.get() };
     buf.fill(0);
 
@@ -267,6 +535,21 @@ fn save(
         code_addr: regs[16].wrapping_sub(CODE_BEFORE),
         msg: [0; 256],
         loc: [0; 128],
+        mem_flags: 0,
+        region_count: 0,
+        regions_off: 0,
+        regions_len: 0,
+        mem_data_off: 0,
+        mem_data_len: 0,
+        index_off: 0,
+        index_len: 0,
+        chunk_count: 0,
+        zero_pages: 0,
+        ram_total: RAM_TOTAL.load(Ordering::Relaxed),
+        ram_saved: 0,
+        first_unsaved: u64::MAX,
+        stream_checksum: 0,
+        reserved: 0,
     };
     let (m, l) = text(&mut h.msg, &mut h.loc);
     h.msg_len = m;
@@ -275,6 +558,7 @@ fn save(
     h.backtrace[0] = regs[16];
     h.frames = 1 + exceptions::collect_backtrace(regs[6], &mut h.backtrace[1..]) as u32;
 
+    // Секции в статическом буфере после места заголовка.
     let mut off = HEADER_SIZE;
     h.stack_off = off as u32;
     h.stack_len = copy_memory(&mut buf[off..off + STACK_BYTES], h.stack_addr) as u32;
@@ -285,19 +569,128 @@ fn save(
     h.log_off = off as u32;
     h.log_len = klog_tail(&mut buf[off..off + LOG_BYTES]) as u32;
     off += h.log_len as usize;
-    h.size = off as u32;
 
-    encode(buf, h);
+    // Оборванная запись не должна выглядеть валидным дампом: заголовок
+    // затираем первым, настоящий пишем последним.
+    let zero_sector = [0u8; SECTOR];
+    if let Some(lba) = lba_of(0) {
+        let _ = disk.write_sector(lba, &zero_sector);
+    }
 
-    let sectors = off.div_ceil(SECTOR);
-    let mut written = 0;
-    for i in 0..sectors {
-        let lba = LBAS[i].load(Ordering::Relaxed);
-        let sector: &[u8; SECTOR] = buf[i * SECTOR..(i + 1) * SECTOR].try_into().expect("sector slice");
-        if disk.write_sector(lba, sector).is_err() {
-            break;
+    let cap = (RESERVE_SECTORS.load(Ordering::Relaxed) * SECTOR) as u64;
+    let mut w = StreamWriter {
+        disk: &mut disk,
+        sector: HEADER_SIZE / SECTOR,
+        fill: 0,
+        pos: 0,
+        fnv: Fnv::new(),
+        failed: false,
+    };
+    w.feed(&buf[HEADER_SIZE..off]);
+
+    // Таблица регионов из снимка init.
+    h.regions_off = w.file_pos() as u32;
+    let region_count = REGION_COUNT.load(Ordering::Relaxed);
+    h.region_count = region_count as u32;
+    // SAFETY: снимок записан в init до READY; остальные CPU остановлены.
+    let regions = unsafe { &*REGIONS.get() };
+    for region in &regions[..region_count] {
+        let mut bytes = [0u8; REGION_BYTES];
+        region.encode(&mut bytes);
+        w.feed(&bytes);
+    }
+    h.regions_len = (w.file_pos() - u64::from(h.regions_off)) as u32;
+    h.mem_data_off = w.file_pos() as u32;
+
+    // Сканирование RAM: только регионы снимка (is_ram внутри HHDM), по
+    // возрастанию phys. Нулевые страницы пропускаем, остальные кодируем и
+    // стримим; индекс копится в статике и уйдёт в конце потока.
+    // SAFETY: DUMPING гарантирует единственного писателя индекса.
+    let index = unsafe { &mut *INDEX.get() };
+    let mut encoded = [0u8; CHUNK_PAGE as usize];
+    let mut truncated = REGIONS_TRUNCATED.load(Ordering::Relaxed);
+    if truncated {
+        // Хвост карты не влез в таблицу регионов: первый несохранённый phys —
+        // конец последнего сохранённого региона.
+        h.first_unsaved = regions[..region_count].last().map_or(0, |r| r.start + r.len);
+    }
+    'scan: for region in &regions[..region_count] {
+        let mut phys = region.start;
+        while phys < region.start + region.len {
+            // SAFETY: регион — is_ram внутри HHDM по снимку init; остальные
+            // CPU остановлены, страница читается как данные.
+            let page = unsafe { &*((abi::boot::HHDM_BASE + phys) as *const [u8; CHUNK_PAGE as usize]) };
+            if page_is_zero(page) {
+                h.zero_pages += 1;
+                h.ram_saved += CHUNK_PAGE;
+                phys += CHUNK_PAGE;
+                continue;
+            }
+            let (chunk_kind, len) = encode_chunk(page, &mut encoded);
+            // Место под чанк и под будущий индекс (включая эту запись).
+            let projected = w.file_pos() + len as u64
+                + (u64::from(h.chunk_count) + 1) * CHUNK_ENTRY_BYTES as u64;
+            if h.chunk_count as usize >= MAX_CHUNKS || projected > cap {
+                truncated = true;
+                h.first_unsaved = phys;
+                break 'scan;
+            }
+            let mut fnv = Fnv::new();
+            fnv.update(&encoded[..len]);
+            index[h.chunk_count as usize] = ChunkEntry {
+                page: (phys / CHUNK_PAGE) as u32,
+                off: (w.file_pos() - u64::from(h.mem_data_off)) as u32,
+                len: len as u16,
+                kind: chunk_kind,
+                pad: 0,
+                fnv: fnv.get(),
+            };
+            h.chunk_count += 1;
+            w.feed(&encoded[..len]);
+            h.ram_saved += CHUNK_PAGE;
+            phys += CHUNK_PAGE;
         }
-        written += 1;
+    }
+    if truncated {
+        h.mem_flags |= FLAG_TRUNCATED;
+    } else {
+        h.first_unsaved = u64::MAX;
+    }
+    h.mem_data_len = (w.file_pos() - u64::from(h.mem_data_off)) as u32;
+
+    // Индекс чанков — в конце потока, пачками через статический буфер.
+    h.index_off = w.file_pos() as u32;
+    let mut at = 0usize;
+    while at < h.chunk_count as usize {
+        let batch = (h.chunk_count as usize - at).min(BUF_BATCH);
+        for (i, entry) in index[at..at + batch].iter().enumerate() {
+            let mut bytes = [0u8; CHUNK_ENTRY_BYTES];
+            entry.encode(&mut bytes);
+            buf[i * CHUNK_ENTRY_BYTES..(i + 1) * CHUNK_ENTRY_BYTES].copy_from_slice(&bytes);
+        }
+        w.feed(&buf[..batch * CHUNK_ENTRY_BYTES]);
+        at += batch;
+    }
+    h.index_len = (w.file_pos() - u64::from(h.index_off)) as u32;
+    h.size = w.file_pos() as u32;
+    h.stream_checksum = w.fnv.get();
+    w.finish();
+    let stream_failed = w.failed;
+    let sectors = (h.size as usize).div_ceil(SECTOR);
+    drop(w);
+
+    // Заголовок последним: checksum по заголовку с обнулёнными полями сумм.
+    h.checksum = header_checksum(&h);
+    let mut head = [0u8; HEADER_SIZE];
+    // SAFETY: DumpHeader — POD и помещается в HEADER_SIZE.
+    unsafe { core::ptr::write_unaligned(head.as_mut_ptr() as *mut DumpHeader, h) };
+    let mut head_ok = !stream_failed;
+    for i in 0..HEADER_SIZE / SECTOR {
+        let sector: &[u8; SECTOR] = head[i * SECTOR..(i + 1) * SECTOR].try_into().expect("sector slice");
+        match lba_of(i) {
+            Some(lba) if disk.write_sector(lba, sector).is_ok() => {}
+            _ => head_ok = false,
+        }
     }
     let flushed = match disk {
         vfs::Disk::Ahci(_) => crate::ahci::flush_cache(),
@@ -308,27 +701,109 @@ fn save(
         // ATA PIO сбрасывает кэш после каждой записи сектора.
         vfs::Disk::Ata(_) => true,
     };
-    if written == sectors {
+    if head_ok {
         crate::println!(
             "crash dump: saved #{} to {} ({} bytes, {} sectors, flush {}, {}/{} other CPU(s) halted)",
             h.seq,
             DUMP_PATH,
-            off,
+            h.size,
             sectors,
             if flushed { "ok" } else { "FAILED" },
             halted,
             halt_targets
         );
+        crate::println!(
+            "crash dump: mem {} regions, {} chunks ({} zero pages), {}/{} MiB RAM saved{}",
+            h.region_count,
+            h.chunk_count,
+            h.zero_pages,
+            h.ram_saved / (1024 * 1024),
+            h.ram_total / (1024 * 1024),
+            if truncated { " TRUNCATED (reserve cap, WP9.8b)" } else { "" }
+        );
     } else {
-        crate::println!("crash dump: write failed after {} of {} sectors", written, sectors);
+        crate::println!("crash dump: write failed (stream/header sector error)");
     }
 }
+
+/// Записей индекса в одной пачке через статический буфер секций.
+const BUF_BATCH: usize = 1024;
 
 // ─── Чтение (dumpcat) ───────────────────────────────────────────────────────
 
 pub fn describe() -> Result<Option<Vec<String>>, i64> {
-    let data = vfs::read_all("/", DUMP_PATH)?;
+    let head = read_range(0, HEADER_SIZE)?;
+    let Some(h) = header_of(&head).ok().flatten() else {
+        // Нет дампа или заголовок битый: render сам скажет, что не так.
+        return Ok(render(&head, crate::kallsyms::build_id(), crate::kallsyms::lookup, &EXCEPTION_NAMES));
+    };
+    // Секции и регионы нужны рендеру; данные чанков и индекс — нет.
+    let want = if h.version == VERSION { h.mem_data_off as usize } else { h.size as usize };
+    let data = read_range(0, want)?;
     Ok(render(&data, crate::kallsyms::build_id(), crate::kallsyms::lookup, &EXCEPTION_NAMES))
+}
+
+/// `dumpcat mem <phys> [len]`: страницы RAM из дампа по индексу чанков.
+pub fn mem(phys: u64, len: usize) -> Result<Vec<String>, String> {
+    let head = read_range(0, HEADER_SIZE).map_err(|e| format!("dumpcat: {}", abi::sys::errno::describe(e)))?;
+    let h = match header_of(&head) {
+        Ok(Some(h)) => h,
+        Ok(None) => return Err(format!("crash dump: none recorded in {}", DUMP_PATH)),
+        Err(reason) => return Err(format!("crash dump: {}", reason)),
+    };
+    if h.version != VERSION {
+        return Err(String::from("crash dump: no memory image (format v2 or older)"));
+    }
+    let io = |e: i64| format!("dumpcat: {}", abi::sys::errno::describe(e));
+    let region_bytes = read_range(u64::from(h.regions_off), h.regions_len as usize).map_err(io)?;
+    let mut regions = Vec::with_capacity(h.region_count as usize);
+    for chunk in region_bytes.chunks_exact(REGION_BYTES) {
+        regions.push(MemRegion::decode(chunk).ok_or("crash dump: invalid region table")?);
+    }
+    let index_bytes = read_range(u64::from(h.index_off), h.index_len as usize).map_err(io)?;
+    let mut index = Vec::with_capacity(h.chunk_count as usize);
+    for chunk in index_bytes.chunks_exact(CHUNK_ENTRY_BYTES) {
+        index.push(ChunkEntry::decode(chunk).ok_or("crash dump: invalid chunk index")?);
+    }
+
+    let mut out = Vec::new();
+    out.push(String::from(SENSITIVE_WARNING));
+    let mut bytes = alloc::vec![0u8; len];
+    let mut done = 0usize;
+    while done < len {
+        let addr = phys + done as u64;
+        let page_no = addr / CHUNK_PAGE;
+        let in_page = (addr % CHUNK_PAGE) as usize;
+        let take = (CHUNK_PAGE as usize - in_page).min(len - done);
+        if !regions.iter().any(|r| addr >= r.start && addr < r.start + r.len) {
+            return Err(format!("dumpcat mem: phys {:#x} is not in a saved RAM region", addr));
+        }
+        if h.first_unsaved != u64::MAX && page_no * CHUNK_PAGE >= h.first_unsaved {
+            return Err(format!(
+                "dumpcat mem: phys {:#x} was not saved (dump truncated at {:#x}, WP9.8b)",
+                addr, h.first_unsaved
+            ));
+        }
+        if let Ok(at) = index.binary_search_by_key(&(page_no as u32), |e| e.page) {
+            let e = index[at];
+            let data = read_range(u64::from(h.mem_data_off) + u64::from(e.off), e.len as usize).map_err(io)?;
+            let mut fnv = Fnv::new();
+            fnv.update(&data);
+            if data.len() != e.len as usize || fnv.get() != e.fnv {
+                return Err(format!("dumpcat mem: chunk at phys {:#x} checksum MISMATCH", page_no * CHUNK_PAGE));
+            }
+            let mut page = [0u8; CHUNK_PAGE as usize];
+            decode_chunk(e.kind, &data, &mut page)
+                .map_err(|reason| format!("dumpcat mem: {}", reason))?;
+            bytes[done..done + take].copy_from_slice(&page[in_page..in_page + take]);
+        }
+        // Страницы нет в индексе — она была нулевой, bytes уже нули.
+        done += take;
+    }
+    for (i, row) in bytes.chunks(16).enumerate() {
+        out.push(mem_hex_line(phys + i as u64 * 16, row));
+    }
+    Ok(out)
 }
 
 /// `dumpcat clear`: затирает заголовок (файл и резерв секторов остаются).

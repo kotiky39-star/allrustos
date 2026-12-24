@@ -1,4 +1,9 @@
 # Пользовательские ELF-программы: статическая линковка без PIE,
 # код по адресу 0x400000 (см. userland/user.ld), без отладочной информации.
+# WP10.5: канарейка стека (strong) в коде userland; precompiled core/alloc
+# для x86_64-unknown-none собраны без неё, поэтому allow-partial — иначе
+# предупреждение partial_stack_protector ломает -D warnings. Канарейку и
+# __stack_chk_fail даёт рантайм userland/src/lib.rs, значение ставится в
+# entry! до main.
 [target.x86_64-unknown-none]
-rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "strip=debuginfo"]
+rustflags = ["-C", "relocation-model=static", "-C", "code-model=small", "-C", "strip=debuginfo", "-Z", "stack-protector=strong", "-Z", "allow-partial-mitigations=stack-protector"]

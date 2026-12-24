@@ -19,6 +19,17 @@ static AP_IDTLIM: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(0) }; CPU_SLO
 
 pub fn online_cpus() -> u32 { 1 + AP_COUNT.load(Ordering::Acquire) }
 
+/// WP9.3.2: вершины idle-стеков AP (0 — слот не запускался). Стек
+/// выделяется в [`admit`] и забывается на всю жизнь системы; сканеру
+/// стеков нужны его границы, а не владение.
+static AP_IDLE_STACK_TOP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+
+/// Границы `[lo, hi)` idle-стека AP слота `slot`, если он запускался.
+pub fn ap_idle_stack_range(slot: u32) -> Option<(u64, u64)> {
+    let top = AP_IDLE_STACK_TOP.get(slot as usize)?.load(Ordering::Acquire);
+    (top != 0).then(|| (top - crate::memory::kstack::KSTACK_SIZE, top))
+}
+
 /// Hardware destinations for IOAPIC/MSI; BSP first. Never return slot as ID.
 pub fn apic_ids(out: &mut [u32; CPU_SLOTS]) -> usize {
     out[0] = BSP_ID.load(Ordering::Relaxed);
@@ -107,6 +118,8 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
             _ => cpu::halt_forever(),
         }
     }
+    #[cfg(feature="wp87-exact")]
+    crate::time::precise::ap_fence();
     loop {
         crate::scheduler::schedule();
         cpu::enable_and_hlt();
@@ -114,6 +127,16 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
 }
 /// Готовит трамплин и временные таблицы, шлёт INIT-SIPI-SIPI, ждёт online.
 pub fn init() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::fenced() {
+        crate::time::precise::release();
+        return;
+    }
+    admit();
+}
+
+/// Транзакция могла допустить простаивающие CPU до создания служб.
+pub(crate) fn admit() {
     let Some(info) = crate::acpi::info() else { return };
     let Some(bsp) = apic::nmi_hardware_id() else {
         crate::log_warn!("SMP: LAPIC identity unavailable");
@@ -187,6 +210,9 @@ pub fn init() {
             core::ptr::copy_nonoverlapping(tr::TRAMPOLINE.as_ptr(), (HHDM_BASE + tr::BASE) as *mut u8, tr::TRAMPOLINE.len());
         }
         w64(tr::SLOT_KERNEL_CR3, kp);
+        // WP9.3.2: вершина idle-стека AP для сканера стеков: сам стек
+        // ниже забывается (mem::forget), границы обязаны остаться явно.
+        AP_IDLE_STACK_TOP[slot as usize].store(stack.top(), Ordering::Release);
         w64(tr::SLOT_STACK_TOP, stack.top());
         w64(tr::SLOT_ENTRY, ap_entry as *const () as u64);
         w64(tr::SLOT_PERCPU, pc as *const _ as u64);
@@ -241,6 +267,19 @@ pub fn init() {
 /// В отличие от [`reschedule_others`] не зависит от контекста: шлётся тому,
 /// чья задача разбужена (см. `scheduler::wake_task`).
 pub fn reschedule_cpu(slot: u32) {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() {
+        let pc = percpu::current();
+        if slot==pc.cpu_id {
+            pc.need_resched.store(true,Ordering::Relaxed);
+        } else if slot==0 || is_ap_irq_ready(slot) {
+            let Some(dest)=percpu::apic_for_slot(slot) else{panic!("missing timer owner")};
+            if !apic::send_ipi(dest,crate::interrupts::VECTOR_RESCHED){
+                panic!("lost tickless reschedule IPI");
+            }
+        }
+        return;
+    }
     if is_ap_irq_ready(slot) && let Some(id) = percpu::apic_for_slot(slot) && id != apic::id() {
         let _ = apic::send_ipi(id, crate::interrupts::VECTOR_RESCHED);
     }
@@ -254,7 +293,11 @@ pub fn reschedule_cpu(slot: u32) {
 /// AP пока не исполняет задач (guard в scheduler::on_trap_exit) — это
 /// инфраструктура для 1.1f-d, а не работающий SMP-планировщик.
 pub fn reschedule_others() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() && percpu::current().cpu_id!=0 {reschedule_cpu(0);}
     for slot in 1..CPU_SLOTS as u32 {
+        #[cfg(feature="wp87-exact")]
+        if crate::time::precise::active() && slot==percpu::current().cpu_id {continue;}
         reschedule_cpu(slot);
     }
 }
@@ -330,6 +373,13 @@ static STOP: abi::ordinary_stop::OrdinaryStop = abi::ordinary_stop::OrdinaryStop
 static STOP_PROBE: AtomicU64 = AtomicU64::new(0);
 static STOP_RIP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
 static STOP_VAL: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+/// WP9.3.2: RBP и PID задачи, прерванной STOP-IPI на каждом CPU.
+/// Пишутся только атомарно в обработчике до park (INV-1/AP-4: без
+/// замков и кучи), читаются инициатором внутри stop_machine, пока
+/// CPU припаркован и его стек неподвижен.
+static STOP_RBP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+static STOP_PID: [core::sync::atomic::AtomicU32; CPU_SLOTS] =
+    [const { core::sync::atomic::AtomicU32::new(0) }; CPU_SLOTS];
 /// Бюджет ожидания инициатора (не тики: IF=0).
 const STOP_SPINS: u64 = 200_000_000;
 
@@ -347,6 +397,26 @@ pub fn stopped_inside(start: u64, end: u64) -> bool {
         let rip = STOP_RIP[id as usize].load(Ordering::Acquire);
         rip >= start && rip < end
     })
+}
+
+/// WP9.3.2: кадры припаркованных CPU текущей остановки:
+/// `(слот, pid текущей задачи, RBP, RIP)` в `out`, возвращает число
+/// записей. Вызывать только внутри действия stop_machine, пока CPU
+/// припаркованы: после освобождения RBP/PID могут относиться к
+/// прошлой остановке. Без кучи и замков — инициатор в этот момент
+/// не вправе брать замки, которые мог держать припаркованный CPU.
+pub fn stopped_frames(out: &mut [(u32, u32, u64, u64); CPU_SLOTS]) -> usize {
+    let mut n = 0;
+    for id in online_slots().iter().filter(|&id| STOP.parked(id)) {
+        out[n] = (
+            id,
+            STOP_PID[id as usize].load(Ordering::Acquire),
+            STOP_RBP[id as usize].load(Ordering::Acquire),
+            STOP_RIP[id as usize].load(Ordering::Acquire),
+        );
+        n += 1;
+    }
+    n
 }
 
 /// Итог stop_machine.
@@ -375,6 +445,9 @@ pub fn on_stop_ipi(frame: &TrapFrame) {
         return;
     };
     STOP_RIP[me].store(frame.rip, Ordering::Relaxed);
+    // WP9.3.2: публикация кадра для сканера стеков — только атомики.
+    STOP_RBP[me].store(frame.rbp, Ordering::Relaxed);
+    STOP_PID[me].store(percpu::current().current_pid.load(Ordering::Relaxed), Ordering::Relaxed);
     assert!(STOP.park(me as u32, ticket));
     // No local watchdog may release a parked peer while the action is live.
     while !STOP.may_leave(ticket) { core::hint::spin_loop(); }

@@ -24,10 +24,14 @@ mod scheduler {
         pub blocked: u64,
         pub sig_frames: Vec<SigCtx>,
         pub restart_pipe_read: bool,
+        pub killed: bool,
+        pub kill_code: i32,
+        pub stopped_with: u32,
     }
     thread_local! {
         static FIXTURE: RefCell<Fixture> = const { RefCell::new(Fixture {
             actions: DEFAULT_ACTIONS, pending: 0, blocked: 0, sig_frames: Vec::new(), restart_pipe_read: false,
+            killed: false, kill_code: 0, stopped_with: 0,
         }) };
     }
     pub fn with_current<T>(f: impl FnOnce(&mut Fixture) -> T) -> T { FIXTURE.with_borrow_mut(f) }
@@ -36,6 +40,7 @@ mod scheduler {
         Some(())
     }
     pub fn inherit_signals(_: Pid, _: Pid) { panic!("not tested") }
+    pub fn stop_current(sig: u32) { with_current(|t| t.stopped_with = sig) }
 }
 use arch::idt::TrapFrame;
 use signal::*;
@@ -181,4 +186,39 @@ fn no_restart_when_handler_does_not_opt_in_or_no_signal_is_deliverable() {
     send(1, SIGUSR1).unwrap();
     deliver(&mut f);
     assert_eq!(sigreturn(&mut f), Ok(false));
+}
+
+#[test]
+fn default_sigtstp_stops_instead_of_exiting() {
+    // WP11.3.1: SIGTSTP по умолчанию, дошедший до доставки (был
+    // заблокирован), останавливает, а не завершает с кодом 148.
+    let mut f = frame();
+    set_mask(0, bit(SIGTSTP)).unwrap();
+    send(1, SIGTSTP).unwrap();
+    deliver(&mut f);
+    scheduler::with_current(|t| assert_eq!(t.stopped_with, 0));
+    set_mask(1, bit(SIGTSTP)).unwrap();
+    deliver(&mut f);
+    scheduler::with_current(|t| {
+        assert_eq!(t.stopped_with, SIGTSTP);
+        assert_eq!(t.pending, 0);
+    });
+    assert_eq!(f.rip, 0x445560);
+}
+
+#[test]
+fn sigstop_cannot_be_caught_or_blocked() {
+    assert!(set_action(SIGSTOP, HANDLER, 0, 0).is_err());
+    set_mask(0, bit(SIGSTOP) | bit(SIGKILL)).unwrap();
+    scheduler::with_current(|t| assert_eq!(t.blocked & (bit(SIGSTOP) | bit(SIGKILL)), 0));
+}
+
+#[test]
+fn caught_sigtstp_runs_handler() {
+    set_action(SIGTSTP, HANDLER, 0, 0).unwrap();
+    send(1, SIGTSTP).unwrap();
+    let mut f = frame();
+    deliver(&mut f);
+    assert_eq!((f.rip, f.rdi), (HANDLER, u64::from(SIGTSTP)));
+    scheduler::with_current(|t| assert_eq!(t.stopped_with, 0));
 }

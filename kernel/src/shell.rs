@@ -6,8 +6,10 @@
 //!   перенаправление вывода встроенных команд `>` и `>>` в файл;
 //! * встроенные команды (help — полный список) и запуск ELF-программ в ring 3
 //!   из текущего каталога и /bin (расширение .elf можно не писать);
-//! * программа переднего плана получает клавиатуру и Ctrl+C, оболочка ждёт её
-//!   завершения; коды фоновых процессов собираются перед каждым приглашением.
+//! * программа переднего плана получает клавиатуру, Ctrl+C и Ctrl+Z
+//!   (WP11.3.3: SIGTSTP, остановленная программа становится заданием
+//!   `jobs`/`fg`/`bg`), оболочка ждёт её через `waitpid(WUNTRACED)`;
+//!   коды фоновых процессов собираются перед каждым приглашением.
 
 use alloc::format;
 use alloc::string::String;
@@ -19,13 +21,12 @@ use core::sync::atomic::Ordering;
 use abi::sys::errno;
 
 use crate::arch::{cpu, percpu};
-use crate::keyboard::{self, Key};
+use crate::keyboard::{self, Key, line::{ShellLine, common_prefix}};
 use crate::scheduler::{self, Pid, TaskKind};
 use crate::shell_jobs::{Jobs, StartError, State as JobState};
 use crate::{acpi, console, desktop, interrupts, memory, process, rtc, time, tty, vfs};
 
 const HISTORY_MAX: usize = 32;
-const MAX_LINE: usize = 200;
 
 /// Встроенные команды и их описание (для help и автодополнения).
 const COMMANDS: &[(&str, &str)] = &[
@@ -51,6 +52,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("uptime", "time since boot and CPU load"),
     ("date", "current date and time (RTC)"),
     ("meminfo", "physical memory and kernel heap"),
+    ("kaslr", "kaslr: kernel base, slide and KASLR plan (WP10.3.1 measurement)"),
     ("sysinfo", "system snapshot in a window"),
     ("screenshot", "save the screen to a BMP file"),
     ("mouse", "mouse <50..400>: pointer sensitivity in percent"),
@@ -58,16 +60,24 @@ const COMMANDS: &[(&str, &str)] = &[
     ("accent", "accent <aurora|ochre|indigo|magenta>: switch Orbita accent"),
     ("notes", "open notes window (text editor demo)"),
     ("ps", "list tasks and processes"),
+    ("id", "show uid/gid of the shell (WP10.6.1)"),
+    ("whoami", "show the current user name (WP10.6.1)"),
     ("jobs", "list shell background jobs; jobs -c clears completed"),
-    ("kill", "kill <pid...>: terminate processes"),
+    ("fg", "fg [%n]: continue a job in the foreground and wait for it"),
+    ("bg", "bg [%n]: continue a stopped job in the background"),
+    ("kill", "kill [-SIG] <pid|%n...>: send a signal (default KILL; STOP/CONT/TSTP/TERM/INT/USR1/USR2)"),
     ("run", "run <program> [args]: start an ELF program"),
     ("sleep", "sleep <ms>: pause the shell"),
+    #[cfg(feature="wp87-witness")]
+    ("pmsleepcheck", "pmsleepcheck <slot> <ticket>: measure SYS_SLEEP"),
+    #[cfg(feature="wp87-witness")]
+    ("idleirqcheck", "idleirqcheck <slot> <ticket>: inspect idle AP"),
     ("cpuinfo", "CPU, APIC, timer and interrupt counters"),
     ("colors", "ANSI color test"),
     ("wp86check", "verify a real pinned task on every online CPU"),
     ("demo", "one kernel thread per online CPU (at least three): yield, sleep, preemption"),
     ("history", "command history"),
-    ("net", "network: MAC, IP, gateway, counters"),
+    ("net", "net [stop|start|restart]: network MAC, IP, gateway, counters; stop/start builtin e1000 (WP9.6.2)"),
     ("ping", "ping [ip]: ICMP echo (default gateway)"),
     ("ping6", "ping6 [addr]: ICMPv6 echo (default gateway fec0::2)"),
     ("affinity", "affinity [pid [mask]]: show/set allowed CPUs"),
@@ -78,9 +88,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("rmmod", "rmmod <name>: unload a kernel module (frees pages and tables)"),
     ("lsmod", "list loaded kernel modules"),
     ("modcall", "modcall <module> <symbol>: call a u64 fn() exported by a module"),
-    ("livepatch", "livepatch [status|test|apply <fn> <mod>:<sym>|revert <fn>]: hot-swap kernel code"),
-    ("crash", "crash <bp|ud|pf|df|panic|hang-ap>: exception/panic; hang-ap arms an IF=0 test for the next fatal stop"),
-    ("dumpcat", "dumpcat [clear]: show (or clear) the crash dump saved on disk"),
+    ("livepatch", "livepatch [status|test|apply <module>|apply <fn> <mod>:<sym>|revert <fn>|stacks <fn|module>|sleep-spawn|sleep-call|sleep-wake|sleep-kill]: hot-swap kernel code (ABI-checked, WP9.2; sleeper bench WP9.3.1; stack scanner WP9.3.2; drain WP9.3.3; hardening WP9.3.4)"),
+    ("kexec", "kexec --check <path>: validate a kernel image; kexec --stage <path>: build transition staging and roll it back, no transition (WP9.7.1/9.7.2)"),
+    ("crash", "crash <bp|ud|pf|df|panic|hang-ap|stack-smash|marker>: exception/panic; hang-ap arms an IF=0 test; marker arms a heap page for dumpcat mem"),
+    ("dumpcat", "dumpcat [clear|mem <phys> [len]]: show (or clear) the crash dump; mem reads saved RAM by physical address"),
     ("diskbench", "read 512 KiB with multi-sector commands and 64 KiB sector by sector"),
     ("ktest", "ktest [name|all]: run kernel self-tests"),
     ("uname", "system information"),
@@ -113,18 +124,22 @@ macro_rules! errln {
     ($($arg:tt)*) => { err(format_args!($($arg)*)) };
 }
 
+// Only a confirmed close can announce or execute a terminal action.
+fn power_transition(label: &str, announced: &str, action: fn() -> !) {
+    match vfs::shutdown() {
+        Ok(()) => {
+            crate::println!("{}", announced);
+            action();
+        }
+        Err(error) => errln!("{label} cancelled: {error}"),
+    }
+}
+
 fn parse_number(s: &str) -> Option<u64> {
     if let Some(hex) = s.strip_prefix("0x") {
         u64::from_str_radix(hex, 16).ok()
     } else {
         s.parse().ok()
-    }
-}
-
-/// Выводит курсор на `n` позиций влево (CSI 0 D означало бы 1 — не шлём).
-fn cursor_left(n: usize) {
-    if n > 0 {
-        crate::print!("\x1b[{}D", n);
     }
 }
 
@@ -262,105 +277,42 @@ impl Shell {
     // Редактор строки.
     // ------------------------------------------------------------------
 
-    fn replace_line(buf: &mut Vec<u8>, cursor: &mut usize, new: &[u8]) {
-        cursor_left(*cursor);
-        crate::print!("\x1b[K");
-        console::write_bytes(new);
-        buf.clear();
-        buf.extend_from_slice(new);
-        *cursor = buf.len();
-    }
-
     /// Читает строку; None — ввод отменён Ctrl+C.
     fn read_line(&mut self) -> Option<String> {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut cursor = 0usize;
+        let mut line = ShellLine::default();
         let mut hist = self.history.len();
-        let mut draft: Vec<u8> = Vec::new();
+        let mut draft = String::new();
         loop {
-            let event = keyboard::read_key();
-            match event.key {
+            match keyboard::read_key().key {
                 Key::Enter => {
                     crate::print!("\n");
                     break;
                 }
-                Key::Char(3) => {
+                Key::Char('\x03') => {
                     crate::print!("^C\n");
                     return None;
                 }
-                Key::Char(12) => {
+                Key::Char('\x0c') => {
                     console::clear();
                     self.prompt();
-                    console::write_bytes(&buf);
-                    cursor_left(buf.len() - cursor);
-                }
-                Key::Char(1) | Key::Home => {
-                    cursor_left(cursor);
-                    cursor = 0;
-                }
-                Key::Char(5) | Key::End => {
-                    if buf.len() > cursor {
-                        crate::print!("\x1b[{}C", buf.len() - cursor);
-                    }
-                    cursor = buf.len();
-                }
-                Key::Char(0x15) => {
-                    let tail = buf.split_off(cursor);
-                    cursor_left(cursor);
-                    crate::print!("\x1b[K");
-                    console::write_bytes(&tail);
-                    cursor_left(tail.len());
-                    buf = tail;
-                    cursor = 0;
-                }
-                Key::Char(c) if (0x20..0x7F).contains(&c) => {
-                    if buf.len() < MAX_LINE {
-                        buf.insert(cursor, c);
-                        console::write_bytes(&buf[cursor..]);
-                        cursor += 1;
-                        cursor_left(buf.len() - cursor);
-                    }
-                }
-                Key::Backspace if cursor > 0 => {
-                    cursor -= 1;
-                    buf.remove(cursor);
-                    crate::print!("\x08");
-                    console::write_bytes(&buf[cursor..]);
-                    crate::print!(" ");
-                    cursor_left(buf.len() - cursor + 1);
-                }
-                Key::Delete if cursor < buf.len() => {
-                    buf.remove(cursor);
-                    console::write_bytes(&buf[cursor..]);
-                    crate::print!(" ");
-                    cursor_left(buf.len() - cursor + 1);
-                }
-                Key::Left if cursor > 0 => {
-                    cursor -= 1;
-                    crate::print!("\x1b[D");
-                }
-                Key::Right if cursor < buf.len() => {
-                    cursor += 1;
-                    crate::print!("\x1b[C");
+                    line.redraw(console::print_fmt);
                 }
                 Key::Up if hist > 0 => {
                     if hist == self.history.len() {
-                        draft = buf.clone();
+                        draft = String::from(line.text());
                     }
                     hist -= 1;
-                    let line = self.history[hist].clone();
-                    Self::replace_line(&mut buf, &mut cursor, line.as_bytes());
+                    line.replace(&self.history[hist], console::print_fmt);
                 }
                 Key::Down if hist < self.history.len() => {
                     hist += 1;
-                    let line = if hist == self.history.len() { draft.clone() } else { self.history[hist].clone().into_bytes() };
-                    Self::replace_line(&mut buf, &mut cursor, &line);
+                    line.replace(self.history.get(hist).unwrap_or(&draft), console::print_fmt);
                 }
-                Key::Tab => self.complete(&mut buf, &mut cursor),
-                _ => {}
+                Key::Tab => self.complete(&mut line),
+                key => line.edit(key, console::print_fmt),
             }
         }
-        let line = String::from_utf8(buf).ok()?;
+        let line = line.finish();
         let trimmed = line.trim();
         if !trimmed.is_empty() && self.history.last().map(|s| s.as_str()) != Some(trimmed) {
             if self.history.len() == HISTORY_MAX {
@@ -372,14 +324,15 @@ impl Shell {
     }
 
     /// Автодополнение слова под курсором.
-    fn complete(&mut self, buf: &mut Vec<u8>, cursor: &mut usize) {
-        let start = buf[..*cursor].iter().rposition(|&b| b == b' ').map(|p| p + 1).unwrap_or(0);
-        let word = String::from_utf8_lossy(&buf[start..*cursor]).into_owned();
-        let first_word = !buf[..start].iter().any(|&b| b != b' ');
+    fn complete(&mut self, line: &mut ShellLine) {
+        let prefix = line.before();
+        let start = prefix.rfind(' ').map_or(0, |p| p + 1);
+        let word = &prefix[start..];
+        let first_word = prefix[..start].trim().is_empty();
         let mut candidates: Vec<String> = Vec::new();
         let (dir_part, name_part) = match word.rfind('/') {
             Some(p) => (String::from(&word[..=p]), String::from(&word[p + 1..])),
-            None => (String::new(), word.clone()),
+            None => (String::new(), String::from(word)),
         };
         if first_word && dir_part.is_empty() {
             for (name, _) in COMMANDS {
@@ -407,22 +360,15 @@ impl Shell {
         if candidates.is_empty() {
             return;
         }
-        let mut common = candidates[0].clone();
-        for c in &candidates[1..] {
-            let len = common.bytes().zip(c.bytes()).take_while(|(a, b)| a.eq_ignore_ascii_case(b)).count();
-            common.truncate(len);
+        let mut common = candidates[0].as_str();
+        for candidate in &candidates[1..] {
+            common = common_prefix(common, candidate);
         }
         if candidates.len() > 1 {
-            common = String::from(common.trim_end_matches([' ', '/']));
+            common = common.trim_end_matches([' ', '/']);
         }
         if common.len() > name_part.len() {
-            let suffix = &common.as_bytes()[name_part.len()..];
-            for (i, &b) in suffix.iter().enumerate() {
-                buf.insert(*cursor + i, b);
-            }
-            console::write_bytes(&buf[*cursor..]);
-            *cursor += suffix.len();
-            cursor_left(buf.len() - *cursor);
+            line.insert(&common[name_part.len()..], console::print_fmt);
         } else if candidates.len() > 1 {
             crate::print!("\n");
             for c in &candidates {
@@ -430,8 +376,7 @@ impl Shell {
             }
             crate::print!("\n");
             self.prompt();
-            console::write_bytes(buf);
-            cursor_left(buf.len() - *cursor);
+            line.redraw(console::print_fmt);
         }
     }
 
@@ -508,6 +453,11 @@ impl Shell {
         }
         let mut output = None;
         let mut pids = Vec::with_capacity(commands.len());
+        // WP11.3.3: место в таблице заданий резервируем до запуска: Ctrl+Z
+        // остановит первую стадию (она foreground), и shell зарегистрирует
+        // её как stopped job вместо зависания в wait. Остальные стадии без
+        // групп процессов не останавливаются и соберутся reap_background.
+        let can_register = self.jobs.reserve_start().is_ok();
         tty::flush();
         // Start consumers first. Each endpoint moves straight into its owner's
         // descriptor table: the shell never retains a spare writer that hides EOF.
@@ -522,45 +472,107 @@ impl Shell {
                 output = Some(write);
             }
             match process::spawn_with_files(&path, &args, &self.cwd, files, index == 0) {
-                Ok(pid) => pids.push(pid),
+                Ok(pid) => pids.push((pid, args[0].clone())),
                 Err(e) => {
                     drop(output);
-                    for &pid in &pids {
+                    for &(pid, _) in &pids {
                         let _ = process::kill(pid);
                     }
-                    for pid in pids {
+                    for (pid, _) in pids {
                         let _ = process::wait(Some(pid));
                     }
                     return errln!("{}: {}", args[0], errno::describe(e));
                 }
             }
         }
-        for pid in pids.into_iter().rev() {
-            match process::wait(Some(pid)) {
-                Ok((_, 0)) | Ok((_, abi::sys::EXIT_INTERRUPTED)) => {}
-                Ok((_, code)) => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
-                Err(e) => errln!("wait: {}", errno::describe(e)),
+        for (pid, name) in pids.into_iter().rev() {
+            if self.wait_foreground(pid, &name, can_register) {
+                // Стадия остановлена и зарегистрирована заданием: приглашение
+                // возвращается, остальные стадии доживут в фоне.
+                return;
             }
         }
+    }
+
+    /// WP11.3.3: ожидание foreground-задачи через `waitpid(WUNTRACED)`.
+    /// Выход печатается как раньше; остановка (Ctrl+Z → SIGTSTP или внешний
+    /// SIGSTOP) регистрирует задачу заданием `jobs` и возвращает `true` —
+    /// shell снова показывает приглашение, `fg`/`bg` продолжают задачу.
+    /// `can_register` — место в таблице заданий зарезервировано до запуска
+    /// (`reserve_start`); без места задача всё равно останавливается, но
+    /// продолжить её можно только `kill -CONT <pid>`, о чём печатается.
+    /// Продолжение извне (WCONTINUED) ожидание не прерывает.
+    fn wait_foreground(&mut self, pid: Pid, name: &str, can_register: bool) -> bool {
+        let result = loop {
+            match process::waitpid(Some(pid),
+                abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
+                Ok(Some((_, status))) if abi::sys::wait::wifcontinued(status) => continue,
+                other => break other,
+            }
+        };
         scheduler::set_foreground(0);
+        match result {
+            Ok(Some((_, status))) if abi::sys::wait::wifstopped(status) => {
+                let sig = abi::sys::wait::wstopsig(status);
+                if can_register {
+                    let id = self.jobs.started(pid, String::from(name));
+                    crate::println!("[%{}] {} stopped (signal {})", id, name, sig);
+                } else {
+                    crate::println!("[{}] {} stopped (signal {}); jobs table full, resume with 'kill -CONT {}'",
+                        pid, name, sig, pid);
+                }
+                true
+            }
+            Ok(Some((_, status))) => {
+                match abi::sys::wait::wexitstatus(status) {
+                    0 | abi::sys::EXIT_INTERRUPTED => {}
+                    code => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
+                }
+                false
+            }
+            Ok(None) => {
+                errln!("wait: no wait event");
+                false
+            }
+            Err(e) => {
+                errln!("wait: {}", errno::describe(e));
+                false
+            }
+        }
     }
 
     fn run_program(&mut self, name: &str, args: &[&str], background: bool) {
         let Some(path) = self.find_program(name) else {
             return errln!("{}: command not found (try 'help' or 'ls /bin')", name);
         };
-        if background {
+        // WP11.3.3: место в таблице заданий нужно и foreground-программе —
+        // Ctrl+Z превратит её в stopped job. Резерв до запуска; если таблица
+        // полна, программа всё равно работает (остановка честно скажет, что
+        // продолжить можно только kill -CONT), фон при полной таблице, как
+        // раньше, не запускается.
+        let can_register = if background {
             // Children may exit while read_line waits at the prompt.
             self.reap_background();
             match self.jobs.reserve_start() {
-                Ok(()) => {}
+                Ok(()) => true,
                 Err(StartError::Limit) => return errln!("jobs: background job limit or ID limit reached"),
                 Err(StartError::NoMemory) => return errln!("jobs: cannot reserve a background job"),
             }
-        }
+        } else {
+            self.jobs.reserve_start().is_ok()
+        };
         let mut argv = vec![process::program_name(&path)];
         argv.extend(args.iter().map(|a| String::from(*a)));
-        let pid = match process::spawn(&path, &argv, &self.cwd) {
+        // Foreground PID ставится при вставке задачи, до её первого запуска:
+        // Ctrl+Z/Ctrl+C и tty-ввод с самого начала адресованы программе, а не
+        // теряются в окне между spawn и set_foreground.
+        let spawned = if background {
+            process::spawn(&path, &argv, &self.cwd)
+        } else {
+            tty::flush();
+            process::spawn_with_files(&path, &argv, &self.cwd, vfs::FileTable::new_std(), true)
+        };
+        let pid = match spawned {
             Ok(pid) => pid,
             Err(e) => return errln!("{}: {}", name, errno::describe(e)),
         };
@@ -569,15 +581,8 @@ impl Shell {
             self.jobs.started(pid, argv.remove(0));
             return;
         }
-        tty::flush();
-        scheduler::set_foreground(pid);
-        let result = process::wait(Some(pid));
-        scheduler::set_foreground(0);
-        match result {
-            Ok((_, 0)) | Ok((_, abi::sys::EXIT_INTERRUPTED)) => {}
-            Ok((_, code)) => crate::println!("\x1b[2m[exit code {}]\x1b[0m", code),
-            Err(e) => errln!("wait: {}", errno::describe(e)),
-        }
+        let prog = argv.remove(0);
+        self.wait_foreground(pid, &prog, can_register);
     }
 
     fn change_env(&self, name: &str, value: Option<&str>) {
@@ -592,7 +597,37 @@ impl Shell {
         }
     }
 
+    /// WP10.6.2: привилегированная команда — только root. Shell пока
+    /// задача ядра с uid 0 и не затронут; проверка — подготовка к
+    /// не-root shell (WP10.6.6). Возвращает true, если можно выполнять.
+    fn require_root(&mut self, cmd: &str) -> bool {
+        if scheduler::with_current(|t| t.uid) == 0 {
+            return true;
+        }
+        errln!("{}: {} (root only)", cmd, errno::describe(errno::EPERM));
+        false
+    }
+
     fn builtin(&mut self, cmd: &str, args: &[&str]) -> bool {
+        // WP10.6.2: root-only по факту кода — код ядра и модули
+        // (insmod/rmmod/modcall/livepatch/kexec), сырая память и диск
+        // (dumpcat mem, diskbench), точная база ядра (kaslr; в /proc она
+        // отредактирована), снимок всего экрана, ремонт тома (fsck
+        // освобождает кластеры), намеренные аварии и ядерные стенды
+        // (crash/ktest/wp86check/demo/lockbench/pmsleepcheck/
+        // idleirqcheck), питание машины. Файловые команды не гейтятся:
+        // права на файлы — WP10.6.4. Смешанные команды (mouse/theme/
+        // accent/net/affinity) проверяют root в точке мутации, чтение
+        // у них открыто; kill идёт через проверку владельца в process.
+        const ROOT_ONLY: &[&str] = &[
+            "fsck", "kaslr", "screenshot", "crash", "dumpcat", "diskbench",
+            "insmod", "rmmod", "modcall", "livepatch", "kexec", "ktest",
+            "wp86check", "demo", "lockbench", "pmsleepcheck",
+            "idleirqcheck", "reboot", "shutdown", "poweroff", "halt",
+        ];
+        if ROOT_ONLY.contains(&cmd) && !self.require_root(cmd) {
+            return true;
+        }
         match cmd {
             "help" | "?" => self.cmd_help(),
             "echo" => outln!(self, "{}", args.join(" ")),
@@ -635,6 +670,7 @@ impl Shell {
                 outln!(self, "{:04}-{:02}-{:02} {:02}:{:02}:{:02} (RTC)", t.year, t.month, t.day, t.hour, t.minute, t.second);
             }
             "meminfo" | "free" => self.cmd_meminfo(),
+            "kaslr" => outln!(self, "{}", crate::kaslr::shell_line()),
             "notes" => self.cmd_notes(),
             "sysinfo" => self.cmd_sysinfo(),
             "screenshot" => self.cmd_screenshot(args),
@@ -642,12 +678,30 @@ impl Shell {
             "theme" => self.cmd_theme(args),
             "accent" => self.cmd_accent(args),
             "ps" => self.cmd_ps(),
+            "id" => self.cmd_id(),
+            "whoami" => {
+                let uid = scheduler::with_current(|t| t.uid);
+                if uid == 0 { outln!(self, "root"); } else { outln!(self, "{}", uid); }
+            }
             "jobs" => self.cmd_jobs(args),
+            "fg" => self.cmd_fg_bg(args, true),
+            "bg" => self.cmd_fg_bg(args, false),
             "kill" => self.cmd_kill(args),
             "sleep" => match args.first().and_then(|a| parse_number(a)) {
                 Some(ms) => time::sleep_ms(ms),
                 None => errln!("usage: sleep <milliseconds>"),
             },
+            #[cfg(feature="wp87-witness")]
+            "pmsleepcheck"|"idleirqcheck" => {
+                let result = match args {
+                    [slot,ticket] => match (slot.parse::<u32>(),ticket.parse::<u32>()) {
+                        (Ok(s), Ok(t)) => crate::time::audit::run(s,t,cmd=="idleirqcheck"),
+                        _ => Err("invalid argument"),
+                    },
+                    _ => Err("expected slot and ticket"),
+                };
+                if let Err(why)=result {crate::serial_println!("wp87: UNOBSERVED {}",why);}
+            }
             "cpuinfo" => self.cmd_cpuinfo(),
             "colors" => self.cmd_colors(),
             "wp86check" => self.cmd_wp86check(args),
@@ -655,12 +709,13 @@ impl Shell {
             "crash" => self.cmd_crash(args),
             "dumpcat" => self.cmd_dumpcat(args),
             "diskbench" => self.cmd_diskbench(),
-            "net" => self.cmd_net(),
+            "net" => self.cmd_net(args),
             "insmod" => self.cmd_insmod(args),
             "rmmod" => self.cmd_rmmod(args),
             "lsmod" => self.cmd_lsmod(),
             "modcall" => self.cmd_modcall(args),
             "livepatch" => self.cmd_livepatch(args),
+            "kexec" => self.cmd_kexec(args),
             "ktest" => self.cmd_ktest(args),
             "ping" => self.cmd_ping(args),
             "ping6" => self.cmd_ping6(args),
@@ -679,20 +734,8 @@ impl Shell {
                 "QAH {} x86_64 - UEFI loader, higher-half kernel, preemptive scheduler, FAT, ELF ring 3 (Rust, no crates)",
                 env!("CARGO_PKG_VERSION")
             ),
-            "reboot" => {
-                if let Err(e) = vfs::shutdown() {
-                    errln!("sync: {}", errno::describe(e));
-                }
-                crate::println!("Rebooting...");
-                acpi::reboot();
-            }
-            "shutdown" | "poweroff" | "halt" => {
-                if let Err(e) = vfs::shutdown() {
-                    errln!("sync: {}", errno::describe(e));
-                }
-                crate::println!("Powering off...");
-                acpi::shutdown();
-            }
+            "reboot" => power_transition("reboot", "Rebooting...", acpi::reboot),
+            "shutdown" | "poweroff" | "halt" => power_transition("shutdown", "Powering off...", acpi::shutdown),
             "exit" | "logout" => errln!("the shell is PID 1 and cannot exit; use 'shutdown' or 'reboot'"),
             _ => return false,
         }
@@ -714,7 +757,7 @@ impl Shell {
             .unwrap_or_default();
         outln!(self, "{}Programs in /bin (ring 3):{} {}", bold, reset, programs.join(" "));
         outln!(self, "Run a program by name; append '&' to run it in the background.");
-        outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+L clears.");
+        outln!(self, "Keys: Tab completes, Up/Down history, Ctrl+C interrupts, Ctrl+Z stops the foreground job (fg/bg resumes), Ctrl+L clears. Alt+Shift: EN/RU.");
         outln!(self, "Redirect built-in output with '> file' or '>> file'.");
         outln!(self, "Use $NAME for an exported value. Single quotes and backslash preserve literals.");
     }
@@ -953,6 +996,9 @@ impl Shell {
     fn cmd_mouse(&mut self, args: &[&str]) {
         match args.first().and_then(|a| parse_number(a)) {
             Some(v) => {
+                // WP10.6.2: чувствительность мыши глобальна — запись root-only,
+                // как SYS_SETTINGS_SET; показ текущего значения открыт.
+                if !self.require_root("mouse") { return; }
                 crate::mouse::set_sensitivity(v as u32);
                 outln!(self, "mouse sensitivity: {}%", crate::mouse::sensitivity());
             }
@@ -979,6 +1025,8 @@ impl Shell {
             );
             return;
         };
+        // WP10.6.2: тема глобальна — смена root-only (чтение выше открыто).
+        if !self.require_root("theme") { return; }
         crate::theme::set_theme(idx);
         outln!(
             self,
@@ -1001,6 +1049,8 @@ impl Shell {
             );
             return;
         };
+        // WP10.6.2: акцент глобален — смена root-only (чтение выше открыто).
+        if !self.require_root("accent") { return; }
         crate::theme::set_accent(idx);
         outln!(
             self,
@@ -1139,9 +1189,16 @@ impl Shell {
         }
         // Format without subscribing to scheduler state and before borrowing
         // the shell emitter (which can collect a redirected listing).
+        // WP11.3.1: остановленное задание видно в jobs. PID ещё не забран
+        // wait (state Running), поэтому смотреть его в таблице задач можно;
+        // после reap запись историческая и туда не заглядываем.
+        let stopped: alloc::vec::Vec<u32> = scheduler::snapshot()
+            .iter().filter(|t| t.stopped).map(|t| t.pid).collect();
         let mut listing = String::new();
         for job in self.jobs.rows() {
             let _ = match job.state {
+                JobState::Running if stopped.contains(&job.pid) =>
+                    writeln!(listing, "%{} pid={} stopped {}", job.id, job.pid, job.name),
                 JobState::Running => writeln!(listing, "%{} pid={} running {}", job.id, job.pid, job.name),
                 JobState::Done(code) => writeln!(listing, "%{} pid={} done({}) {}", job.id, job.pid, code, job.name),
             };
@@ -1149,20 +1206,33 @@ impl Shell {
         out!(self, "{}", listing);
     }
 
+    /// WP10.6.1: идентичность shell; имён пользователей ещё нет (10.6.6),
+    /// поэтому имя есть только у root, остальные — числом.
+    fn cmd_id(&mut self) {
+        let (uid, gid) = scheduler::with_current(|t| (t.uid, t.gid));
+        if uid == 0 && gid == 0 {
+            outln!(self, "uid=0(root) gid=0(root) groups=0(root)");
+        } else {
+            outln!(self, "uid={} gid={} groups={}", uid, gid, gid);
+        }
+    }
+
     fn cmd_ps(&mut self) {
         let ticks = time::ticks().max(1);
         let tasks = scheduler::snapshot();
         let fg = scheduler::foreground();
-        outln!(self, "{:>4} {:>4}  {:<6} {:<7} {:>5} {:>9} {:>7} {:>7} {:>4}  NAME", "PID", "PPID", "TYPE", "STATE", "CPU%", "TIME", "RSS", "PEAK", "HOME");
+        outln!(self, "{:>4} {:>4} {:>5} {:>5}  {:<6} {:<7} {:>5} {:>9} {:>7} {:>7} {:>4}  NAME", "PID", "PPID", "UID", "GID", "TYPE", "STATE", "CPU%", "TIME", "RSS", "PEAK", "HOME");
         for t in tasks {
             let life = ticks.saturating_sub(t.start_tick).max(1);
             outln!(
                 self,
-                "{:>4} {:>4}  {:<6} {:<7} {:>5} {:>9} {:>5}K {:>5}K {:>4}  {}{}",
+                "{:>4} {:>4} {:>5} {:>5}  {:<6} {:<7} {:>5} {:>9} {:>5}K {:>5}K {:>4}  {}{}",
                 t.pid,
                 t.parent,
+                t.uid,
+                t.gid,
                 if t.kind == TaskKind::User { "user" } else { "kernel" },
-                t.state.label(),
+                if t.stopped { "stopped" } else { t.state.label() },
                 (t.cpu_ticks * 100 / life).min(100),
                 format_duration(t.cpu_ticks * 1000 / time::HZ),
                 t.user_pages * 4,
@@ -1174,17 +1244,146 @@ impl Shell {
         }
     }
 
-    fn cmd_kill(&mut self, args: &[&str]) {
-        if args.is_empty() {
-            return errln!("usage: kill <pid...>");
+    /// WP11.3.2: разрешает спецификацию задания: `%n`, `%+`/`%%` (текущее)
+    /// или голый номер. Возвращает (id, pid, name) живого задания; ошибки
+    /// печатает сам с именем команды `cmd`.
+    fn resolve_job(&mut self, cmd: &str, spec: Option<&str>) -> Option<(u64, Pid, String)> {
+        self.reap_background();
+        let job = match spec {
+            None | Some("%+") | Some("%%") => match self.jobs.current() {
+                Some(job) => job,
+                None => {
+                    errln!("{}: no current job", cmd);
+                    return None;
+                }
+            },
+            Some(spec) => {
+                let digits = spec.strip_prefix('%').unwrap_or(spec);
+                match digits.parse::<u64>().ok().and_then(|id| self.jobs.by_id(id)) {
+                    Some(job) => job,
+                    None => {
+                        errln!("{}: {}: no such job", cmd, spec);
+                        return None;
+                    }
+                }
+            }
+        };
+        if let JobState::Done(code) = job.state {
+            errln!("{}: %{}: job has terminated (exit code {})", cmd, job.id, code);
+            return None;
         }
-        for arg in args {
-            match arg.parse::<Pid>() {
-                Ok(pid) => match process::kill(pid) {
-                    Ok(()) => outln!(self, "kill: sent to {}", pid),
-                    Err(e) => errln!("kill: {}: {}", pid, errno::describe(e)),
-                },
-                Err(_) => errln!("kill: {}: not a pid", arg),
+        Some((job.id, job.pid, job.name.clone()))
+    }
+
+    /// WP11.3.2: `fg [%n]` — SIGCONT и ожидание на переднем плане (статус
+    /// выхода печатается, повторная остановка возвращает управление shell);
+    /// `bg [%n]` — SIGCONT без ожидания. Без аргумента — текущее задание.
+    fn cmd_fg_bg(&mut self, args: &[&str], foreground: bool) {
+        let cmd = if foreground { "fg" } else { "bg" };
+        if args.len() > 1 {
+            return errln!("usage: {} [%n]", cmd);
+        }
+        let Some((id, pid, name)) = self.resolve_job(cmd, args.first().copied()) else {
+            return;
+        };
+        // Незабранные stop/continued-события прошлого фона не должны
+        // приниматься за новую остановку после нашего SIGCONT. Выход,
+        // случившийся прямо сейчас, не теряем: задание помечается done.
+        loop {
+            match process::waitpid(Some(pid), abi::sys::wait::WNOHANG
+                | abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
+                Ok(Some((_, status))) if abi::sys::wait::wifexited(status) => {
+                    let code = abi::sys::wait::wexitstatus(status);
+                    self.jobs.reaped(pid, code);
+                    outln!(self, "[%{}] {} done, exit code {}", id, name, code);
+                    return;
+                }
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        if let Err(e) = process::signal(pid, abi::sys::signals::SIGCONT) {
+            return errln!("{}: %{}: {}", cmd, id, errno::describe(e));
+        }
+        if !foreground {
+            outln!(self, "bg: %{} {} running in background", id, name);
+            return;
+        }
+        outln!(self, "fg: %{} {}", id, name);
+        tty::flush();
+        scheduler::set_foreground(pid);
+        let result = loop {
+            match process::waitpid(Some(pid), abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
+                // Продолжение от нашего SIGCONT — ждём дальше.
+                Ok(Some((_, status))) if abi::sys::wait::wifcontinued(status) => continue,
+                other => break other,
+            }
+        };
+        scheduler::set_foreground(0);
+        match result {
+            Ok(Some((_, status))) if abi::sys::wait::wifstopped(status) => {
+                outln!(self, "[%{}] {} stopped (signal {})", id, name, abi::sys::wait::wstopsig(status));
+            }
+            Ok(Some((_, status))) => {
+                let code = abi::sys::wait::wexitstatus(status);
+                self.jobs.reaped(pid, code);
+                outln!(self, "[%{}] {} done, exit code {}", id, name, code);
+            }
+            Ok(None) => errln!("fg: %{}: no wait event", id),
+            Err(e) => errln!("fg: %{}: {}", id, errno::describe(e)),
+        }
+    }
+
+    fn cmd_kill(&mut self, args: &[&str]) {
+        // WP11.3.2: kill [-SIG] <pid|%n...>; без сигнала — прежний KILL.
+        let (sig, targets) = match args.split_first() {
+            Some((first, rest)) if first.starts_with('-') && first.len() > 1 => {
+                let name = first[1..].strip_prefix("SIG").unwrap_or(&first[1..]);
+                let sig = match name {
+                    "KILL" => abi::sys::signals::SIGKILL,
+                    "STOP" => abi::sys::signals::SIGSTOP,
+                    "CONT" => abi::sys::signals::SIGCONT,
+                    "TSTP" => abi::sys::signals::SIGTSTP,
+                    "TERM" => abi::sys::signals::SIGTERM,
+                    "INT" => abi::sys::signals::SIGINT,
+                    "USR1" => abi::sys::signals::SIGUSR1,
+                    "USR2" => abi::sys::signals::SIGUSR2,
+                    other => match other.parse::<u32>() {
+                        Ok(n) if (1..21).contains(&n) => n,
+                        _ => return errln!("kill: {}: unknown signal", first),
+                    },
+                };
+                (sig, rest)
+            }
+            _ => (abi::sys::signals::SIGKILL, args),
+        };
+        if targets.is_empty() {
+            return errln!("usage: kill [-SIG] <pid|%n...>");
+        }
+        for arg in targets {
+            let pid = if arg.starts_with('%') {
+                match self.resolve_job("kill", Some(arg)) {
+                    Some((_, pid, _)) => pid,
+                    None => continue,
+                }
+            } else {
+                match arg.parse::<Pid>() {
+                    Ok(pid) => pid,
+                    Err(_) => {
+                        errln!("kill: {}: not a pid", arg);
+                        continue;
+                    }
+                }
+            };
+            let sent = if sig == abi::sys::signals::SIGKILL {
+                process::kill(pid)
+            } else {
+                process::signal(pid, sig)
+            };
+            match sent {
+                Ok(()) if sig == abi::sys::signals::SIGKILL => outln!(self, "kill: sent to {}", pid),
+                Ok(()) => outln!(self, "kill: signal {} sent to {}", sig, pid),
+                Err(e) => errln!("kill: {}: {}", pid, errno::describe(e)),
             }
         }
     }
@@ -1208,15 +1407,20 @@ impl Shell {
             let ids: Vec<String> = a.cpus.as_slice().iter().map(|id| alloc::format!("{}", id)).collect();
             outln!(self, "MADT APIC IDs: {}{}", ids.join(", "), if a.cpus.truncated { " (truncated)" } else { "" });
         }
-        outln!(
-            self,
-            "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
-            interrupts::apic::id(),
-            cpus,
-            crate::smp::online_cpus(),
-            interrupts::timer_source(),
-            time::HZ
-        );
+        if time::tickless() {
+            outln!(self, "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: TSC-deadline, tickless",
+                    interrupts::apic::id(), cpus, crate::smp::online_cpus());
+        } else {
+            outln!(
+                self,
+                "local APIC id {} (ACPI reports {} CPU(s), {} online), timer: {:?} at {} Hz",
+                interrupts::apic::id(),
+                cpus,
+                crate::smp::online_cpus(),
+                interrupts::timer_source(),
+                time::HZ
+            );
+        }
         let pc = percpu::current();
         outln!(
             self,
@@ -1231,9 +1435,9 @@ impl Shell {
         outln!(self, "tlb shootdown: {} requests, {} AP flushes, {} lazy syncs", req, inv, syn);
         if inv > 0 { outln!(self, "tlb: AP shootdown active"); }
         outln!(self, "ahci msi: vector {:#x}, {} interrupts", interrupts::VECTOR_AHCI, crate::ahci::irq_count());
-        match crate::net::e1000::irq_line() {
-            Some(line) => outln!(self, "e1000 irq: IOAPIC GSI {}, {} interrupts", line, crate::net::e1000::irq_count()),
-            None => outln!(self, "e1000 msi: vector {:#x}, {} interrupts", interrupts::VECTOR_E1000, crate::net::e1000::irq_count()),
+        match crate::net::backend_irq_line() {
+            Some(line) => outln!(self, "e1000 irq: IOAPIC GSI {}, {} interrupts", line, crate::net::irq_count()),
+            None => outln!(self, "e1000 msi: vector {:#x}, {} interrupts", interrupts::VECTOR_E1000, crate::net::irq_count()),
         }
         outln!(self, "tlb epoch: {}", crate::tlb::epoch());
     }
@@ -1267,6 +1471,16 @@ impl Shell {
             Some("ud") => unsafe { core::arch::asm!("ud2") },
             // WP3.3: паника ядра — проверка пути дампа (panic.rs -> crashdump).
             Some("panic") => panic!("deliberate panic from the shell (crash panic)"),
+            // WP10.5: переполнение буфера портит канарейку; эпилог обязан
+            // уйти в __stack_chk_fail -> паника "stack smashing detected".
+            Some("stack-smash") => {
+                crate::println!("smashing a kernel stack canary (stack protector must panic)");
+                core::hint::black_box(crate::stack_protector::deliberate_smash());
+            }
+            Some("marker") => match crate::crashdump::arm_marker() {
+                Ok(phys) => outln!(self, "crash marker: heap page phys {:#x} magic {} (after reboot: dumpcat mem {:#x} 64)", phys, crate::crashdump::MARKER_MAGIC, phys),
+                Err(e) => errln!("crash marker: {}", e),
+            },
             Some("hang-ap") => {
                 crate::smp::arm_crash_sample();
                 outln!(self, "crash NMI: IF=0 test armed for next fatal stop");
@@ -1283,7 +1497,7 @@ impl Shell {
                 }
                 time::sleep_ms(1000);
             }
-            _ => errln!("usage: crash <bp|ud|pf|df|panic|hang-ap>"),
+            _ => errln!("usage: crash <bp|ud|pf|df|panic|hang-ap|stack-smash|marker>"),
         }
     }
 
@@ -1373,18 +1587,25 @@ impl Shell {
                 desktop::push_notification(&format!("lkm: {} loaded", m.name));
                 outln!(
                     self,
-                    "lkm: {} loaded at {:#x}-{:#x}: {} pages, {} relocations, {} kernel symbols, {} RELRO page(s)",
+                    "lkm: {} loaded at {:#x}-{:#x} (slot {}): {} pages, {} relocations, {} imported symbols, {} RELRO page(s); dependencies: {}",
                     m.name,
                     m.start,
                     m.end,
+                    m.slot,
                     m.pages,
                     m.relocs,
                     m.imports,
-                    m.relro_pages
+                    m.relro_pages,
+                    if m.deps.is_empty() { String::from("none") } else { m.deps.join(", ") }
                 );
             }
             Err(e) => {
                 Self::lkm_error("insmod", path, &e);
+                #[cfg(feature = "wp94-module-heap")]
+                if e.slot_retained {
+                    errln!("insmod: slot retained, module frames in use: {}", crate::lkm::frames_in_use());
+                    return;
+                }
                 errln!("insmod: rolled back, module frames in use: {}", crate::lkm::frames_in_use());
             }
         }
@@ -1396,35 +1617,59 @@ impl Shell {
             return;
         };
         match crate::lkm::unload(name) {
-            Ok(u) => outln!(
-                self,
-                "lkm: {} unloaded: freed {} frames ({} pages + {} page table), {} frames leaked, slot {}; module frames in use: {}",
-                name,
-                u.pages + u.tables,
-                u.pages,
-                u.tables,
-                u.leaked,
-                if u.slot_clear { "clear" } else { "NOT CLEAR" },
-                crate::lkm::frames_in_use()
-            ),
+            Ok(u) => {
+                outln!(
+                    self,
+                    "lkm: {} unloaded: freed {} frames ({} pages + {} page table), {} frames leaked, slot {}; module frames in use: {}",
+                    name,
+                    u.pages + u.tables,
+                    u.pages,
+                    u.tables,
+                    u.leaked,
+                    if u.slot_clear { "clear" } else { "NOT CLEAR" },
+                    crate::lkm::frames_in_use()
+                );
+                #[cfg(feature = "wp94-module-heap")]
+                if let Some(bytes) = u.reclaimed_heap_bytes {
+                    outln!(self, "lkm: {} leaked {} bytes, reclaimed {} bytes", name, bytes, bytes);
+                }
+            }
             Err(e) => Self::lkm_error("rmmod", name, &e),
         }
     }
 
     fn cmd_lsmod(&mut self) {
         let modules = crate::lkm::list();
-        outln!(self, "{:<12} {:<37} {:>5} {:>6} {:>7} {:>5}", "MODULE", "RANGE", "PAGES", "RELOCS", "IMPORTS", "USERS");
+        #[cfg(feature = "wp94-module-heap")]
+        {
+            outln!(self, "{:<14} {:<37} {:>5} {:>6} {:>7} {:>5} {:>10} {}",
+                "MODULE", "RANGE", "PAGES", "RELOCS", "IMPORTS", "USERS", "HEAP_BYTES", "DEPS");
+            for m in &modules {
+                let bytes = m.heap_bytes.map_or_else(|| String::from("—"), |n| format!("{n}"));
+                let deps = if m.deps.is_empty() { String::from("-") } else { m.deps.join(",") };
+                outln!(
+                    self,
+                    "{:<14} {:#x}-{:#x} {:>5} {:>6} {:>7} {:>5} {:>10} {}",
+                    m.name, m.start, m.end, m.pages, m.relocs, m.imports, m.users, bytes, deps
+                );
+            }
+        }
+        #[cfg(not(feature = "wp94-module-heap"))]
+        outln!(self, "{:<12} {:<37} {:>5} {:>6} {:>7} {:>5} {}", "MODULE", "RANGE", "PAGES", "RELOCS", "IMPORTS", "USERS", "DEPS");
+        #[cfg(not(feature = "wp94-module-heap"))]
         for m in &modules {
+            let deps = if m.deps.is_empty() { String::from("-") } else { m.deps.join(",") };
             outln!(
                 self,
-                "{:<12} {:#x}-{:#x} {:>5} {:>6} {:>7} {:>5}",
+                "{:<12} {:#x}-{:#x} {:>5} {:>6} {:>7} {:>5} {}",
                 m.name,
                 m.start,
                 m.end,
                 m.pages,
                 m.relocs,
                 m.imports,
-                m.users
+                m.users,
+                deps
             );
         }
         outln!(self, "{} module(s), {} frames held by modules", modules.len(), crate::lkm::frames_in_use());
@@ -1463,6 +1708,8 @@ impl Shell {
                 ),
                 None => errln!("livepatch: {} {}: CPUs disagree: {}", rep.target, what, Self::lp_values(&rep.values)),
             },
+            // WP9.2 приёмка: отказ проверки ABI печатается ровно так.
+            Err(e) if e.abi_mismatch => errln!("livepatch: ABI mismatch: {}", e.detail),
             Err(e) => errln!("livepatch: {}: {} ({})", what, errno::describe(e.code), e.detail),
         }
     }
@@ -1474,23 +1721,52 @@ impl Shell {
                 if rows.is_empty() {
                     outln!(self, "livepatch: no active patches");
                 }
-                for (name, addr, active, entry) in rows {
-                    if let Some((label, repl)) = active {
-                        outln!(
+                for row in rows {
+                    match &row.draining {
+                        None => outln!(
                             self,
                             "  {} at {:#x}: PATCHED -> {} ({:#x}); entry byte {:#04x}",
-                            name,
-                            addr,
-                            label,
-                            repl,
-                            entry
-                        );
+                            row.target,
+                            row.addr,
+                            row.label,
+                            row.replacement,
+                            row.entry
+                        ),
+                        // WP9.3.3: вход уже NOP, pin модуля удерживается
+                        // до выхода задач из замены.
+                        Some((blockers, incomplete)) => {
+                            let who = blockers
+                                .iter()
+                                .map(|pid| format!("pid {}", pid))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            outln!(
+                                self,
+                                "  {} at {:#x}: DRAINING (was -> {}); entry byte {:#04x}; blocked by {}; {} incomplete scan(s)",
+                                row.target,
+                                row.addr,
+                                row.label,
+                                row.entry,
+                                who,
+                                incomplete
+                            );
+                        }
                     }
                 }
             }
             ["test"] => match crate::livepatch::self_test() {
                 Ok(msg) => outln!(self, "livepatch: self-test OK: {}", msg),
                 Err(e) => errln!("livepatch: self-test FAILED: {}", e),
+            },
+            // WP9.2: основной путь — цели и замены из .cos_patch модуля.
+            ["apply", module] => match crate::livepatch::apply_module(module) {
+                Ok(reports) => {
+                    for rep in reports {
+                        let what = format!("-> {}", rep.label);
+                        self.lp_result(&what, Ok(rep));
+                    }
+                }
+                Err(e) => self.lp_result("apply", Err(e)),
             },
             ["apply", target, spec] => match spec.split_once(':') {
                 Some((module, symbol)) => {
@@ -1504,11 +1780,92 @@ impl Shell {
                 let r = crate::livepatch::revert(target);
                 self.lp_result("reverted", r);
             }
-            _ => errln!("usage: livepatch [status|test|apply <function> <module>:<symbol>|revert <function>]"),
+            // WP9.3.1: стенд спящего внутри lp_demo_wait (семантика до drain).
+            ["sleep-spawn"] => match crate::livepatch::sleeper_spawn() {
+                Ok(pid) => outln!(self, "livepatch: sleeper pid {} blocked inside lp_demo_wait", pid),
+                Err(e) => errln!("livepatch: sleep-spawn: {} ({})", errno::describe(e.code), e.detail),
+            },
+            ["sleep-call"] => match crate::livepatch::sleeper_new_call() {
+                Ok(v) => outln!(
+                    self,
+                    "livepatch: new call lp_demo_wait(20) = {}, sleeper still blocked in old code",
+                    v
+                ),
+                Err(e) => errln!("livepatch: sleep-call: {} ({})", errno::describe(e.code), e.detail),
+            },
+            ["sleep-wake"] => match crate::livepatch::sleeper_wake() {
+                Ok((value, _, true)) => outln!(
+                    self,
+                    "livepatch: sleeper in replacement returned {}",
+                    value
+                ),
+                Ok((old, Some(new), false)) => outln!(
+                    self,
+                    "livepatch: sleeper in old lp_demo_wait returned {}, new call {}",
+                    old, new
+                ),
+                Ok((old, None, false)) => {
+                    outln!(self, "livepatch: sleeper in old lp_demo_wait returned {}", old)
+                }
+                Err(e) => errln!("livepatch: sleep-wake: {} ({})", errno::describe(e.code), e.detail),
+            },
+            // WP9.3.4: kill спящего внутри цели/замены — выход из
+            // drain, который сам не проснётся; зомби с кадром модуля
+            // на мёртвом стеке блокером не считается.
+            ["sleep-kill"] => match crate::livepatch::sleeper_kill() {
+                Ok(rep) if rep.in_replacement => outln!(
+                    self,
+                    "livepatch: sleeper pid {} killed inside replacement; zombie stack dead, {} blocker(s) inside lpsleep",
+                    rep.pid,
+                    rep.module_blockers.unwrap_or(0)
+                ),
+                Ok(rep) => outln!(
+                    self,
+                    "livepatch: sleeper pid {} killed inside old lp_demo_wait; zombie stack dead",
+                    rep.pid
+                ),
+                Err(e) => errln!("livepatch: sleep-kill: {} ({})", errno::describe(e.code), e.detail),
+            },
+            // WP9.3.2: сканер стеков всех задач (блокеры диапазона).
+            ["stacks", name] => match crate::livepatch::scan_stacks(name) {
+                Ok(rep) => {
+                    let mut line = format!(
+                        "livepatch: stacks: {} task(s) inside {}",
+                        rep.blockers.len(),
+                        name
+                    );
+                    for b in &rep.blockers {
+                        line.push_str(&format!(" (pid {}, {})", b.pid, b.state));
+                    }
+                    if rep.incomplete > 0 {
+                        line.push_str(&format!("; {} incomplete scan(s)", rep.incomplete));
+                    }
+                    line.push_str(&format!("; scanned {} task(s)", rep.scanned));
+                    outln!(self, "{}", line);
+                }
+                Err(e) => errln!("livepatch: stacks: {} ({})", errno::describe(e.code), e.detail),
+            },
+            _ => errln!("usage: livepatch [status|test|apply <module>|apply <function> <module>:<symbol>|revert <function>|stacks <function|module>|sleep-spawn|sleep-call|sleep-wake|sleep-kill]"),
         }
     }
 
     // ---- WP6.2: замер диска ----
+
+    // ---- WP9.7.1/9.7.2: kexec --check/--stage (без перехода) ----
+
+    fn cmd_kexec(&mut self, args: &[&str]) {
+        match args {
+            ["--check", path] => match crate::kexec::check(&self.cwd, path) {
+                Ok(report) => outln!(self, "kexec: {report}"),
+                Err(reason) => errln!("kexec: {reason}"),
+            },
+            ["--stage", path] => match crate::kexec::stage(&self.cwd, path) {
+                Ok(report) => outln!(self, "kexec: {report}"),
+                Err(reason) => errln!("kexec: {reason}"),
+            },
+            _ => errln!("usage: kexec --check <path> | kexec --stage <path>"),
+        }
+    }
 
     fn cmd_diskbench(&mut self) {
         let (irqs, waits) = (crate::ahci::irq_count(), crate::ahci::irq_waits());
@@ -1550,18 +1907,82 @@ impl Shell {
                 Ok(()) => outln!(self, "crash dump cleared"),
                 Err(e) => errln!("dumpcat: clear: {}", errno::describe(e)),
             },
-            _ => errln!("usage: dumpcat [clear]"),
+            ["mem", addr] => self.cmd_dumpcat_mem(addr, None),
+            ["mem", addr, len] => self.cmd_dumpcat_mem(addr, Some(len)),
+            _ => errln!("usage: dumpcat [clear|mem <phys> [len]]"),
         }
     }
 
-    fn cmd_net(&mut self) {
+    fn cmd_dumpcat_mem(&mut self, addr: &str, len: Option<&str>) {
+        let parse = |text: &str| -> Option<u64> {
+            match text.strip_prefix("0x") {
+                Some(hex) => u64::from_str_radix(hex, 16).ok(),
+                None => text.parse().ok(),
+            }
+        };
+        let (Some(phys), len) = (parse(addr), len.map(parse)) else {
+            errln!("usage: dumpcat mem <phys> [len] (phys/len decimal or 0x hex)");
+            return;
+        };
+        let len = match len {
+            None => 256usize,
+            Some(Some(n)) if (1..=8192).contains(&n) => n as usize,
+            _ => {
+                errln!("dumpcat mem: len must be 1..=8192");
+                return;
+            }
+        };
+        match crate::crashdump::mem(phys, len) {
+            Ok(lines) => {
+                for line in lines {
+                    outln!(self, "{}", line);
+                }
+            }
+            Err(e) => errln!("{}", e),
+        }
+    }
+
+    fn cmd_net(&mut self, args: &[&str]) {
+        // WP9.6.2: stop/start/restart встроенного e1000 (стенд quiesce
+        // перед выносом драйвера в .ko); без аргумента — статус как раньше.
+        // WP10.6.2: управление устройством — root-only, статус открыт.
+        if matches!(args.first().copied(), Some("stop" | "start" | "restart"))
+            && !self.require_root("net")
+        {
+            return;
+        }
+        match args.first().copied() {
+            None => {}
+            Some("stop") => {
+                if let Err(e) = crate::net::stop_e1000() {
+                    errln!("{}", e);
+                }
+                return;
+            }
+            Some("start") => {
+                if let Err(e) = crate::net::start_e1000() {
+                    errln!("{}", e);
+                }
+                return;
+            }
+            Some("restart") => {
+                if let Err(e) = crate::net::restart_e1000() {
+                    errln!("{}", e);
+                }
+                return;
+            }
+            Some(_) => {
+                errln!("usage: net [stop|start|restart]");
+                return;
+            }
+        }
         if !crate::net::is_ready() {
             errln!("net: no network device");
             return;
         }
-        let (rx, tx, errs) = crate::net::e1000::stats();
+        let (rx, tx, errs) = crate::net::stats();
         outln!(self, "net: MAC {} link {}", crate::net::mac_str(&crate::net::mac()),
-            if crate::net::e1000::link_up() { "up" } else { "down" });
+            if crate::net::link_up() { "up" } else { "down" });
         let c = crate::net::config();
         outln!(self, "net: IP {} netmask {} gateway {} DNS {}",
             crate::net::ip_str(c.ip), crate::net::ip_str(c.netmask),
@@ -1610,6 +2031,10 @@ impl Shell {
             None => scheduler::current_pid(),
         };
         if let Some(mask) = args.get(1) {
+            // WP10.6.2: свою привязку менять можно, чужую — только root.
+            if pid != scheduler::current_pid() && !self.require_root("affinity") {
+                return;
+            }
             let mask = match scheduler::CpuSet::parse_hex(mask) {
                 Some(m) => m,
                 None => {

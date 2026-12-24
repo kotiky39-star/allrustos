@@ -57,29 +57,29 @@ impl VmaList {
         Self { areas: Vec::new() }
     }
 
-    /// Ищет свободный диапазон `len` байт (выровнен) выше `hint`.
-    /// Сканирует от `hint` (или 0x4000_0000) с шагом 4 KiB.
-    pub fn find_free(&self, len: u64, hint: u64) -> Option<u64> {
+    /// Ищет свободный диапазон `len` байт (выровнен) от `hint` вверх, целиком
+    /// ниже `limit`. WP10.2: вызывающий задаёт окно ASLR как [hint, limit),
+    /// поэтому поиск не уезжает в чужие окна при коллизии. Список отсортирован
+    /// по start: кандидат прыгает за каждую пересекающуюся область.
+    pub fn find_free(&self, len: u64, hint: u64, limit: u64) -> Option<u64> {
         let page: u64 = 4096;
-        let mut addr = if hint == 0 { 0x4000_0000 } else { hint };
-        addr = (addr + page - 1) & !(page - 1);
-        // Ограничение: не выше 0x7FFF_FFFF_F000 (стек ниже).
-        let limit: u64 = 0x0000_7FFF_FFFF_F000;
-        let mut attempts: u32 = 0;
-        while addr + len <= limit && attempts < 4096 {
-            let conflict = self.areas.iter().any(|v| v.start < addr + len && addr < v.end);
-            if !conflict {
-                return Some(addr);
+        let mut addr = hint.checked_add(page - 1)? & !(page - 1);
+        for v in &self.areas {
+            if v.end <= addr {
+                continue;
             }
-            // Прыгаем за конфликтующую область.
-            if let Some(v) = self.areas.iter().find(|v| v.start >= addr) {
-                addr = (v.end + page - 1) & !(page - 1);
-            } else {
-                addr += len;
+            if addr.checked_add(len).is_some_and(|end| end <= v.start) {
+                break;
             }
-            attempts += 1;
+            addr = v.end.checked_add(page - 1)? & !(page - 1);
         }
-        None
+        addr.checked_add(len).filter(|&end| end <= limit).map(|_| addr)
+    }
+
+    /// Пересекается ли [start, end) с какой-либо областью (WP10.2: проверка
+    /// случайной базы `.so` перед повторной попыткой).
+    pub fn overlaps(&self, start: u64, end: u64) -> bool {
+        self.areas.iter().any(|v| v.start < end && start < v.end)
     }
 
     /// Добавляет VMA, сортирует по start.

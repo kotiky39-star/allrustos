@@ -6,66 +6,62 @@
 #![no_std]
 #![no_main]
 
+use userland::net::TcpListener;
 use userland::{Args, entry, println};
 
 entry!(main);
 
 fn main(_args: Args) -> i32 {
-    let fd = userland::socket_tcp();
-    if fd < 0 {
-        println!("tcpdemo: socket failed: {}", userland::error_text(fd));
-        return 1;
-    }
-    let fd = fd as u64;
-    let port = userland::bind(fd, 7);
-    if port < 0 {
-        println!("tcpdemo: bind failed: {}", userland::error_text(port));
-        return 1;
-    }
-    if userland::listen(fd, 1) < 0 {
+    // WP11.4.2: слушатель/поток — библиотечные (userland::net),
+    // гостевой вывод прежний.
+    let listener = match TcpListener::new() {
+        Ok(listener) => listener,
+        Err(e) => {
+            println!("tcpdemo: socket failed: {}", e);
+            return 1;
+        }
+    };
+    let port = match listener.bind(7) {
+        Ok(port) => port,
+        Err(e) => {
+            println!("tcpdemo: bind failed: {}", e);
+            return 1;
+        }
+    };
+    if listener.listen(1).is_err() {
         println!("tcpdemo: listen failed");
         return 1;
     }
     println!("tcpdemo: listening on port {}", port);
-    let mut src = 0u64;
-    let conn = userland::accept(fd, &mut src);
-    if conn < 0 {
-        println!("tcpdemo: accept failed: {}", userland::error_text(conn));
-        return 1;
-    }
-    let conn = conn as u64;
-    println!(
-        "tcpdemo: client {}.{}.{}.{}:{}",
-        src as u8,
-        (src >> 8) as u8,
-        (src >> 16) as u8,
-        (src >> 24) as u8,
-        (src >> 32) as u16
-    );
+    let (conn, src) = match listener.accept() {
+        Ok(pair) => pair,
+        Err(e) => {
+            println!("tcpdemo: accept failed: {}", e);
+            return 1;
+        }
+    };
+    println!("tcpdemo: client {}", src);
     let mut buf = [0u8; 1024];
     let mut total = 0usize;
     loop {
-        let n = userland::recv(conn, &mut buf);
-        if n < 0 {
-            println!("tcpdemo: recv failed: {}", userland::error_text(n));
-            break;
-        }
+        let n = match conn.recv(&mut buf) {
+            Ok(n) => n,
+            Err(e) => {
+                println!("tcpdemo: recv failed: {}", e);
+                break;
+            }
+        };
         if n == 0 {
             break;
         }
-        let mut sent = 0i64;
-        while sent < n {
-            let s = userland::send(conn, &buf[sent as usize..n as usize]);
-            if s <= 0 {
-                println!("tcpdemo: send failed: {}", userland::error_text(s));
-                break;
-            }
-            sent += s;
+        total += n;
+        if let Err(e) = conn.send_all(&buf[..n]) {
+            println!("tcpdemo: send failed: {}", e);
+            break;
         }
-        total += n as usize;
     }
     println!("tcpdemo: echoed {} bytes", total);
-    userland::close(conn);
-    userland::close(fd);
+    drop(conn);
+    drop(listener);
     if total > 0 { 0 } else { 1 }
 }

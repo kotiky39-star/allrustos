@@ -22,13 +22,13 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use abi::sys::errno::{EAGAIN, EINVAL, ENOMEM, ESRCH};
+use abi::sys::errno::{EAGAIN, EBUSY, ECHILD, EINVAL, ENOMEM, ESRCH};
 
 use crate::arch::idt::{self, TrapFrame};
 use crate::arch::{cpu, gdt, percpu};
 use crate::memory::kstack::KernelStack;
 use crate::memory::paging::{self, ADDR_MASK, AddressSpace};
-use crate::ld::LoadedSo;
+use crate::ld::{LoadedSo, SharedTlsState, TlsBlock};
 use crate::signal;
 use crate::sync::{SpinLock, SpinLockGuard};
 use crate::vfs::FileTable;
@@ -93,6 +93,12 @@ pub enum TaskKind {
 pub struct Task {
     pub pid: Pid,
     pub parent: Pid,
+    /// WP10.6.1: идентификатор пользователя (0 — root; задачи ядра — 0).
+    /// Наследуется при spawn/fork/clone, сохраняется при exec; прав на
+    /// файлы пока не даёт (WP10.6.4).
+    pub uid: u32,
+    /// WP10.6.1: идентификатор группы процесса.
+    pub gid: u32,
     pub name: String,
     pub kind: TaskKind,
     pub state: TaskState,
@@ -119,11 +125,34 @@ pub struct Task {
     pub space: Option<Arc<AddressSpace>>,
     /// База FS (TLS процесса).
     pub fs_base: u64,
+    /// WP11.1.3: состояние статического TLS процесса (потоки делят,
+    /// fork — глубокая копия, exec — свежее).
+    pub tls_state: SharedTlsState,
+    /// WP11.1.3: блок TLS этого потока, если его выделило ядро и FS
+    /// указывает на его TP. Ручной `set_tls` блок не отменяет владение:
+    /// блок освобождается при завершении потока в любом случае.
+    pub tls_block: Option<TlsBlock>,
     /// Открытые файлы.
     pub files: FileTable,
     /// Текущий каталог.
     pub cwd: String,
     pub env: crate::environment::Snapshot,
+    /// WP11.3.1: задача остановлена SIGSTOP/SIGTSTP. Отдельный флаг, а не
+    /// вариант TaskState: подлежащее состояние (сон, ожидание канала с
+    /// ключом и дедлайном, wait) сохраняется и возобновляется после
+    /// SIGCONT как есть. Остановленная задача никогда не лежит в runqueue
+    /// и не выбирается pick_next/steal; пробуждения по событиям только
+    /// переводят подлежащее состояние в Ready без постановки в очередь.
+    pub stopped: bool,
+    /// Сигнал, остановивший задачу (0 — не остановлена).
+    pub stop_sig: u32,
+    /// WP11.3.2: остановка ещё не сообщена родителю через waitpid(WUNTRACED):
+    /// сигнал остановки или 0. Событие потребляется один раз; остановка до
+    /// SIGCONT не теряется, если родитель ждал без WUNTRACED.
+    pub wait_stop_sig: u32,
+    /// WP11.3.2: продолжение после остановки ещё не сообщено родителю через
+    /// waitpid(WCONTINUED). Потребляется один раз.
+    pub wait_continued: bool,
     /// Задачу попросили завершиться.
     pub killed: bool,
     /// С каким кодом завершиться по kill.
@@ -153,16 +182,34 @@ pub struct Task {
     /// WP5.8: лимит пользовательских страниц (0 — без лимита).
     pub mem_limit: usize,
     slice: u32,
+    native_wake: NativeWake,
+    #[cfg(feature="wp87-exact")]
+    sleep_tsc: u64,
+    #[cfg(feature="wp87-exact")]
+    run: deadline::policy::Run,
 }
+
+mod sleep_wake;
+#[cfg(feature="wp87-exact")]
+mod deadline;
+#[cfg(feature="wp87-exact")]
+pub(crate) use deadline::{on_deadline,sleep_precise,may_halt};
+pub(crate) use sleep_wake::Outcome as SleepOutcome;
+use sleep_wake::Wake as NativeWake;
 
 /// Снимок задачи для `ps`.
 #[derive(Clone, Debug)]
 pub struct TaskInfo {
     pub pid: Pid,
     pub parent: Pid,
+    /// WP10.6.1: владелец задачи для `ps`.
+    pub uid: u32,
+    pub gid: u32,
     pub name: String,
     pub kind: TaskKind,
     pub state: TaskState,
+    /// WP11.3.1: остановлена SIGSTOP/SIGTSTP (ps/jobs показывают stopped).
+    pub stopped: bool,
     pub cpu_ticks: u64,
     pub start_tick: u64,
     pub user_pages: usize,
@@ -176,11 +223,21 @@ pub struct TaskInfo {
     pub home_cpu: u32,
 }
 
+mod gui_reaper;
+#[cfg(feature = "wp116-statusd-restart")]
+mod live_status;
+#[cfg(feature = "wp116-statusd-restart")]
+mod status_role;
+use gui_reaper::{Birth, GuiReaper, Refusal};
+
 struct Scheduler {
     tasks: BTreeMap<Pid, Box<Task>>,
     idle_count: usize,
     next_pid: Pid,
     foreground: Pid,
+    gui_reaper: GuiReaper,
+    #[cfg(feature = "wp116-statusd-restart")]
+    status_lane: status_role::Gate<live_status::Peers>,
 }
 
 impl Scheduler {
@@ -208,7 +265,7 @@ impl Scheduler {
             for _ in 0..queue.len() {
                 let pid = queue.pop_front()?;
                 let Some(t) = self.tasks.get(&pid) else { continue };
-                if t.state != TaskState::Ready || t.home_cpu as usize != cpu || t.is_idle {
+                if t.state != TaskState::Ready || t.stopped || t.home_cpu as usize != cpu || t.is_idle {
                     continue;
                 }
                 if t.context.load(Ordering::Acquire) != 0 {
@@ -227,7 +284,7 @@ impl Scheduler {
         if cpu >= RUNQUEUE_CPUS { return None; }
         let can_take = |pid: Pid, from: usize| {
             self.tasks.get(&pid).is_some_and(|t| {
-                t.state == TaskState::Ready && !t.is_idle && t.affinity.contains(cpu as u32)
+                t.state == TaskState::Ready && !t.stopped && !t.is_idle && t.affinity.contains(cpu as u32)
                     && t.home_cpu as usize == from && t.context.load(Ordering::Acquire) != 0
             })
         };
@@ -290,13 +347,25 @@ pub fn set_affinity(pid: Pid, mask: CpuSet) -> Result<CpuSet, i64> {
             TaskState::Ready => {
                 ready::with_queue(old as usize, |q| q.retain(|&p| p != pid));
                 task.home_cpu = new;
-                ready::with_queue(new as usize, |q| q.push_back(pid));
+                if !task.stopped {
+                    ready::with_queue(new as usize, |q| q.push_back(pid));
+                }
                 crate::smp::reschedule_cpu(new);
             }
             // Спящая задача ещё не в очереди; следующее пробуждение должно
             // поставить её сразу на допустимый CPU, не на прежний.
             TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
-            | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..) => task.home_cpu = new,
+            | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..) => {
+                task.home_cpu = new;
+                #[cfg(feature="wp87-exact")]
+                if crate::time::precise::active()
+                    && (task.alarm.deadline().is_some()
+                        || matches!(task.state, TaskState::Sleeping(_) | TaskState::BlockedOnUntil(..)))
+                {
+                    crate::smp::reschedule_cpu(old);
+                    crate::smp::reschedule_cpu(new);
+                }
+            }
             // Выполняющуюся задачу переносим после освобождения её стека.
             TaskState::Running | TaskState::Zombie(_) => {}
         }
@@ -309,8 +378,11 @@ pub fn set_affinity(pid: Pid, mask: CpuSet) -> Result<CpuSet, i64> {
 /// пробуждённая прерыванием задача не ждёт квантов уже готовых задач (WP6.2:
 /// ожидание завершения команды диска иначе занимает весь квант каждого крутящегося
 /// соседа). Возвращает true, если очередь изменилась (нужен reschedule-IPI).
-fn enqueue_wake(pid: Pid, home: u32, front: bool) -> bool {
-    if home as usize >= RUNQUEUE_CPUS { return false; }
+fn enqueue_wake(pid: Pid, home: u32, front: bool, stopped: bool) -> bool {
+    // WP11.3.1: остановленная задача в runqueue не кладётся; подлежащее
+    // состояние вызывающий уже перевёл в Ready, в очередь её поставит
+    // SIGCONT (или SIGKILL) в request_signal/request_kill.
+    if stopped || home as usize >= RUNQUEUE_CPUS { return false; }
     ready::with_queue(home as usize, |queue| {
         if let Some(pos) = queue.iter().position(|&p| p == pid) {
             if !front || pos == 0 { return false; }
@@ -340,7 +412,7 @@ fn wake_task(pid: Pid, expected: TaskState) {
             return;
         }
         let home = task.home_cpu;
-        wake = enqueue_wake(pid, home, false);
+        wake = enqueue_wake(pid, home, false, task.stopped);
         task.state = TaskState::Ready;
         drop(guard);
         if wake && home != percpu::current().cpu_id {
@@ -455,6 +527,8 @@ pub fn init() {
     let idle = Task {
         pid: IDLE_PID,
         parent: IDLE_PID,
+        uid: 0,
+        gid: 0,
         name: String::from("idle"),
         kind: TaskKind::Kernel,
         state: TaskState::Running,
@@ -467,9 +541,15 @@ pub fn init() {
         kstack_top: 0,
         space: None,
         fs_base: 0,
+        tls_state: crate::ld::new_tls_state(),
+        tls_block: None,
         files: FileTable::new_std(),
         cwd: String::from("/"),
         env: None,
+        stopped: false,
+        stop_sig: 0,
+        wait_stop_sig: 0,
+        wait_continued: false,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -485,13 +565,23 @@ pub fn init() {
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
+        native_wake: NativeWake::Off,
+        #[cfg(feature="wp87-exact")]
+        sleep_tsc: 0,
+        #[cfg(feature="wp87-exact")]
+        run: deadline::policy::Run::default(),
     };
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
     *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1,
-        idle_count: 1, foreground: 0 });
+        idle_count: 1, foreground: 0, gui_reaper: GuiReaper::default(),
+        #[cfg(feature = "wp116-statusd-restart")]
+        status_lane: status_role::Gate::new(crate::time::HZ),
+    });
     percpu::current().current_pid.store(IDLE_PID, Ordering::Relaxed);
     percpu::current().idle_pid.store(IDLE_PID, Ordering::Relaxed);
+    #[cfg(feature="wp87-exact")]
+    crate::time::precise::before_tasks();
 }
 
 /// WP1.1f-d: создаёт idle-задачу для AP `id` (у каждого CPU своя).
@@ -506,6 +596,8 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
     let mut task = Task {
         pid: 0,
         parent: IDLE_PID,
+        uid: 0,
+        gid: 0,
         name: alloc::format!("idle-{}", id),
         kind: TaskKind::Kernel,
         state: TaskState::Running,
@@ -518,9 +610,15 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         kstack_top: 0,
         space: None,
         fs_base: 0,
+        tls_state: crate::ld::new_tls_state(),
+        tls_block: None,
         files: FileTable::new_std(),
         cwd: String::from("/"),
         env: None,
+        stopped: false,
+        stop_sig: 0,
+        wait_stop_sig: 0,
+        wait_continued: false,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -536,6 +634,11 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
+        native_wake: NativeWake::Off,
+        #[cfg(feature="wp87-exact")]
+        sleep_tsc: 0,
+        #[cfg(feature="wp87-exact")]
+        run: deadline::policy::Run::default(),
     };
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
@@ -555,9 +658,26 @@ pub fn is_running() -> bool {
     SCHED.lock().is_some()
 }
 
-fn insert_task(mut task: Task, foreground: bool) -> Result<Pid, i64> {
+fn insert_task(task: Task, foreground: bool, birth: Birth, measure: bool) -> Result<Pid, i64> {
+    insert_task_inner(task, foreground, birth, measure,
+        #[cfg(feature = "wp116-statusd-restart")]
+        None)
+}
+
+fn insert_task_inner(mut task: Task, foreground: bool, birth: Birth, _measure: bool,
+    #[cfg(feature = "wp116-statusd-restart")] status: Option<live_status::Launch>,
+) -> Result<Pid, i64> {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().ok_or(EAGAIN)?;
+    // Resolve the desktop owner under the same lock used for ready and exit.
+    task.parent = sched.gui_reaper.resolve(birth, task.parent, |pid| {
+        let owner = sched.tasks.get(&pid)?;
+        (!owner.is_idle && !owner.killed && !matches!(owner.state, TaskState::Zombie(_)))
+            .then_some(owner.kind)
+    }).map_err(|why| match why {
+        Refusal::AlreadyRegistered => EBUSY,
+        Refusal::NoShellForInit | Refusal::NoInit => ECHILD,
+    })?;
     if sched.tasks.len() - sched.idle_count >= MAX_NONIDLE_TASKS {
         return Err(EAGAIN);
     }
@@ -569,7 +689,29 @@ fn insert_task(mut task: Task, foreground: bool) -> Result<Pid, i64> {
     let home = task.home_cpu;
     let affinity = task.affinity;
     if home as usize >= RUNQUEUE_CPUS { return Err(EINVAL); }
+    #[cfg(feature="wp87-witness")]
+    if _measure && !crate::time::audit::bind(pid,home) {return Err(EINVAL);}
+    // Publish before the worker becomes runnable, against the same live
+    // owner and exact reservation that admitted ELF preparation.
+    #[cfg(feature = "wp116-statusd-restart")]
+    if let Some(launch) = status {
+        if birth != Birth::Inherit || task.parent != launch.ticket.owner.pid
+            || !live_status::owner_live(sched, task.parent)
+        {
+            drop(guard);
+            drop(launch);
+            return Err(ECHILD);
+        }
+        if let Err(peers) = sched.status_lane.publish(launch.ticket, pid, launch.peers) {
+            drop(guard);
+            drop(peers);
+            return Err(ECHILD);
+        }
+    }
     sched.tasks.insert(pid, Box::new(task));
+    sched.gui_reaper.publish(birth, pid);
+    #[cfg(feature = "wp116-statusd-restart")]
+    if birth == Birth::Init { sched.status_lane.register(pid, crate::time::ticks()); }
     if foreground {
         sched.foreground = pid;
     }
@@ -588,6 +730,10 @@ fn insert_task(mut task: Task, foreground: bool) -> Result<Pid, i64> {
 /// Создаёт задачу ядра, выполняющую `entry(arg)`. Стартует на текущем CPU,
 /// но WP8.2 допускает миграцию балансировщиком (affinity = все онлайн CPU).
 pub fn spawn_kernel(name: &str, entry: extern "C" fn(u64), arg: u64) -> Result<Pid, i64> {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::fenced() {
+        return spawn_kernel_on(0,CpuSet::BSP,name,entry,arg);
+    }
     spawn_kernel_on(percpu::current().cpu_id, online_mask(), name, entry, arg)
 }
 
@@ -605,6 +751,8 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
     insert_task(Task {
         pid: 0,
         parent: current_pid(),
+        uid: 0,
+        gid: 0,
         name: String::from(name),
         kind: TaskKind::Kernel,
         state: TaskState::Ready,
@@ -617,9 +765,15 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         kstack_top: top,
         space: None,
         fs_base: 0,
+        tls_state: crate::ld::new_tls_state(),
+        tls_block: None,
         files: FileTable::new_std(),
         cwd: String::from("/"),
         env: None,
+        stopped: false,
+        stop_sig: 0,
+        wait_stop_sig: 0,
+        wait_continued: false,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -635,19 +789,30 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         rss_peak: 0,
         mem_limit: 0,
         slice: TIME_SLICE,
-    }, false)
+        native_wake: NativeWake::Off,
+        #[cfg(feature="wp87-exact")]
+        sleep_tsc: 0,
+        #[cfg(feature="wp87-exact")]
+        run: deadline::policy::Run::default(),
+    }, false, Birth::Inherit, false)
 }
 
 /// Параметры нового пользовательского процесса.
 pub struct UserTaskSpec {
     pub name: String,
     pub parent: Pid,
+    /// WP10.6.1: креды нового процесса (наследуются от создателя).
+    pub uid: u32,
+    pub gid: u32,
     pub space: Arc<AddressSpace>,
     pub frame: TrapFrame,
     pub files: FileTable,
     pub cwd: String,
     pub env: crate::environment::Snapshot,
     pub fs_base: u64,
+    /// WP11.1.3: состояние TLS процесса и блок главного потока.
+    pub tls_state: SharedTlsState,
+    pub tls_block: Option<TlsBlock>,
     /// WP2.2/2.3: mmap-области и загруженные .so (fork наследует, новый процесс — пусто).
     pub vmas: VmaList,
     pub libs: Vec<LoadedSo>,
@@ -661,20 +826,46 @@ pub fn spawn_user(spec: UserTaskSpec) -> Result<Pid, i64> {
 /// When opening the terminal for a pipeline's first task, publish the
 /// foreground PID before the ready task can reach ring 3 on another CPU.
 pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Result<Pid, i64> {
+    spawn_user_inner(spec, foreground, Birth::Inherit, None)
+}
+
+#[cfg(feature="wp87-witness")]
+pub(crate) fn spawn_pinned_measurement(spec: UserTaskSpec,slot:u32)->Result<Pid,i64>{
+    if !online_mask().contains(slot){return Err(EINVAL);}
+    spawn_user_inner(spec, false, Birth::Inherit, Some(slot))
+}
+
+/// Register the boot-only ring-3 init before making it runnable.
+pub(crate) fn spawn_gui_init(spec: UserTaskSpec) -> Result<Pid, i64> {
+    spawn_user_inner(spec, false, Birth::Init, None)
+}
+
+/// Kernel GUI caller; ordinary SYS_SPAWN never chooses this role.
+pub(crate) fn spawn_desktop(spec: UserTaskSpec) -> Result<Pid, i64> {
+    spawn_user_inner(spec, false, Birth::Desktop, None)
+}
+
+fn spawn_user_inner(spec: UserTaskSpec, foreground: bool, birth: Birth, pin: Option<u32>) -> Result<Pid, i64> {
+    insert_task(make_user_task(spec, pin)?, foreground, birth, pin.is_some())
+}
+
+fn make_user_task(spec: UserTaskSpec, pin: Option<u32>) -> Result<Task, i64> {
     let stack = KernelStack::new().ok_or(ENOMEM)?;
     let top = stack.top();
     let frame_addr = top - size_of::<TrapFrame>() as u64;
     // SAFETY: кадр помещается в вершину только что выделенного стека; выравнивание 16.
     unsafe { core::ptr::write(frame_addr as *mut TrapFrame, spec.frame) };
     let context = build_initial_context(frame_addr, idt::trap_exit_address(), 0, 0);
-    insert_task(Task {
+    Ok(Task {
         pid: 0,
         parent: spec.parent,
+        uid: spec.uid,
+        gid: spec.gid,
         name: spec.name,
         kind: TaskKind::User,
         state: TaskState::Ready,
-        home_cpu: percpu::current().cpu_id,
-        affinity: online_mask(),
+        home_cpu: pin.unwrap_or_else(||percpu::current().cpu_id),
+        affinity: if let Some(slot)=pin {slot_bit(slot).ok_or(EINVAL)?} else {online_mask()},
         exited: false,
         is_idle: false,
         context: Arc::new(AtomicU64::new(context)),
@@ -682,9 +873,15 @@ pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Resul
         kstack_top: top,
         space: Some(spec.space),
         fs_base: spec.fs_base,
+        tls_state: spec.tls_state,
+        tls_block: spec.tls_block,
         files: spec.files,
         cwd: spec.cwd,
         env: spec.env,
+        stopped: false,
+        stop_sig: 0,
+        wait_stop_sig: 0,
+        wait_continued: false,
         killed: false,
         kill_code: 0,
         cpu_ticks: 0,
@@ -700,13 +897,20 @@ pub fn spawn_user_with_foreground(spec: UserTaskSpec, foreground: bool) -> Resul
         rss_peak: 0,
         mem_limit: DEFAULT_MEM_LIMIT_PAGES,
         slice: TIME_SLICE,
-    }, foreground)
+        native_wake: NativeWake::Off,
+        #[cfg(feature="wp87-exact")]
+        sleep_tsc: 0,
+        #[cfg(feature="wp87-exact")]
+        run: deadline::policy::Run::default(),
+    })
 }
 
 /// Пустой AP не ждёт в общей очереди ради попытки забрать чужую задачу.
 /// Смена контекста, обработка выхода и локальная очередь требуют обычного
 /// захвата. При занятом SCHED запрос сохраняется до следующего тика или IPI.
 fn lock_for_schedule(cpu: usize, idle: bool) -> Option<SpinLockGuard<'static, Option<Scheduler>>> {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() {return Some(SCHED.lock());}
     if cpu != 0 && idle && PENDING_EXIT[cpu].load(Ordering::Relaxed) == 0 && ready::len(cpu) == 0 {
         SCHED.try_lock()
     } else {
@@ -716,12 +920,16 @@ fn lock_for_schedule(cpu: usize, idle: bool) -> Option<SpinLockGuard<'static, Op
 
 /// Выбирает следующую задачу и переключается на неё.
 pub fn schedule() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::fenced(){return;}
     let irq = cpu::irq_save();
     crate::tlb::sync();
     let pc = percpu::current();
     let cpu_id = pc.cpu_id as usize;
     let idle = pc.current_pid.load(Ordering::Relaxed) == pc.idle_pid.load(Ordering::Relaxed);
     let mut wake_parent: Option<Pid> = None;
+    #[cfg(feature="wp87-exact")]
+    let mut program = None;
     let switch = {
         let Some(mut guard) = lock_for_schedule(cpu_id, idle) else {
             cpu::irq_restore(irq);
@@ -748,12 +956,13 @@ pub fn schedule() {
                 // context == 0, ни один другой CPU не мог её подобрать.
                 if let Some(t) = sched.tasks.get_mut(&prev_pid)
                     && t.state == TaskState::Ready
+                    && !t.stopped
                 {
                     t.state = TaskState::Running;
                     ready::with_queue(t.home_cpu as usize, |q| q.retain(|&p| p != prev_pid));
                 }
                 let next_pid = sched.pick_next(cpu_id);
-                if next_pid == prev_pid {
+                let change = if next_pid == prev_pid {
                     if let Some(task) = sched.tasks.get_mut(&prev_pid) {
                         task.slice = TIME_SLICE;
                     }
@@ -761,18 +970,27 @@ pub fn schedule() {
                 } else {
                     let fs_base = cpu::read_fs_base();
                     let prev = sched.tasks.get_mut(&prev_pid).expect("current task vanished");
+                    #[cfg(feature="wp87-witness")]
+                    if matches!(prev.state,TaskState::Sleeping(_)){crate::time::audit::switched(prev_pid);}
                     prev.fs_base = fs_base;
                     if prev.state == TaskState::Running {
                         prev.state = TaskState::Ready;
+                        // WP11.3.1: остановленная задача уходит с CPU и в
+                        // runqueue не возвращается до SIGCONT/SIGKILL.
+                        let prev_stopped = prev.stopped;
                         // WP1.1f-d: строгий per-CPU pick_next смотрит ТОЛЬКО в СВОИ
                         // runqueue. Если вытесняемая задача не вернётся в очередь,
                         // она потеряется (никто её больше не выберет). Idle в очередь
                         // класть нельзя — он всегда выбирается при пустой runqueue.
-                        if !prev.is_idle {
+                        if !prev.is_idle && !prev_stopped {
                             if !prev.affinity.contains(prev.home_cpu) {
                                 prev.home_cpu = prev.affinity.iter().next().expect("пустая маска задачи");
                             }
                             ready::with_queue(prev.home_cpu as usize, |q| q.push_back(prev_pid));
+                            #[cfg(feature="wp87-exact")]
+                            if crate::time::precise::active() && prev.home_cpu!=pc.cpu_id {
+                                crate::smp::reschedule_cpu(prev.home_cpu);
+                            }
                         }
                     } else if matches!(prev.state, TaskState::Zombie(_)) {
                         // WP8.2: стек зомби освободится только после switch;
@@ -799,12 +1017,22 @@ pub fn schedule() {
                     }
                     let pc = percpu::current();
                     pc.current_pid.store(next_pid, Ordering::Relaxed);
+                    #[cfg(feature="wp87-witness")]
+                    pc.context_switches.fetch_add(1, Ordering::Release);
+                    #[cfg(not(feature="wp87-witness"))]
                     pc.context_switches.fetch_add(1, Ordering::Relaxed);
                     Some((save, load))
+                };
+                #[cfg(feature="wp87-exact")]
+                if crate::time::precise::active() {
+                    program=Some(deadline::enter(sched,pc.cpu_id,prev_pid,next_pid));
                 }
+                change
             }
         }
     };
+    #[cfg(feature="wp87-exact")]
+    if let Some(target)=program {crate::time::precise::arm(target);}
     if let Some(parent) = wake_parent {
         wake_task(parent, TaskState::BlockedWait);
     }
@@ -822,6 +1050,22 @@ pub fn yield_now() {
     schedule();
 }
 
+/// Обрабатывает одноразовый SIGALRM под SCHED в обоих режимах таймера.
+/// Замаскированный или игнорируемый сигнал остаётся ожидающим, не прерывая ожидания.
+fn alarm_interrupt(task: &mut Task, tick: u64) -> bool {
+    if matches!(task.state, TaskState::Zombie(_)) || !task.alarm.take_expired(tick) {
+        return false;
+    }
+    let bit = 1u64 << (signal::SIGALRM - 1);
+    task.pending |= bit;
+    signal::effective(bit, task.blocked, &task.actions) != 0
+        && matches!(
+            task.state,
+            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
+                | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
+        )
+}
+
 /// Вызывается из обработчика таймера (системный тик, живёт на BSP).
 pub fn on_tick(now: u64) {
     let mut guard = SCHED.lock();
@@ -829,28 +1073,27 @@ pub fn on_tick(now: u64) {
     // WP1.1f-d: проспавшиеся кладём в runqueue своего CPU; чужой CPU пнём IPI.
     let mut wakes: Vec<u32> = Vec::new();
     for task in sched.tasks.values_mut() {
-        let alarm_due = !matches!(task.state, TaskState::Zombie(_)) && task.alarm.take_expired(now);
-        let mut alarm_deliverable = false;
-        if alarm_due {
-            let bit = 1u64 << (signal::SIGALRM - 1);
-            task.pending |= bit;
-            alarm_deliverable = signal::effective(bit, task.blocked, &task.actions) != 0;
-        }
+        let alarm = alarm_interrupt(task, now);
         let ready = match task.state {
             TaskState::Sleeping(until) => now >= until,
             // WP7.5: ожидание с таймаутом истекло (poll, recvfrom).
             TaskState::BlockedOnUntil(_, deadline) => now >= deadline,
             _ => false,
         };
-        let interrupted = alarm_deliverable && matches!(
-            task.state,
-            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
-                | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
-        );
+        let interrupted = alarm && !ready;
         if ready || interrupted {
+            if matches!(task.state, TaskState::Sleeping(_)) {
+                if ready {
+                    #[cfg(feature="wp87-witness")]
+                    crate::time::audit::expired(task.pid, percpu::current().cpu_id, 0, 0, 0);
+                    task.native_wake.expired();
+                } else {
+                    task.native_wake.signal(true);
+                }
+            }
             task.state = TaskState::Ready;
             let home = task.home_cpu;
-            if enqueue_wake(task.pid, home, false) {
+            if enqueue_wake(task.pid, home, false, task.stopped) {
                 wakes.push(home);
             }
         }
@@ -909,6 +1152,8 @@ pub fn on_ap_tick() {
 
 /// Хвост прерывания: отложенное переключение, доставка kill и сигналов.
 pub fn on_trap_exit(frame: &mut TrapFrame) {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::fenced(){return;}
     let slot = percpu::current().cpu_id;
     if slot != 0 && !crate::smp::is_ap_irq_ready(slot) { return; }
     // WP1.1f-d: guard `cpu_id == 0` снят — у каждого CPU свой idle и свой
@@ -922,6 +1167,16 @@ pub fn on_trap_exit(frame: &mut TrapFrame) {
     if frame.from_user() && current_killed() {
         let code = with_current(|t| t.kill_code);
         crate::process::exit_current(code);
+    }
+    // WP11.3.1: текущую задачу остановили (сама себя SIGSTOP или другой
+    // CPU) — уходим с CPU до возврата в ring 3. Сюда вернёмся после
+    // SIGCONT/SIGKILL; kill перепроверяется, SIGCONT доставит deliver.
+    if frame.from_user() && with_current(|t| t.stopped) {
+        schedule();
+        if current_killed() {
+            let code = with_current(|t| t.kill_code);
+            crate::process::exit_current(code);
+        }
     }
     // WP2.1: доставляем один отложенный сигнал перед возвратом в ring 3.
     signal::deliver(frame);
@@ -937,6 +1192,15 @@ pub fn task_kind(pid: Pid) -> Option<TaskKind> {
     let guard = SCHED.lock();
     let task = guard.as_ref()?.tasks.get(&pid)?;
     (!matches!(task.state, TaskState::Zombie(_))).then_some(task.kind)
+}
+
+/// WP10.6.2: вид и владелец задачи одним снимком под замком (None — нет
+/// такой или уже zombie). Проверка прав kill/сигналов в `process` сверяет
+/// uid вызывающего с этим владельцем.
+pub fn task_owner(pid: Pid) -> Option<(TaskKind, u32)> {
+    let guard = SCHED.lock();
+    let task = guard.as_ref()?.tasks.get(&pid)?;
+    (!matches!(task.state, TaskState::Zombie(_))).then_some((task.kind, task.uid))
 }
 
 /// Выполняет `f` над текущей задачей (под замком; `f` не должна блокироваться).
@@ -1006,6 +1270,44 @@ pub fn sleep_until(tick: u64) {
         block_current(TaskState::Sleeping(tick));
     }
     cpu::irq_restore(irq);
+}
+
+/// Системный сон в обоих режимах. Проверка сигнала, публикация ожидания и
+/// выбор причины пробуждения выполняются под одним замком SCHED.
+pub(crate) fn sleep_native(tick: u64, #[cfg(feature="wp87-exact")] absolute: u64) -> SleepOutcome {
+    let irq = cpu::irq_save();
+    let outcome = {
+        let mut guard = SCHED.lock();
+        if let Some(sched) = guard.as_mut() {
+            let pid = percpu::current().current_pid.load(Ordering::Relaxed);
+            if let Some(task) = sched.tasks.get_mut(&pid) {
+                let interrupted =
+                    task.killed || task.is_idle || signal::effective(task.pending, task.blocked, &task.actions) != 0;
+                let due = crate::time::ticks() >= tick;
+                #[cfg(feature="wp87-exact")]
+                let due = if absolute!=0 {crate::time::precise::tsc()>=absolute} else {due};
+                let result = task.native_wake.begin(interrupted, due);
+                if result.is_none() {
+                    #[cfg(feature="wp87-exact")]
+                    {task.sleep_tsc=absolute;}
+                    task.state = TaskState::Sleeping(tick);
+                    #[cfg(feature="wp87-witness")]
+                    crate::time::audit::waiting(pid);
+                }
+                result
+            } else {
+                Some(SleepOutcome::Interrupted)
+            }
+        } else {
+            Some(SleepOutcome::Interrupted)
+        }
+    };
+    let result = outcome.unwrap_or_else(|| {
+        schedule();
+        with_current(|task| task.native_wake.finish())
+    });
+    cpu::irq_restore(irq);
+    result
 }
 
 /// Ждёт события клавиатуры (вызывается с запрещёнными прерываниями).
@@ -1091,7 +1393,7 @@ pub fn wake_on_count(key: u64) -> usize {
             if waiting {
                 task.state = TaskState::Ready;
                 woke += 1;
-                if enqueue_wake(task.pid, task.home_cpu, true) {
+                if enqueue_wake(task.pid, task.home_cpu, true, task.stopped) {
                     if task.home_cpu == percpu::current().cpu_id {
                         // WP6.2: разбуженная задача на этом же CPU — просим
                         // переключиться сразу на выходе из обработчика, иначе она
@@ -1152,6 +1454,10 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
     let mut guard = SCHED.lock();
     let Some(sched) = guard.as_mut() else { return Reap::NoChildren };
     let parent = percpu::current().current_pid.load(Ordering::Relaxed);
+    #[cfg(feature = "wp116-statusd-restart")]
+    if block && filter.is_none() && live_status::owner_live(sched, parent) {
+        sched.status_lane.owner_wait(parent);
+    }
     let matches = |t: &Task| t.parent == parent && t.pid != parent && filter.is_none_or(|p| p == t.pid);
     let zombie = sched
         .tasks
@@ -1161,9 +1467,13 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
     if let Some(pid) = zombie {
         let task = sched.tasks.remove(&pid).expect("zombie vanished");
         let TaskState::Zombie(code) = task.state else { unreachable!() };
+        #[cfg(feature = "wp116-statusd-restart")]
+        sched.status_lane.reaped(parent, pid, crate::time::ticks());
         return Reap::Done(pid, code, task);
     }
-    if !sched.tasks.values().any(|t| matches(t)) {
+    if !sched.tasks.values().any(|t| matches(t))
+        && !sched.gui_reaper.wait_when_empty(parent, filter, block)
+    {
         return Reap::NoChildren;
     }
     if block {
@@ -1175,19 +1485,100 @@ pub fn reap_child(filter: Option<Pid>, block: bool) -> Reap {
     Reap::Blocked
 }
 
+/// WP11.3.2: результат попытки забрать событие потомка для waitpid.
+pub enum WaitEvent {
+    /// Потомок завершился и забран: (pid, код, задача — освободить вне замка).
+    Exited(Pid, i32, Box<Task>),
+    /// Потомок остановлен сигналом; событие потреблено, потомок жив.
+    Stopped(Pid, u32),
+    /// Потомок продолжен после остановки; событие потреблено, потомок жив.
+    Continued(Pid),
+    /// Подходящих потомков нет (ECHILD).
+    NoChildren,
+    /// Потомки есть, событий нет, WNOHANG: вернуть 0.
+    NoEvent,
+    /// Потомки есть, событий нет: текущая задача переведена в BlockedWait.
+    Blocked,
+}
+
+/// WP11.3.2: одна попытка waitpid под замком планировщика. Порядок событий
+/// одного потомка: выход важнее незабранных stop/continued (зомби забирается
+/// целиком), незабранная остановка сообщается раньше продолжения, даже если
+/// SIGCONT уже пришёл. Каждое stop/continued-событие сообщается один раз и
+/// только при соответствующем флаге; без флага оно сохраняется, а не теряется.
+pub fn wait_child(filter: Option<Pid>, options: u64) -> WaitEvent {
+    use abi::sys::wait::{WCONTINUED, WNOHANG, WUNTRACED};
+    let mut guard = SCHED.lock();
+    let Some(sched) = guard.as_mut() else { return WaitEvent::NoChildren };
+    let parent = percpu::current().current_pid.load(Ordering::Relaxed);
+    let block = options & WNOHANG == 0;
+    #[cfg(feature = "wp116-statusd-restart")]
+    if block && filter.is_none() && live_status::owner_live(sched, parent) {
+        sched.status_lane.owner_wait(parent);
+    }
+    let matches = |t: &Task| t.parent == parent && t.pid != parent && filter.is_none_or(|p| p == t.pid);
+    let zombie = sched
+        .tasks
+        .values()
+        .find(|t| matches(t) && matches!(t.state, TaskState::Zombie(_)) && t.exited)
+        .map(|t| t.pid);
+    if let Some(pid) = zombie {
+        let task = sched.tasks.remove(&pid).expect("zombie vanished");
+        let TaskState::Zombie(code) = task.state else { unreachable!() };
+        #[cfg(feature = "wp116-statusd-restart")]
+        sched.status_lane.reaped(parent, pid, crate::time::ticks());
+        return WaitEvent::Exited(pid, code, task);
+    }
+    if options & WUNTRACED != 0 {
+        if let Some(task) = sched.tasks.values_mut().find(|t| matches(t) && t.wait_stop_sig != 0) {
+            let (pid, sig) = (task.pid, task.wait_stop_sig);
+            task.wait_stop_sig = 0;
+            return WaitEvent::Stopped(pid, sig);
+        }
+    }
+    if options & WCONTINUED != 0 {
+        if let Some(task) = sched.tasks.values_mut().find(|t| matches(t) && t.wait_continued) {
+            task.wait_continued = false;
+            return WaitEvent::Continued(task.pid);
+        }
+    }
+    if !sched.tasks.values().any(|t| matches(t))
+        && !sched.gui_reaper.wait_when_empty(parent, filter, block)
+    {
+        return WaitEvent::NoChildren;
+    }
+    if !block {
+        return WaitEvent::NoEvent;
+    }
+    let task = sched.tasks.get_mut(&parent).expect("current task vanished");
+    if !task.killed {
+        task.state = TaskState::BlockedWait;
+    }
+    WaitEvent::Blocked
+}
+
 /// Помечает текущую задачу зомби, передаёт её потомков `new_parent`
 /// и будит родителя. После вызова задача больше не выбирается планировщиком.
 pub fn mark_current_zombie(code: i32, new_parent: Pid) {
     let mut to_wake = Vec::new();
+    #[cfg(feature = "wp116-statusd-restart")]
+    let status_retired;
     {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else { return };
         let current = percpu::current().current_pid.load(Ordering::Relaxed);
+        #[cfg(feature = "wp116-statusd-restart")]
+        { status_retired = live_status::detach(sched, current); }
         let parent = {
             let task = sched.tasks.get_mut(&current).expect("current task vanished");
             task.state = TaskState::Zombie(code);
+            task.stopped = false;
+            task.stop_sig = 0;
+            task.wait_stop_sig = 0;
+            task.wait_continued = false;
             task.parent
         };
+        let new_parent = sched.gui_reaper.retire(current, parent, new_parent);
         for task in sched.tasks.values_mut() {
             if task.parent == current && task.pid != current && !task.is_idle {
                 task.parent = new_parent;
@@ -1204,6 +1595,8 @@ pub fn mark_current_zombie(code: i32, new_parent: Pid) {
             sched.foreground = 0;
         }
     }
+    #[cfg(feature = "wp116-statusd-restart")]
+    drop(status_retired);
     for p in to_wake {
         wake_task(p, TaskState::BlockedWait);
     }
@@ -1224,14 +1617,42 @@ pub fn replace_current_alarm(seconds: u64) -> Result<u64, i64> {
     })
 }
 
+/// WP11.3.1: останавливает текущую задачу из `signal::deliver` (SIGTSTP по
+/// умолчанию, дошедший до доставки) и переключается прочь. Возврат — после
+/// SIGCONT/SIGKILL, когда задача снова будет выбрана планировщиком.
+pub fn stop_current(sig: u32) {
+    let parent = with_current(|t| {
+        let newly = !t.stopped;
+        t.stopped = true;
+        t.stop_sig = sig;
+        if newly {
+            t.wait_stop_sig = sig;
+        }
+        // POSIX: остановка отменяет ожидающий SIGCONT.
+        t.pending &= !(1u64 << (signal::SIGCONT - 1));
+        newly.then_some(t.parent)
+    });
+    if let Some(parent) = parent {
+        // Родитель узнаёт об остановке: SIGCHLD будит его wait/waitpid
+        // (WP11.3.2: статус stopped забирается waitpid(WUNTRACED)).
+        request_signal(parent, signal::SIGCHLD);
+    }
+    schedule();
+}
+
 /// WP2.1: откладывает сигнал задаче и будит её. `None` — задачи нет.
+/// WP11.3.1: SIGSTOP и SIGTSTP по умолчанию останавливают задачу прямо
+/// здесь, на стороне отправителя, без пробуждения подлежащего ожидания;
+/// SIGCONT снимает остановку; прочие сигналы остановленной задаче только
+/// откладываются до SIGCONT (SIGKILL — исключение, он добивает).
 pub fn request_signal(pid: Pid, sig: u32) -> Option<TaskKind> {
-    if sig as usize >= signal::NSIG {
+    if sig == 0 || sig as usize >= signal::NSIG {
         return None;
     }
     let kind;
-    let was_blocked;
-    let home;
+    let mut notify_parent: Option<Pid> = None;
+    let mut resched_home: Option<u32> = None;
+    let mut local_resched = false;
     {
         let mut guard = SCHED.lock();
         let sched = guard.as_mut()?;
@@ -1239,23 +1660,151 @@ pub fn request_signal(pid: Pid, sig: u32) -> Option<TaskKind> {
         if matches!(task.state, TaskState::Zombie(_)) || task.is_idle {
             return None;
         }
-        task.pending |= 1u64 << (sig.saturating_sub(1));
-        was_blocked = matches!(
-            task.state,
-            TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
-        );
-        home = task.home_cpu;
-        if was_blocked {
-            enqueue_wake(pid, home, false);
-            task.state = TaskState::Ready;
-        }
         kind = Some(task.kind);
+        let home = task.home_cpu;
+        let bit = 1u64 << (sig - 1);
+        // Остановка: SIGSTOP нельзя перехватить/заблокировать (set_action и
+        // set_mask это гарантируют); SIGTSTP останавливает только по
+        // умолчанию и без блокировки, иначе идёт обычным путём в pending.
+        let stop = task.kind == TaskKind::User
+            && (sig == signal::SIGSTOP
+                || (sig == signal::SIGTSTP
+                    && task.actions[(sig - 1) as usize].handler == signal::SIG_DFL
+                    && task.blocked & bit == 0));
+        if stop {
+            if !task.stopped {
+                task.stopped = true;
+                task.stop_sig = sig;
+                task.wait_stop_sig = sig;
+                notify_parent = Some(task.parent);
+                // Ready-задача уходит из runqueue; Running снимет себя на
+                // выходе из прерывания своего CPU (нужен reschedule туда),
+                // подлежащее ожидание блокированной задачи не трогаем.
+                if task.state == TaskState::Ready && (home as usize) < RUNQUEUE_CPUS {
+                    ready::with_queue(home as usize, |q| q.retain(|&p| p != pid));
+                }
+                if task.state == TaskState::Running {
+                    if home == percpu::current().cpu_id {
+                        local_resched = true;
+                    } else {
+                        resched_home = Some(home);
+                    }
+                }
+            }
+            task.pending &= !(1u64 << (signal::SIGCONT - 1));
+        } else if sig == signal::SIGCONT && task.kind == TaskKind::User {
+            let was_stopped = task.stopped;
+            task.stopped = false;
+            task.stop_sig = 0;
+            if was_stopped {
+                // WP11.3.2: событие продолжения для waitpid(WCONTINUED) и
+                // SIGCHLD родителю (будит его блокирующий wait).
+                task.wait_continued = true;
+                notify_parent = Some(task.parent);
+            }
+            // POSIX: SIGCONT отменяет ожидающие стоп-сигналы.
+            task.pending &= !(1u64 << (signal::SIGTSTP - 1));
+            task.pending |= bit;
+            if was_stopped {
+                // Явный обработчик SIGCONT должен исполниться (WP11.5):
+                // блокированную задачу будим только ради него и только
+                // если сигнал не заблокирован; без обработчика подлежащее
+                // ожидание продолжается как было, без ложного EINTR.
+                let handler = task.actions[(sig - 1) as usize].handler > signal::SIG_IGN
+                    && task.blocked & bit == 0;
+                let blocked_state = matches!(
+                    task.state,
+                    TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
+                        | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
+                );
+                if task.state == TaskState::Ready || (blocked_state && handler) {
+                    if matches!(task.state, TaskState::Sleeping(_)) {
+                        task.native_wake.signal(true);
+                    }
+                    #[cfg(feature="wp87-exact")]
+                    {task.sleep_tsc=0;}
+                    task.state = TaskState::Ready;
+                    if enqueue_wake(pid, home, false, false) {
+                        if home == percpu::current().cpu_id {
+                            local_resched = true;
+                        } else {
+                            resched_home = Some(home);
+                        }
+                    }
+                }
+            } else if matches!(
+                task.state,
+                TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait
+                    | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
+            ) {
+                // Не была остановлена: прежнее поведение WP11.5 (пробуждение
+                // ради обработчика; игнорируемый SIGCONT effective() не
+                // считает прерыванием ожидания).
+                if matches!(task.state, TaskState::Sleeping(_))
+                    && task.native_wake == NativeWake::Waiting
+                    && !task.native_wake.signal(
+                        signal::effective(task.pending, task.blocked, &task.actions) != 0,
+                    )
+                {
+                    // Сигнал сохранён до снятия маски, без пробуждения.
+                } else {
+                    #[cfg(feature="wp87-exact")]
+                    {task.sleep_tsc=0;}
+                    enqueue_wake(pid, home, false, false);
+                    task.state = TaskState::Ready;
+                    if home != percpu::current().cpu_id {
+                        resched_home = Some(home);
+                    } else {
+                        local_resched = true;
+                    }
+                }
+            } else if home != percpu::current().cpu_id {
+                resched_home = Some(home);
+            } else {
+                local_resched = true;
+            }
+        } else if task.stopped && sig != signal::SIGKILL {
+            // Остановленная задача не исполняется: сигнал ждёт SIGCONT.
+            task.pending |= bit;
+        } else {
+            if sig == signal::SIGKILL {
+                task.stopped = false;
+                task.stop_sig = 0;
+            }
+            task.pending |= bit;
+            if matches!(task.state, TaskState::Sleeping(_)) && task.native_wake == NativeWake::Waiting {
+                let actionable = task.killed || signal::effective(task.pending, task.blocked, &task.actions) != 0;
+                if !task.native_wake.signal(actionable) {
+                    // Сохраняем сигнал до снятия маски, без пробуждения или IPI.
+                    return kind;
+                }
+            }
+            let was_blocked = matches!(
+                task.state,
+                TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
+            );
+            if was_blocked || task.state == TaskState::Ready {
+                #[cfg(feature="wp87-exact")]
+                {task.sleep_tsc=0;}
+                enqueue_wake(pid, home, false, task.stopped);
+                task.state = TaskState::Ready;
+            }
+            // Будим целевой CPU: сигнал доставится на выходе из его прерывания.
+            if home != percpu::current().cpu_id {
+                resched_home = Some(home);
+            } else {
+                local_resched = true;
+            }
+        }
     }
-    // Будим целевой CPU: сигнал доставится на выходе из его прерывания.
-    if home != percpu::current().cpu_id {
+    if let Some(home) = resched_home {
         crate::smp::reschedule_cpu(home);
-    } else {
+    }
+    if local_resched {
         percpu::current().need_resched.store(true, Ordering::Relaxed);
+    }
+    if let Some(parent) = notify_parent {
+        request_signal(parent, signal::SIGCHLD);
     }
     kind
 }
@@ -1287,17 +1836,26 @@ pub fn request_kill(pid: Pid, code: i32) -> Option<TaskKind> {
         if matches!(task.state, TaskState::Zombie(_)) || task.is_idle {
             return None;
         }
-        was_blocked = matches!(
+        // WP11.3.1: SIGKILL добивает остановленную задачу.
+        let was_stopped = task.stopped;
+        task.stopped = false;
+        task.stop_sig = 0;
+        was_blocked = was_stopped || matches!(
             task.state,
             TaskState::Sleeping(_) | TaskState::BlockedKeyboard | TaskState::BlockedWait | TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..)
         );
+        if matches!(task.state, TaskState::Sleeping(_)) {
+            task.native_wake.signal(true);
+        }
         if !task.killed {
             task.killed = true;
             task.kill_code = code;
         }
         home = task.home_cpu;
-        if was_blocked {
-            enqueue_wake(pid, home, false);
+        if was_blocked && task.state != TaskState::Running {
+            #[cfg(feature="wp87-exact")]
+            {task.sleep_tsc=0;}
+            enqueue_wake(pid, home, false, false);
             task.state = TaskState::Ready;
         }
         kind = Some(task.kind);
@@ -1337,10 +1895,13 @@ pub fn snapshot() -> Vec<TaskInfo> {
             TaskInfo {
             pid: t.pid,
             parent: t.parent,
+            uid: t.uid,
+            gid: t.gid,
             name: t.name.clone(),
             kind: t.kind,
             state: t.state,
-            cpu_ticks: if t.is_idle && t.home_cpu != 0 {
+            stopped: t.stopped,
+            cpu_ticks: if t.is_idle && t.home_cpu != 0 && !crate::time::tickless() {
                 AP_IDLE_TICKS[t.home_cpu as usize].load(Ordering::Relaxed)
             } else {
                 t.cpu_ticks
@@ -1355,6 +1916,59 @@ pub fn snapshot() -> Vec<TaskInfo> {
         .collect()
 }
 
+/// WP9.3.2: задача в перечислении сканера стеков live patch.
+pub struct StackTask {
+    pub pid: Pid,
+    pub state: TaskState,
+    /// WP11.3.1: остановлена; стек неподвижен, сканируется как у спящей.
+    pub stopped: bool,
+    /// Границы стека ядра `[stack_lo, stack_hi)`; `lo == hi` — границы
+    /// неизвестны (скан такой задачи неполон по построению).
+    pub stack_lo: u64,
+    pub stack_hi: u64,
+    /// Сохранённый RSP из switch_context; 0 — задача выполняется (или
+    /// прямо сейчас переключается) и её стек неподвижен только под
+    /// stop_machine.
+    pub saved_rsp: u64,
+}
+
+/// WP9.3.2: перечисляет все задачи, удерживая SCHED: пока замок взят,
+/// невыполняющаяся задача не будет диспетчеризована и не будет
+/// забрана reap, поэтому её стек можно читать прямо в замыкании.
+/// Замыкание не должно блокироваться и брать замки, кроме heap
+/// (цепочка scheduler -> heap разрешена, но вызывающий резервирует
+/// ёмкость заранее и под замком не аллоцирует).
+///
+/// Границы стеков: обычная задача — её KernelStack
+/// (`kstack_top - KSTACK_SIZE .. kstack_top`); idle BSP — стек
+/// загрузки, idle AP — стек из `smp::admit` (у idle `kstack_top`
+/// равен 0, границы берутся явно, а не угадываются по RSP).
+pub fn for_each_task_stack(f: &mut dyn FnMut(StackTask)) {
+    let guard = SCHED.lock();
+    let Some(sched) = guard.as_ref() else { return };
+    for t in sched.tasks.values() {
+        let (stack_lo, stack_hi) = if t.is_idle {
+            if t.home_cpu == 0 {
+                crate::boot_stack_range()
+            } else {
+                crate::smp::ap_idle_stack_range(t.home_cpu).unwrap_or((0, 0))
+            }
+        } else if t.kstack_top != 0 {
+            (t.kstack_top - crate::memory::kstack::KSTACK_SIZE, t.kstack_top)
+        } else {
+            (0, 0)
+        };
+        f(StackTask {
+            pid: t.pid,
+            state: t.state,
+            stopped: t.stopped,
+            stack_lo,
+            stack_hi,
+            saved_rsp: t.context.load(Ordering::Acquire),
+        });
+    }
+}
+
 /// Число задач.
 pub fn task_count() -> usize {
     SCHED.lock().as_ref().map(|s| s.tasks.len()).unwrap_or(0)
@@ -1367,3 +1981,30 @@ impl Task {
         (self.space.take(), core::mem::replace(&mut self.files, FileTable::empty()))
     }
 }
+
+#[cfg(feature="wp87-exact")]
+pub(crate) fn boot_idle_only()->bool{
+    let g=SCHED.lock();
+    g.as_ref().is_some_and(|s|s.tasks.len()==s.idle_count && s.tasks.values().all(|t|t.is_idle))
+}
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn start_bound_statusd(
+    build: impl FnOnce(Pid, FileTable) -> Result<UserTaskSpec, i64>,
+) -> Result<Option<Pid>, i64> {
+    let Some(ticket) = live_status::reserve() else { return Ok(None) };
+    let result = live_status::make_launch(ticket).and_then(|(files, launch)| {
+        let task = make_user_task(build(ticket.owner.pid, files)?, None)?;
+        insert_task_inner(task, false, Birth::Inherit, false, Some(launch))
+    });
+    if result.is_err() { live_status::abort(ticket); }
+    result.map(Some)
+}
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn statusd_restricted() -> bool { live_status::restricted() }
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn statusd_revoke_exec() { live_status::revoke_exec(); }
+
+#[cfg(feature = "wp116-statusd-restart")]
+pub(crate) fn statusd_mirror(packet: crate::status_service_wire::Packet) { live_status::mirror(packet); }

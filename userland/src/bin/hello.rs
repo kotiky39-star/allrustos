@@ -88,13 +88,13 @@ fn main(args: Args) -> i32 {
         userland::sleep_ms(100);
         userland::exit(7);
     } else if pid > 0 {
-        match userland::wait(pid) {
+        match userland::process::wait_status(pid) {
             Ok((child, status)) => {
                 // SAFETY: чтение собственной статической памяти.
                 let value = unsafe { (*tls).value };
-                println!("  [parent] child {} exited with {}, my TLS value is still {}", child, status, value);
+                println!("  [parent] child {} exited with {}, my TLS value is still {}", child, status.raw(), value);
             }
-            Err(e) => println!("  wait failed: {}", userland::error_text(e)),
+            Err(e) => println!("  wait failed: {}", e),
         }
     } else {
         println!("  fork failed: {}", userland::error_text(pid));

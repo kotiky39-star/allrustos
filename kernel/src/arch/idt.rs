@@ -120,7 +120,10 @@ global_asm!(
     "2:",
     "    iretq",
     ".popsection",
-    ".pushsection .rodata.isr_table, \"a\", @progbits",
+    // WP10.3.2: таблица абсолютных адресов заглушек — в .data.rel.ro, чтобы
+    // линковщик -pie вынес их в R_X86_64_RELATIVE (.rela.dyn), а не отверг
+    // как не-PIC релокации в .rodata; загрузчик применяет их до W^X ядра.
+    ".pushsection .data.rel.ro.isr_table, \"aw\", @progbits",
     ".balign 8",
     ".global isr_stub_table",
     "isr_stub_table:",
@@ -219,12 +222,19 @@ extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
         crate::smp::on_crash_nmi(frame);
         return;
     }
+    // Только при замере: фиксируем вход подходящего системного вызова
+    // до учёта прерывания и диспетчеризации, но после общего входа с CLAC
+    // и отдельной обработки NMI, когда контекст уже известен.
+    #[cfg(feature="wp87-witness")]
+    let call=if frame.vector == u64::from(abi::sys::SYSCALL_VECTOR) {crate::time::audit::trap_in(frame)}else{None};
     crate::arch::percpu::current().interrupts.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     match frame.vector {
         0..=31 => crate::arch::exceptions::handle(frame),
         _ => crate::interrupts::dispatch(frame),
     }
     crate::interrupts::on_trap_exit(frame);
+    #[cfg(feature="wp87-witness")]
+    if let Some(nr)=call {crate::time::audit::trap_out(frame,nr);}
 }
 
 const _: () = assert!(size_of::<[IdtEntry; 256]>() == 4096);

@@ -350,6 +350,13 @@ pub fn disk() -> Option<VirtioDisk> {
 #[derive(Clone, Copy)]
 pub struct VirtioDisk;
 
+#[cfg(feature = "wp163-root-observation")]
+impl VirtioDisk {
+    pub(crate) fn selected_io_base(self) -> u32 {
+        IO_BASE.load(Ordering::Relaxed)
+    }
+}
+
 impl DurableBlockDevice for VirtioDisk {
     fn flush_persistent(&mut self) -> Result<()> {
         if !READY.load(Ordering::Acquire) {

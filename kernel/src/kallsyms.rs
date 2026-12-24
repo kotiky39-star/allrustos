@@ -106,6 +106,18 @@ pub fn build_id() -> u64 {
     if available() { u64_at(area(), 24).swap_bytes() } else { 0 }
 }
 
+/// WP9.2: сырые 8 байт build-id из заголовка — именно они штампуются в
+/// `.cos_patch` модуля (`tools/stamp_patch.py`) и сравниваются побайтно,
+/// без вопросов порядка байт. Без таблицы — нули (ни один патч не пройдёт).
+pub fn build_id_bytes() -> [u8; 8] {
+    if !available() {
+        return [0; 8];
+    }
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&area()[24..32]);
+    out
+}
+
 /// Имя функции, содержащей `addr`, и смещение от её начала.
 pub fn lookup(addr: u64) -> Option<(&'static str, u64)> {
     if !VALID.load(Ordering::Acquire) {
@@ -139,6 +151,40 @@ pub(crate) fn lookup_in(data: &[u8], addr: u64) -> Option<(&str, u64)> {
     }
     let bytes = &data[names_off + name_off..names_off + name_off + name_len];
     Some((core::str::from_utf8(bytes).ok()?, addr - start))
+}
+
+/// WP9.3.2: диапазон `[start, end)` символа, начинающегося ровно по
+/// адресу `addr`: конец — по размеру символа, а если размер не
+/// записан, по адресу следующего символа. `None`, если символа по
+/// этому адресу нет или конец определить нельзя.
+pub fn extent(addr: u64) -> Option<(u64, u64)> {
+    if !VALID.load(Ordering::Acquire) {
+        return None;
+    }
+    let data = area();
+    let (count, _, _) = layout(data)?;
+    // Первая запись с адресом >= addr.
+    let (mut lo, mut hi) = (0usize, count);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if u64_at(data, HEADER + mid * ENTRY) < addr {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= count || u64_at(data, HEADER + lo * ENTRY) != addr {
+        return None;
+    }
+    let size = u64::from(u32_at(data, HEADER + lo * ENTRY + 8));
+    if size != 0 {
+        return Some((addr, addr.checked_add(size)?));
+    }
+    // Размер не записан: до следующего символа с другим адресом.
+    (lo + 1..count)
+        .map(|i| u64_at(data, HEADER + i * ENTRY))
+        .find(|&next| next > addr)
+        .map(|next| (addr, next))
 }
 
 /// Адрес символа по имени: полное имя (`kernel::mouse::sensitivity`) или его

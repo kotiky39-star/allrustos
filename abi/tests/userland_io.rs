@@ -1,6 +1,14 @@
 //! Хостовые проверки рабочего кода userland: вместо int 0x80 — контролируемые ответы ABI.
 #![allow(dead_code)]
+extern crate alloc;
+extern crate self as userland;
 pub use abi::sys::errno;
+#[path = "../../userland/src/directory.rs"]
+mod directory;
+#[path = "../../kernel/src/syscall/user_files.rs"]
+mod user_files;
+#[path = "../../userland/src/bin/files/view.rs"]
+mod view;
 #[path = "../../userland/src/io.rs"]
 mod io;
 #[path = "../../userland/src/text.rs"]
@@ -8,7 +16,11 @@ mod text;
 
 use std::cell::RefCell;
 #[derive(Default)]
-struct State { close_rc: i64, events: Vec<u64> }
+struct State {
+    close_rc: i64,
+    events: Vec<u64>,
+    dirs: std::collections::BTreeMap<String, Vec<(bool, u32, String)>>,
+}
 thread_local! { static STATE: RefCell<State> = RefCell::new(State::default()); }
 fn read(fd: u64, dest: &mut [u8]) -> i64 {
     match fd {
@@ -29,6 +41,13 @@ fn unlink(path: &str) -> i64 {
 fn write(_: u64, _: &[u8]) -> i64 { -errno::ENOSYS }
 fn seek(_: u64, _: i64, _: u64) -> i64 { -errno::ENOSYS }
 fn open(path: &str, _: u64) -> i64 { if path == "file" { 7 } else { -errno::ENOENT } }
+fn readdir_complete(path: &str, buf: &mut [u8]) -> i64 {
+    STATE.with_borrow(|s| {
+        let Some(entries) = s.dirs.get(path) else { return -errno::ENOENT };
+        let rows = entries.iter().map(|(dir, size, name)| (*dir, *size, name.as_str()));
+        user_files::listing(rows, buf, true).map_or_else(|e| -e, |n| n as i64)
+    })
+}
 fn close(fd: u64) -> i64 {
     STATE.with_borrow_mut(|s| {
         s.events.push(fd);
@@ -73,3 +92,6 @@ fn positive_close_status_is_invalid_and_never_retried() {
     assert_eq!(f.close(), Err(io::Error::InvalidResult));
     STATE.with_borrow(|s| assert_eq!(s.events, [7]));
 }
+
+#[path = "fixtures/files.rs"]
+mod files;

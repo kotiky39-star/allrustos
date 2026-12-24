@@ -224,7 +224,262 @@ fn nodefer_delivery() -> Result<(), &'static str> {
     Ok(())
 }
 
+
+// ─── WP11.3.1: stopped-состояние (SIGSTOP/SIGTSTP/SIGCONT) ──────────────────
+
+static STOP_CONT_FD: AtomicU64 = AtomicU64::new(u64::MAX);
+
+extern "C" fn handler_cont_stop(_sig: u64) {
+    let fd = STOP_CONT_FD.load(Ordering::Relaxed);
+    if fd != u64::MAX {
+        userland::write(fd, b"C");
+    }
+    userland::sigreturn();
+}
+
+/// Собирает байты канала `ms` миллисекунд: (тики ребёнка, байты обработчика).
+fn collect(fd: u64, ms: u64) -> (u64, u64) {
+    use abi::sys::poll::POLLIN;
+    let deadline = userland::uptime_ms() + ms;
+    let (mut ticks, mut conts) = (0u64, 0u64);
+    loop {
+        let now = userland::uptime_ms();
+        if now >= deadline {
+            return (ticks, conts);
+        }
+        let ready = userland::poll_fd(fd, POLLIN, (deadline - now).min(50) as i64);
+        if ready > 0 && ready & i64::from(POLLIN) != 0 {
+            let mut buf = [0u8; 64];
+            let n = userland::read(fd, &mut buf);
+            if n > 0 {
+                for &b in &buf[..n as usize] {
+                    if b == b'C' { conts += 1 } else { ticks += 1 }
+                }
+            }
+        }
+    }
+}
+
+/// Ребёнок тикает в канал; родитель останавливает его `sig`, проверяет
+/// заморозку, возобновляет SIGCONT и добивает остановленного SIGKILL.
+fn stop_phase(sig: u32, label: &str, cont_handler: bool) -> Result<(), &'static str> {
+    use abi::sys::signals::{SIGCONT, SIGKILL, SIGSTOP};
+    let (reader, writer) = userland::pipe().map_err(|_| "pipe")?;
+    let child = userland::fork();
+    if child == 0 {
+        userland::close(reader);
+        if cont_handler {
+            STOP_CONT_FD.store(writer, Ordering::Relaxed);
+            userland::sigaction(SIGCONT, handler_cont_stop as *const () as u64, 0, 0);
+        }
+        // Попытка заблокировать SIGSTOP обязана не сработать (POSIX).
+        userland::sigprocmask(0, 1u64 << (SIGSTOP - 1));
+        loop {
+            userland::write(writer, b".");
+            userland::sleep_ms(10);
+        }
+    }
+    userland::close(writer);
+    if child < 0 {
+        userland::close(reader);
+        return Err("fork");
+    }
+    let (ticks, _) = collect(reader, 500);
+    if ticks < 5 {
+        userland::kill_sig(child, SIGKILL);
+        let _ = userland::wait(child);
+        return Err("child did not tick before stop");
+    }
+    if userland::kill_sig(child, sig) != 0 {
+        return Err("stop signal rejected");
+    }
+    // Остановка вступает в силу; уже записанные байты вычитываем.
+    userland::sleep_ms(250);
+    collect(reader, 250);
+    let (frozen_ticks, frozen_conts) = collect(reader, 600);
+    if frozen_ticks != 0 || frozen_conts != 0 {
+        userland::kill_sig(child, SIGKILL);
+        let _ = userland::wait(child);
+        return Err("child advanced while stopped");
+    }
+    println!("STOPTEST: {} froze child OK", label);
+    if userland::kill_sig(child, SIGCONT) != 0 {
+        return Err("SIGCONT rejected");
+    }
+    let (ticks, conts) = collect(reader, 700);
+    if ticks < 5 || (cont_handler && conts == 0) {
+        userland::kill_sig(child, SIGKILL);
+        let _ = userland::wait(child);
+        return Err("child did not resume after SIGCONT");
+    }
+    println!("STOPTEST: SIGCONT resumed child OK");
+    // SIGKILL добивает остановленного, wait не виснет.
+    userland::kill_sig(child, SIGSTOP);
+    userland::sleep_ms(250);
+    collect(reader, 100);
+    userland::kill_sig(child, SIGKILL);
+    let waited = userland::wait(child);
+    userland::close(reader);
+    if waited != Ok((child, 137)) {
+        return Err("SIGKILL of stopped child / wait");
+    }
+    println!("STOPTEST: SIGKILL reaped stopped child OK");
+    Ok(())
+}
+
+fn stop_delivery() -> Result<(), &'static str> {
+    use abi::sys::{errno, signals::{SIGCHLD, SIGSTOP, SIGTSTP}};
+    if userland::sigaction(SIGSTOP, 0x1000, 0, 0) != -errno::EINVAL {
+        return Err("sigaction(SIGSTOP) not rejected");
+    }
+    println!("STOPTEST: SIGSTOP cannot be caught OK");
+    // Родитель узнаёт об остановке через SIGCHLD.
+    CHILD_COUNT.store(0, Ordering::Relaxed);
+    if userland::sigaction(SIGCHLD, handler_child as *const () as u64, 0, 0) != 0 {
+        return Err("SIGCHLD setup");
+    }
+    stop_phase(SIGSTOP, "SIGSTOP", true)?;
+    if CHILD_COUNT.load(Ordering::Relaxed) == 0 {
+        return Err("parent got no SIGCHLD for stopped child");
+    }
+    println!("STOPTEST: parent notified via SIGCHLD OK");
+    stop_phase(SIGTSTP, "SIGTSTP", false)?;
+    Ok(())
+}
+
+
+// ─── WP11.3.2: waitpid WUNTRACED/WCONTINUED + фоновая задача для fg/bg ─────
+
+/// WP11.3.2: статус stopped/continued/exited по POSIX, событие — один раз,
+/// WNOHANG без события — None, чужие флаги — EINVAL, нет детей — ECHILD,
+/// SIGCHLD родителю и при остановке, и при продолжении.
+fn waitpid_delivery() -> Result<(), &'static str> {
+    use abi::sys::{
+        errno,
+        signals::{SIGCHLD, SIGCONT, SIGKILL, SIGSTOP, SIGTSTP},
+        wait::{wexitstatus, wifcontinued, wifexited, wifstopped, wstopsig, WCONTINUED, WNOHANG, WUNTRACED},
+    };
+    CHILD_COUNT.store(0, Ordering::Relaxed);
+    if userland::sigaction(SIGCHLD, handler_child as *const () as u64, 0, 0) != 0 {
+        return Err("SIGCHLD setup");
+    }
+    let child = userland::fork();
+    if child == 0 {
+        loop {
+            userland::sleep_ms(10);
+        }
+    }
+    if child < 0 {
+        return Err("fork");
+    }
+    let fail = |why: &'static str| {
+        userland::kill_sig(child, SIGKILL);
+        let _ = userland::wait(child);
+        why
+    };
+    if userland::waitpid(child, WNOHANG | WUNTRACED | WCONTINUED) != Ok(None) {
+        return Err(fail("WNOHANG reported a running child"));
+    }
+    if userland::waitpid(child, 1 << 40) != Err(-errno::EINVAL) {
+        return Err(fail("unknown waitpid options accepted"));
+    }
+    println!("WAITTEST: WNOHANG empty and bad options rejected OK");
+    // Остановка: блокирующий waitpid(WUNTRACED) просыпается по SIGCHLD.
+    if userland::kill_sig(child, SIGSTOP) != 0 {
+        return Err(fail("SIGSTOP rejected"));
+    }
+    match userland::waitpid(child, WUNTRACED) {
+        Ok(Some((pid, status))) if pid == child && wifstopped(status) && wstopsig(status) == SIGSTOP => {}
+        _ => return Err(fail("waitpid did not report SIGSTOP stop")),
+    }
+    println!("WAITTEST: WIFSTOPPED SIGSTOP OK");
+    // Событие потреблено один раз; без WUNTRACED остановка не сообщается.
+    if userland::waitpid(child, WNOHANG | WUNTRACED) != Ok(None) {
+        return Err(fail("stop reported twice"));
+    }
+    // Продолжение: SIGCHLD родителю и WIFCONTINUED один раз.
+    let before = CHILD_COUNT.load(Ordering::Relaxed);
+    if before == 0 {
+        return Err(fail("parent got no SIGCHLD for stop"));
+    }
+    if userland::kill_sig(child, SIGCONT) != 0 {
+        return Err(fail("SIGCONT rejected"));
+    }
+    match userland::waitpid(child, WCONTINUED) {
+        Ok(Some((pid, status))) if pid == child && wifcontinued(status) => {}
+        _ => return Err(fail("waitpid did not report continued")),
+    }
+    userland::sleep_ms(200);
+    if CHILD_COUNT.load(Ordering::Relaxed) <= before {
+        return Err(fail("parent got no SIGCHLD for continue"));
+    }
+    if userland::waitpid(child, WNOHANG | WCONTINUED) != Ok(None) {
+        return Err(fail("continued reported twice"));
+    }
+    println!("WAITTEST: WIFCONTINUED and SIGCHLD on continue OK");
+    // SIGTSTP по умолчанию — та же остановка, сигнал в статусе свой.
+    if userland::kill_sig(child, SIGTSTP) != 0 {
+        return Err(fail("SIGTSTP rejected"));
+    }
+    match userland::waitpid(child, WUNTRACED) {
+        Ok(Some((pid, status))) if pid == child && wifstopped(status) && wstopsig(status) == SIGTSTP => {}
+        _ => return Err(fail("waitpid did not report SIGTSTP stop")),
+    }
+    println!("WAITTEST: WIFSTOPPED SIGTSTP OK");
+    // SIGKILL остановленного: выход важнее незабранных событий, статус POSIX.
+    userland::kill_sig(child, SIGKILL);
+    match userland::waitpid(child, WUNTRACED | WCONTINUED) {
+        Ok(Some((pid, status))) if pid == child && wifexited(status) && wexitstatus(status) == 137 => {}
+        _ => return Err("waitpid did not report exit 137"),
+    }
+    if userland::waitpid(child, WNOHANG) != Err(-errno::ECHILD) {
+        return Err("waitpid without children not ECHILD");
+    }
+    println!("WAITTEST: WIFEXITED 137 and ECHILD OK");
+    Ok(())
+}
+
+/// Фоновая задача для смоука shell fg/bg: ~5 с работы короткими снами
+/// (остановка не съедает итерации), затем строка и код 7.
+fn job_child() -> i32 {
+    // WP11.3.3: смоук ждёт START, прежде чем слать Ctrl-Z: foreground PID
+    // уже установлен при спавне, гонки с регистрацией нет.
+    println!("JOBCHILD: START");
+    for _ in 0..50 {
+        userland::sleep_ms(100);
+    }
+    println!("JOBCHILD: DONE");
+    7
+}
+
 fn main(args: userland::Args) -> i32 {
+    if args.get(1) == Some("jobchild") {
+        return job_child();
+    }
+    if args.get(1) == Some("waitpid") {
+        return match waitpid_delivery() {
+            Ok(()) => {
+                println!("WAITTEST: ALL OK");
+                0
+            }
+            Err(test) => {
+                println!("WAITTEST: FAIL ({})", test);
+                1
+            }
+        };
+    }
+    if args.get(1) == Some("stop") {
+        return match stop_delivery() {
+            Ok(()) => {
+                println!("STOPTEST: ALL OK");
+                0
+            }
+            Err(test) => {
+                println!("STOPTEST: FAIL ({})", test);
+                1
+            }
+        };
+    }
     if args.get(1) == Some("nodefer") {
         return match nodefer_delivery() {
             Ok(()) => {

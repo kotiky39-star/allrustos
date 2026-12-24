@@ -9,8 +9,10 @@
 //!   получает управление с `rdi = sig`, а вернуться обязан через `sigreturn`
 //!   (ядро восстанавливает сохранённый кадр).
 //!
-//! `SIGKILL` не перехватывается и не блокируется; `SIGCHLD`/`SIGCONT` по
-//! умолчанию игнорируются, остальные завершают процесс с кодом 128+sig.
+//! `SIGKILL`/`SIGSTOP` не перехватываются и не блокируются; `SIGCHLD`/`SIGCONT`
+//! по умолчанию игнорируются, `SIGSTOP` и `SIGTSTP` (по умолчанию) останавливают
+//! задачу (WP11.3.1, см. `scheduler::request_signal`), остальные завершают
+//! процесс с кодом 128+sig.
 
 use alloc::vec::Vec;
 
@@ -177,6 +179,9 @@ enum Decision {
     None,
     Skip,
     Exit(i32),
+    /// WP11.3.1: остановиться до SIGCONT/SIGKILL (SIGSTOP или SIGTSTP по
+    /// умолчанию, дошедший до доставки, например после снятия блокировки).
+    Stop(u32),
     Handle { sig: u32, handler: u64 },
 }
 
@@ -190,6 +195,11 @@ pub fn deliver(frame: &mut TrapFrame) {
     let restart_pipe_read = scheduler::with_current(|t| core::mem::take(&mut t.restart_pipe_read));
     loop {
         let decision = scheduler::with_current(|t| {
+            // Kill мог прийти, пока задача стояла остановленной внутри
+            // этого же deliver: обработчик SIGCONT уже не запускаем.
+            if t.killed {
+                return Decision::Exit(t.kill_code);
+            }
             if t.pending & bit(SIGKILL) != 0 {
                 t.pending &= !bit(SIGKILL);
                 return Decision::Exit(128 + SIGKILL as i32);
@@ -205,6 +215,14 @@ pub fn deliver(frame: &mut TrapFrame) {
                 return Decision::Skip;
             }
             if action.handler == SIG_DFL {
+                // WP11.3.1: остановка, а не завершение. Обычно стоп-сигнал
+                // перехватывает request_signal на стороне отправителя и в
+                // pending не попадает; сюда доходит SIGTSTP, который был
+                // заблокирован или имел обработчик в момент отправки.
+                if matches!(sig, SIGSTOP | SIGTSTP) {
+                    t.pending &= !bit(sig);
+                    return Decision::Stop(sig);
+                }
                 return Decision::Exit(128 + sig as i32);
             }
             if t.sig_frames.len() >= MAX_NESTED {
@@ -227,6 +245,13 @@ pub fn deliver(frame: &mut TrapFrame) {
             Decision::None => return,
             Decision::Skip => continue,
             Decision::Exit(code) => crate::process::exit_current(code),
+            Decision::Stop(sig) => {
+                // Переключаемся прочь; сюда вернёмся после SIGCONT (тогда
+                // цикл доставит обработчик SIGCONT, если он есть) или
+                // SIGKILL (тогда сработает проверка killed выше).
+                scheduler::stop_current(sig);
+                continue;
+            }
             Decision::Handle { sig, handler } => {
                 frame.rip = handler;
                 frame.rdi = u64::from(sig);

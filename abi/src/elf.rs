@@ -18,6 +18,9 @@ pub const EM_X86_64: u16 = 62;
 pub const PT_NULL: u32 = 0;
 pub const PT_LOAD: u32 = 1;
 pub const PT_DYNAMIC: u32 = 2;
+/// WP11.2.1: интерпретатор динамически скомпонованной программы (ld.so);
+/// WP11.2.2: путь читает [`ElfFile::interp_path`].
+pub const PT_INTERP: u32 = 3;
 pub const PT_TLS: u32 = 7;
 pub const PT_GNU_STACK: u32 = 0x6474_E551;
 /// Диапазон, который после релокаций становится только для чтения.
@@ -86,7 +89,7 @@ impl ElfError {
             ElfError::NotElf64 => "not ELF64",
             ElfError::NotLittleEndian => "not little-endian",
             ElfError::BadVersion => "bad ELF version",
-            ElfError::NotExecutable => "not an ET_EXEC executable",
+            ElfError::NotExecutable => "not an ET_EXEC/ET_DYN executable",
             ElfError::NotSharedObject => "not an ET_DYN shared object",
             ElfError::WrongMachine => "not x86_64",
             ElfError::BadProgramHeaders => "bad program header table",
@@ -132,6 +135,18 @@ impl<'a> ElfFile<'a> {
     /// ET_EXEC здесь не принимается: его адреса абсолютны и не переносятся на базу.
     pub fn parse_shared(data: &'a [u8]) -> Result<Self, ElfError> {
         Self::parse_typed(data, ET_DYN, ElfError::NotSharedObject)
+    }
+
+    /// WP10.3.2: образ ядра — перемещаемый ET_DYN (PIC + `-pie`,
+    /// релокации валидирует и применяет `abi::kaslr`) либо прежний
+    /// ET_EXEC (kexec старых образов не ломается). Какой из двух типов
+    /// пришёл, смотрит вызывающий по `header().e_type`.
+    pub fn parse_kernel(data: &'a [u8]) -> Result<Self, ElfError> {
+        match Self::parse_typed(data, ET_DYN, ElfError::NotExecutable) {
+            Ok(elf) => Ok(elf),
+            Err(ElfError::NotExecutable) => Self::parse(data),
+            Err(e) => Err(e),
+        }
     }
 
     /// Общая проверка: тип файла `e_type`, иначе ошибка `wrong_type`.
@@ -239,11 +254,58 @@ impl<'a> ElfFile<'a> {
     pub fn relro_segment(&self) -> Option<Elf64ProgramHeader> {
         self.program_headers().find(|ph| ph.p_type == PT_GNU_RELRO)
     }
+
+    /// WP11.1.3: заголовок PT_TLS (если есть). Больше одного сегмента
+    /// загрузчик отклоняет сам — здесь возвращается первый.
+    pub fn tls_segment(&self) -> Option<Elf64ProgramHeader> {
+        self.program_headers().find(|ph| ph.p_type == PT_TLS)
+    }
+
+    /// WP11.2.2: путь интерпретатора из PT_INTERP (`None` — сегмента нет).
+    /// Строка обязана целиком лежать в файловых байтах сегмента, быть
+    /// NUL-терминированной и UTF-8; битый PT_INTERP — ошибка, а не
+    /// молчаливое игнорирование. Какой путь допустим, решает загрузчик
+    /// ядра (`ld::PIE_INTERP`): отдельного ld.so в проекте нет, зависимости
+    /// компонует само ядро.
+    pub fn interp_path(&self) -> Result<Option<&str>, ElfError> {
+        let Some(ph) = self.program_headers().find(|ph| ph.p_type == PT_INTERP) else {
+            return Ok(None);
+        };
+        let start = usize::try_from(ph.p_offset).map_err(|_| ElfError::SegmentOutOfFile)?;
+        let end = start
+            .checked_add(usize::try_from(ph.p_filesz).map_err(|_| ElfError::SegmentOutOfFile)?)
+            .filter(|&end| end <= self.data.len())
+            .ok_or(ElfError::SegmentOutOfFile)?;
+        let bytes = &self.data[start..end];
+        let len = bytes.iter().position(|&b| b == 0).ok_or(ElfError::BadSegment)?;
+        core::str::from_utf8(&bytes[..len]).map(Some).map_err(|_| ElfError::BadSegment)
+    }
+
+    /// WP11.2.1: проверка ET_DYN как исполняемой программы (PIE), а не `.so`:
+    /// точка входа ненулевая и лежит в исполняемом PT_LOAD. PT_INTERP с
+    /// WP11.2.2 не отклоняется здесь: путь проверяет загрузчик ядра по
+    /// [`ElfFile::interp_path`]. Возвращает `e_entry` (виртуальный адрес
+    /// файла; абсолютный — база + это значение).
+    pub fn pie_entry(&self) -> Result<u64, ElfError> {
+        if self.header.e_type != ET_DYN {
+            return Err(ElfError::BadSegment);
+        }
+        let entry = self.header.e_entry;
+        let executable = entry != 0
+            && self.load_segments().any(|ph| {
+                ph.p_flags & PF_X != 0
+                    && entry >= ph.p_vaddr
+                    && entry - ph.p_vaddr < ph.p_memsz
+            });
+        if executable { Ok(entry) } else { Err(ElfError::BadSegment) }
+    }
 }
 
 // ─── WP2.3: структуры динамической компоновки ────────────────────────────────
 
 pub const DT_NULL: i64 = 0;
+/// WP9.5: зависимость от другого разделяемого объекта (имя в `.dynstr`).
+pub const DT_NEEDED: i64 = 1;
 pub const DT_PLTRELSZ: i64 = 2;
 pub const DT_HASH: i64 = 4;
 pub const DT_STRTAB: i64 = 5;
@@ -253,20 +315,66 @@ pub const DT_RELASZ: i64 = 8;
 pub const DT_RELAENT: i64 = 9;
 pub const DT_STRSZ: i64 = 10;
 pub const DT_SYMENT: i64 = 11;
+pub const DT_SONAME: i64 = 14;
 pub const DT_REL: i64 = 17;
 pub const DT_PLTREL: i64 = 20;
 pub const DT_JMPREL: i64 = 23;
+/// WP11.1.1: конструктор библиотеки (адрес функции в образе).
+pub const DT_INIT: i64 = 12;
+/// WP11.1.1: массив конструкторов и его размер в байтах.
+pub const DT_INIT_ARRAY: i64 = 25;
+pub const DT_INIT_ARRAYSZ: i64 = 27;
+/// WP11.1.4: финализатор библиотеки и массив финализаторов с размером.
+/// Порядок вызова (как glibc): FINI_ARRAY в обратном порядке массива,
+/// затем DT_FINI; зависимые библиотеки раньше своих зависимостей.
+pub const DT_FINI: i64 = 13;
+pub const DT_FINI_ARRAY: i64 = 26;
+pub const DT_FINI_ARRAYSZ: i64 = 28;
+/// WP11.1.2: хэш-таблица GNU (`.gnu.hash`); значение тега — из диапазона
+/// расширений GNU, в i64 помещается без знака.
+pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
+/// WP10.3.2: теги `.dynamic` перемещаемого образа ядра. `DT_DEBUG` и
+/// `DT_FLAGS_1` (DF_1_PIE) пишет rust-lld для `-pie`; `DT_RELACOUNT` —
+/// число RELATIVE-записей в начале `.rela.dyn`; `DT_TEXTREL` в образе
+/// ядра запрещён (релокаций в .text быть не должно).
+pub const DT_DEBUG: i64 = 21;
+/// Флаги компоновки; `DF_BIND_NOW` — немедленное связывание (`-z now`).
+pub const DT_FLAGS: i64 = 30;
+pub const DF_BIND_NOW: u64 = 0x8;
+pub const DT_TEXTREL: i64 = 22;
+pub const DT_RELACOUNT: i64 = 0x6fff_fff9;
+pub const DT_FLAGS_1: i64 = 0x6fff_fffb;
 
 pub const R_X86_64_NONE: u32 = 0;
 pub const R_X86_64_64: u32 = 1;
+/// WP11.2.2: копия объекта зависимости в главный образ (не-PIC доступ к
+/// данным `.so`); размер — `st_size` символа главного образа.
+pub const R_X86_64_COPY: u32 = 5;
 pub const R_X86_64_GLOB_DAT: u32 = 6;
 pub const R_X86_64_JUMP_SLOT: u32 = 7;
 pub const R_X86_64_RELATIVE: u32 = 8;
+/// WP11.1.3: TLS-релокации x86_64 (номера — psABI). `TPOFF` — смещение
+/// символа от TP (initial-exec), `DTPMOD`/`DTPOFF` — пара global-dynamic
+/// для `__tls_get_addr`, `GOTTPOFF` — 32-битный слот GOT с тем же
+/// значением, что `TPOFF32`. `TLSGD`/`TLSLD`/`TLSDESC` в динамических
+/// релокациях не встречаются (это линковочные) — загрузчик их отклоняет.
+pub const R_X86_64_DTPMOD64: u32 = 16;
+pub const R_X86_64_DTPOFF64: u32 = 17;
+pub const R_X86_64_TPOFF64: u32 = 18;
+pub const R_X86_64_TLSGD: u32 = 19;
+pub const R_X86_64_TLSLD: u32 = 20;
+pub const R_X86_64_DTPOFF32: u32 = 21;
+pub const R_X86_64_GOTTPOFF: u32 = 22;
+pub const R_X86_64_TPOFF32: u32 = 23;
+pub const R_X86_64_TLSDESC: u32 = 36;
 
 /// Неопределённый символ (индекс секции).
 pub const SHN_UNDEF: u16 = 0;
 pub const STB_LOCAL: u8 = 0;
 pub const STB_WEAK: u8 = 2;
+/// Тип символа `STT_TLS`: `st_value` — смещение внутри TLS-сегмента модуля,
+/// а не виртуальный адрес (WP11.1.3).
+pub const STT_TLS: u8 = 6;
 
 /// Запись .dynamic (Elf64_Dyn).
 #[repr(C)]
@@ -321,6 +429,11 @@ impl Elf64Sym {
     pub fn is_defined(&self) -> bool {
         self.st_shndx != SHN_UNDEF
     }
+    /// Тип символа (`STT_*`, младший полубайт `st_info`).
+    #[inline]
+    pub fn typ(&self) -> u8 {
+        self.st_info & 0xF
+    }
 }
 
 /// Хэш имени символа для таблицы DT_HASH (System V ABI, `elf_hash`).
@@ -333,6 +446,17 @@ pub fn sysv_hash(name: &[u8]) -> u32 {
             h ^= g >> 24;
         }
         h &= !g;
+    }
+    h
+}
+
+/// Хэш имени символа для таблицы DT_GNU_HASH (алгоритм djb2 из GNU ld):
+/// `h = 5381`, далее `h = h * 33 + c` по байтам имени. В цепочках таблицы
+/// хранится `h & !1`, младший бит — признак конца цепочки.
+pub fn gnu_hash(name: &[u8]) -> u32 {
+    let mut h: u32 = 5381;
+    for &c in name {
+        h = h.wrapping_mul(33).wrapping_add(u32::from(c));
     }
     h
 }

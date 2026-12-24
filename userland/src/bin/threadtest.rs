@@ -49,19 +49,19 @@ fn main(_args: userland::Args) -> i32 {
     for expected in 1..=n_threads {
         let r = futex_wait(&FUTEX as *const AtomicU32 as u64, expected - 1);
         let cur = FUTEX.load(Ordering::SeqCst);
-        ok &= check("futex wake returned 0", r == 0);
-        ok &= check("futex value updated", cur == expected);
+        ok &= userland::check("futex wake returned 0", r == 0);
+        ok &= userland::check("futex value updated", cur == expected);
     }
 
     // ─── 3. Проверяем, что все потоки инкрементировали counter ─────────────
     let final_count = COUNTER.load(Ordering::SeqCst);
-    ok &= check(
+    ok &= userland::check(
         "all threads incremented shared counter",
         final_count == n_threads,
     );
 
     // ─── 4. Процесс всё ещё жив (thread_exit не убил весь процесс) ────────
-    ok &= check("process survived thread_exit", true);
+    ok &= userland::check("process survived thread_exit", true);
 
     if ok {
         println!("THREADTEST: ALL OK");
@@ -72,11 +72,4 @@ fn main(_args: userland::Args) -> i32 {
     }
 }
 
-fn check(what: &str, cond: bool) -> bool {
-    if cond {
-        println!("  {}: OK", what);
-    } else {
-        println!("  FAIL: {}", what);
-    }
-    cond
-}
+

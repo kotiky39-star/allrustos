@@ -19,14 +19,6 @@ use userland::{entry, heap, println};
 
 entry!(main);
 
-fn check(what: &str, cond: bool) -> bool {
-    if cond {
-        println!("  {}: OK", what);
-    } else {
-        println!("  FAIL: {}", what);
-    }
-    cond
-}
 
 fn main(_args: userland::Args) -> i32 {
     let mut ok = true;
@@ -37,7 +29,7 @@ fn main(_args: userland::Args) -> i32 {
         v.push(i * 3);
     }
     let sum: u64 = v.iter().sum();
-    ok &= check("Vec<u64> x100000", sum == 3 * (99_999 * 100_000 / 2) && v.len() == 100_000);
+    ok &= userland::check("Vec<u64> x100000", sum == 3 * (99_999 * 100_000 / 2) && v.len() == 100_000);
     drop(v);
 
     // 2. Строки.
@@ -45,7 +37,7 @@ fn main(_args: userland::Args) -> i32 {
     for i in 0..100 {
         s.push_str(&format!("{},", i));
     }
-    ok &= check("String/format!", s.starts_with("0,1,2,") && s.ends_with("98,99,") && s.len() == 290);
+    ok &= userland::check("String/format!", s.starts_with("0,1,2,") && s.ends_with("98,99,") && s.len() == 290);
     drop(s);
 
     // 3. Малые блоки переиспользуются: арены не растут бесконечно.
@@ -60,7 +52,7 @@ fn main(_args: userland::Args) -> i32 {
     }
     drop(window);
     let grown = heap::stats().arena_bytes - before;
-    ok &= check(&format!("100000 small alloc/free (arenas +{} KiB)", grown / 1024), grown <= 128 * 1024);
+    ok &= userland::check(&format!("100000 small alloc/free (arenas +{} KiB)", grown / 1024), grown <= 128 * 1024);
 
     // 4. Крупные блоки возвращаются ядру.
     let large_before = heap::stats().large_bytes;
@@ -74,7 +66,7 @@ fn main(_args: userland::Args) -> i32 {
     let peak = heap::stats().large_bytes - large_before;
     drop(blocks);
     let st = heap::stats();
-    ok &= check(
+    ok &= userland::check(
         &format!("16 x 1 MiB (peak {} MiB, returned to the kernel)", peak >> 20),
         intact && peak >= 16 << 20 && st.large_bytes == large_before && st.munmap_failures == 0,
     );
@@ -87,7 +79,7 @@ fn main(_args: userland::Args) -> i32 {
     for i in (0..10_000u32).step_by(2) {
         map.remove(&i.wrapping_mul(2_654_435_761));
     }
-    ok &= check("BTreeMap 10000 insert / 5000 remove", map.len() == 5_000);
+    ok &= userland::check("BTreeMap 10000 insert / 5000 remove", map.len() == 5_000);
 
     if ok {
         println!("HEAPTEST: ALL OK");

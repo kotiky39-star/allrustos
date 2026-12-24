@@ -7,9 +7,9 @@
 //! битом; драйвер пишет «дверной звонок» (tail SQ / head CQ) в BAR0 и
 //! опрашивает завершения.
 //!
-//! Данные ходят через непрерывный DMA-буфер ([`DATA_FRAMES`] кадров) и
-//! страницу списка PRP: запрос копирует сектора в буфер и обратно, поэтому
-//! всё монтируется как обычное `fat::BlockDevice` (`vfs::Disk::Nvme`).
+//! Данные ходят через непрерывный DMA-буфер ([`DATA_FRAMES`] кадров).
+//! Запрос копирует сектора в буфер и обратно; диск реализует
+//! `fat::BlockDevice` (`vfs::Disk::Nvme`).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +18,9 @@ use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTO
 use crate::arch::pci;
 use crate::memory::{frame, paging};
 use crate::sync::Mutex;
+
+#[cfg(feature = "wp163-gpt-metadata")]
+mod gpt_profile;
 
 // ---- Регистры контроллера (смещения от BAR0) ----
 const CAP: u64 = 0x00;
@@ -44,13 +47,17 @@ const OP_IDENTIFY: u8 = 0x06;
 const OP_FLUSH: u8 = 0x00;
 const OP_WRITE: u8 = 0x01;
 const OP_READ: u8 = 0x02;
+/// Единственное пространство имён, с которым работает драйвер.
+const IO_NAMESPACE: u32 = 1;
 
 /// Глубина очередей (команд).
 const QSIZE: u16 = 16;
+/// Размер страницы контроллера: CC.MPS=0.
+const NVME_PAGE_BYTES: usize = 4096;
 /// Кадров данных в одном запросе.
 const DATA_FRAMES: usize = 2;
 /// Секторов в одном запросе.
-const MAX_SECTORS: usize = DATA_FRAMES * 4096 / SECTOR_SIZE;
+const MAX_SECTORS: usize = DATA_FRAMES * NVME_PAGE_BYTES / SECTOR_SIZE;
 /// Предел опроса завершения команды.
 const WAIT_LIMIT: u32 = 10_000_000;
 /// Окно BAR0, отображаемое в HHDM (регистры и дверные звонки).
@@ -74,11 +81,12 @@ struct Nvme {
     io_head: u16,
     io_phase: bool,
     cid: u16,
-    /// DMA-буфер данных (непрерывный) и страница списка PRP.
+    /// Физический адрес двух непрерывных страниц DMA-буфера.
     data: u64,
-    prp: u64,
     /// Ёмкость пространства имён, секторов по 512 Б.
     capacity: u64,
+    #[cfg(feature = "wp163-gpt-metadata")]
+    gpt_512_blocks: Option<u64>,
 }
 
 /// Замок сериализует доступ к регистрам и очередям контроллера.
@@ -232,12 +240,14 @@ fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
             core::ptr::copy_nonoverlapping(buf.as_ptr(), hhdm(st.data) as *mut u8, buf.len());
         }
     }
-    let prp2 = if buf.len() > 4096 { st.prp } else { 0 };
+    // PRP1 выровнен на страницу. При пересечении одной границы PRP2
+    // указывает прямо на вторую страницу данных (не на список PRP).
+    let prp2 = if buf.len() > NVME_PAGE_BYTES { st.data + NVME_PAGE_BYTES as u64 } else { 0 };
     st.cid = st.cid % 0xFFF + 1;
     let cid = st.cid;
     let mut dw = [0u32; 16];
     dw[0] = u32::from(opcode) | (u32::from(cid) << 16);
-    dw[1] = 1; // NSID
+    dw[1] = IO_NAMESPACE;
     dw[6] = st.data as u32;
     dw[7] = (st.data >> 32) as u32;
     dw[8] = prp2 as u32;
@@ -259,20 +269,10 @@ fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-/// Выделяет DMA-буферы: данные ([`DATA_FRAMES`] кадров), список PRP.
+/// Выделяет две физически непрерывные страницы DMA-буфера.
 fn alloc_dma(st: &mut Nvme) -> bool {
     let Some(data) = frame::alloc_contiguous(DATA_FRAMES) else { return false };
-    let Some(prp) = frame::alloc_zeroed() else { return false };
     st.data = data;
-    st.prp = prp;
-    // Первая страница идёт в PRP1, остальные — в список PRP2.
-    // SAFETY: страница списка выделена драйверу, записей не больше страницы.
-    unsafe {
-        let p = hhdm(prp) as *mut u64;
-        for i in 1..DATA_FRAMES {
-            core::ptr::write_volatile(p.add(i - 1), data + i as u64 * 4096);
-        }
-    }
     true
 }
 
@@ -305,8 +305,9 @@ pub fn init() -> usize {
         io_phase: true,
         cid: 0,
         data: 0,
-        prp: 0,
         capacity: 0,
+        #[cfg(feature = "wp163-gpt-metadata")]
+        gpt_512_blocks: None,
     };
     let cap = read64(&st, CAP);
     let mqes = (cap & 0xFFFF) as u16 + 1;
@@ -352,7 +353,7 @@ pub fn init() -> usize {
         return 0;
     }
     // IDENTIFY namespace 1 (CNS=0): ёмкость и размер сектора.
-    if admin_cmd(&mut st, OP_IDENTIFY, 1, 0, 0, data).is_err() {
+    if admin_cmd(&mut st, OP_IDENTIFY, IO_NAMESPACE, 0, 0, data).is_err() {
         crate::log_warn!("nvme: IDENTIFY namespace failed");
         return 0;
     }
@@ -369,6 +370,18 @@ pub fn init() -> usize {
         return 0;
     }
     st.capacity = nsze;
+    #[cfg(feature = "wp163-gpt-metadata")]
+    {
+        // SAFETY: this is the same fully completed Identify Namespace buffer
+        // read above; both fields are within that DMA page and before reuse.
+        let (flbas, dps) = unsafe {
+            (
+                core::ptr::read_volatile((hhdm(data) + gpt_profile::FLBAS_OFFSET) as *const u8),
+                core::ptr::read_volatile((hhdm(data) + gpt_profile::DPS_OFFSET) as *const u8),
+            )
+        };
+        st.gpt_512_blocks = gpt_profile::admit(nsze, flbas, dps, lbaf);
+    }
     // IO-очередь 1: CQ (16-байтные записи), затем SQ (64-байтные).
     let Some(io_sq) = frame::alloc_contiguous(page(qsize as usize * 64)) else {
         crate::log_warn!("nvme: no memory for IO queues");
@@ -427,6 +440,60 @@ pub fn disk() -> Option<NvmeDisk> {
 /// Диск NVMe — копируемый дескриптор (состояние контроллера глобальное).
 #[derive(Clone, Copy)]
 pub struct NvmeDisk;
+
+/// A local I/O route, not a UEFI handle or an authenticated disk identity.
+#[cfg(feature = "wp163-gpt-metadata")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GptMetadataRoute {
+    pub bar: u64,
+    pub namespace: u32,
+    pub blocks: u64,
+}
+
+#[cfg(feature = "wp163-gpt-metadata")]
+fn gpt_metadata_route(st: &Nvme) -> Option<GptMetadataRoute> {
+    let blocks = st.gpt_512_blocks?;
+    (st.bar != 0 && blocks == st.capacity).then_some(GptMetadataRoute {
+        bar: st.bar,
+        namespace: IO_NAMESPACE,
+        blocks,
+    })
+}
+
+#[cfg(feature = "wp163-gpt-metadata")]
+impl NvmeDisk {
+    pub(crate) fn gpt_metadata_route(self) -> Option<GptMetadataRoute> {
+        if !READY.load(Ordering::Acquire) {
+            return None;
+        }
+        NVME.lock().as_ref().and_then(gpt_metadata_route)
+    }
+
+    pub(crate) fn read_gpt_metadata(
+        self,
+        route: GptMetadataRoute,
+        lba: u64,
+        dst: &mut [u8; SECTOR_SIZE],
+    ) -> Result<()> {
+        if !READY.load(Ordering::Acquire) || !gpt_profile::allowed_metadata_lba(route.blocks, lba) {
+            return Err(FatError::Io);
+        }
+        let mut guard = NVME.lock();
+        let st = guard.as_mut().ok_or(FatError::Io)?;
+        // Bind validation and the one read command under the same controller lock.
+        if gpt_metadata_route(st) != Some(route) {
+            return Err(FatError::Io);
+        }
+        io_cmd(st, OP_READ, lba, dst)
+    }
+}
+
+#[cfg(feature = "wp163-root-observation")]
+impl NvmeDisk {
+    pub(crate) fn selected_endpoint(self) -> (u64, u32) {
+        (NVME.lock().as_ref().map_or(0, |st| st.bar), IO_NAMESPACE)
+    }
+}
 
 impl DurableBlockDevice for NvmeDisk {
     fn flush_persistent(&mut self) -> Result<()> {

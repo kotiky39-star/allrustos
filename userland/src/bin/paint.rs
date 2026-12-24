@@ -2,7 +2,7 @@
 #![no_std]
 #![no_main]
 use userland::{create_window, window_fill, window_resize, destroy_window, println, entry,
-    Args, get_event, sleep_ms, error_text, open, write, close};
+    Args, get_event, sleep_ms, error_text};
 use userland::open_flags::{O_WRONLY, O_CREAT, O_TRUNC};
 entry!(main);
 const TITLE_H: i32 = 40;
@@ -91,11 +91,13 @@ fn save_bmp() {
         // SAFETY: off < 54+pixels, байты выравнивания внутри BMP.
         for _ in 0..pad { unsafe { *b.add(off) = 0; } off += 1; }
     }
-    let fd = open("/paint.bmp", O_WRONLY | O_CREAT | O_TRUNC);
-    if fd < 0 { println!("paint: save failed"); return; }
     // SAFETY: b — статический BMP, total = 54 + пиксели + выравнивание <= size_of(BMP).
     let slice = unsafe { core::slice::from_raw_parts(b, total) };
-    write(fd as u64, slice); close(fd as u64);
+    // WP11.4: io::File — полная запись и проверяемое закрытие вместо
+    // игнорируемых кодов write/close.
+    let saved = userland::io::File::open("/paint.bmp", O_WRONLY | O_CREAT | O_TRUNC)
+        .and_then(|mut file| file.write_all(slice).and_then(|()| file.close()));
+    if saved.is_err() { println!("paint: save failed"); return; }
     println!("paint: saved /paint.bmp ({} bytes)", total);
 }
 fn main(_args: Args) -> i32 {

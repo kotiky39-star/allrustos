@@ -6,6 +6,8 @@
 extern crate alloc;
 
 mod acpi;
+mod aslr;
+mod kaslr;
 mod arch;
 mod ata;
 mod ahci;
@@ -24,6 +26,7 @@ mod input;
 mod theme;
 mod interrupts;
 mod kallsyms;
+mod kexec;
 mod ktest;
 mod keyboard;
 mod ld;
@@ -41,6 +44,7 @@ mod rtc;
 mod scheduler;
 mod serial;
 mod shell;
+mod stack_protector;
 mod shell_jobs;
 mod shell_syntax;
 mod alarm;
@@ -48,11 +52,16 @@ mod signal;
 mod smp;
 mod sysinfo;
 mod status;
+#[cfg(feature = "wp116-statusd-restart")]
+mod status_service_wire;
 mod sync;
 mod syscall;
 mod time;
 mod tlb;
 mod tty;
+// WP12.2: тот же декодер UTF-8, что у консоли, для серийного ввода клавиатуры.
+#[path = "console/utf8.rs"]
+mod utf8;
 mod vfs;
 mod vma;
 mod virtio;
@@ -71,6 +80,15 @@ struct BootStack([u8; BOOT_STACK_SIZE]);
 
 static BOOT_STACK: StaticCell<BootStack> = StaticCell::new(BootStack([0; BOOT_STACK_SIZE]));
 static BOOT_INFO: Once<BootInfo> = Once::new();
+#[cfg(feature = "wp163-boot-origin")]
+static BOOT_SOURCE: Once<abi::boot_source::BootSourceObservation> = Once::new();
+
+/// WP9.3.2: границы `[lo, hi)` стека загрузки — он же стек idle-задачи
+/// BSP (kstack_top у неё 0, сканеру стеков границы нужны явно).
+pub fn boot_stack_range() -> (u64, u64) {
+    let lo = BOOT_STACK.get() as u64;
+    (lo, lo + BOOT_STACK_SIZE as u64)
+}
 
 /// Копия BootInfo, переданной загрузчиком.
 pub fn boot_info() -> &'static BootInfo {
@@ -87,12 +105,18 @@ pub unsafe extern "C" fn _start() -> ! {
         "cld",
         "lea rsp, [rip + {stack} + {size}]",
         "xor ebp, ebp",
+        // WP10.5: случайная канарейка стека до первого защищённого кадра;
+        // rdi (BootInfo) сохраняется в callee-saved r12 через вызов.
+        "mov r12, rdi",
+        "call {guard_init}",
+        "mov rdi, r12",
         "call {main}",
         "2:",
         "hlt",
         "jmp 2b",
         stack = sym BOOT_STACK,
         size = const BOOT_STACK_SIZE,
+        guard_init = sym stack_protector::init,
         main = sym kernel_main,
     )
 }
@@ -110,9 +134,46 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     // SAFETY: загрузчик передаёт физический адрес BootInfo в EfiLoaderData;
     // его таблицы страниц отображают всю физическую память в HHDM.
     let raw = unsafe { core::ptr::read((HHDM_BASE + boot_info_phys) as *const BootInfo) };
-    if raw.magic != BOOT_INFO_MAGIC {
+    let extended = cfg!(feature = "wp163-boot-origin")
+        && raw.magic == abi::boot_source::BOOT_INFO_WITH_SOURCE_MAGIC;
+    if raw.magic != BOOT_INFO_MAGIC && !extended {
         serial_println!("[cos] invalid BootInfo magic {:#x}, halting", raw.magic);
         cpu::halt_forever();
+    }
+
+    #[cfg(feature = "wp163-boot-origin")]
+    {
+        use abi::boot_source::{BOOT_SOURCE_OFFSET, BootSourceObservation, BootSourceWire};
+        let source = BOOT_SOURCE.call_once(|| {
+            if extended && !boot_info_phys.is_multiple_of(4096) {
+                return BootSourceObservation::Malformed;
+            }
+            abi::boot_source::decode_handoff(raw.magic, || {
+                let base = (HHDM_BASE + boot_info_phys) as *const u8;
+                // SAFETY: замыкание вызывается только для расширенной magic после
+                // проверки выравнивания выделенной страницы. ABI гарантирует
+                // размещение байтового хвоста внутри этой страницы.
+                unsafe { core::ptr::read(base.add(BOOT_SOURCE_OFFSET).cast::<BootSourceWire>()) }
+            })
+        });
+        match source {
+            BootSourceObservation::FirmwareGpt(volume) => {
+                let gpt = volume.identity();
+                serial_println!(
+                    "[cos] boot-source: efi-kernel-gpt-read partition={} lba={}..{} path-bytes={} physical-device=unknown active-slot=unknown",
+                    gpt.partition_number, gpt.first_lba, gpt.last_lba, volume.device_path().len(),
+                );
+            }
+            BootSourceObservation::Legacy => serial_println!(
+                "[cos] boot-source: legacy-no-observation physical-device=unknown active-slot=unknown"
+            ),
+            BootSourceObservation::Unknown(why) => serial_println!(
+                "[cos] boot-source: unobserved {:?} physical-device=unknown active-slot=unknown", why
+            ),
+            BootSourceObservation::Malformed => serial_println!(
+                "[cos] boot-source: invalid-observation physical-device=unknown active-slot=unknown"
+            ),
+        }
     }
 
     let info = BOOT_INFO.call_once(|| raw);
@@ -177,6 +238,28 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         cpu::has(Feature::Pge),
         cpu::has(Feature::Apic)
     );
+
+    // WP10.5: канарейка поставлена в _start до kernel_main; источник честно
+    // назван, само значение в журнал не печатается.
+    log_ok!(
+        "stack protector: strong (canary: {}, kernel+modules+userland)",
+        stack_protector::source_name()
+    );
+
+    // WP10.2: базы PIE/.so/mmap/стека случайны в своих окнах (abi::aslr);
+    // источник честно назван, сами базы в журнал не печатаются.
+    log_ok!(
+        "aslr: userland PIE/.so/mmap/stack bases randomized (source: {})",
+        aslr::source_name()
+    );
+
+    // WP10.3.2: перемещаемый образ ядра; релокации применил загрузчик,
+    // здесь каждый слот сверяется с addend + slide. Slide пока 0,
+    // случайная база — 10.3.4; точная база в журнал не печатается.
+    match kaslr::verify_relocations() {
+        Ok(n) => log_ok!("kaslr: relocations {} applied slide {:#x}", n, kaslr::report().slide),
+        Err(e) => panic!("kaslr: {}", e),
+    }
 
     // WP10.1: SMAP проверяется до планировщика (проба меняет CR3 на время теста).
     match memory::paging::smap_self_test() {
@@ -281,8 +364,8 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         log_ok!(
             "e1000: MAC {} link {}, RX {}",
             net::mac_str(&net::mac()),
-            if net::e1000::link_up() { "up" } else { "down" },
-            if net::e1000::irq_enabled() { "on IRQ" } else { "polled" }
+            if net::link_up() { "up" } else { "down" },
+            if net::irq_enabled() { "on IRQ" } else { "polled" }
         );
     } else {
         log_warn!("network: E1000 not found");
@@ -318,6 +401,17 @@ deskicons::start();
     if net::is_ready() {
         let netd = scheduler::spawn_kernel("netd", net::netd, 0).expect("cannot start netd");
         log_ok!("netd started (pid {})", netd);
+    }
+
+    match process::start_gui_init() {
+        Ok(pid) => {
+            log_ok!("WP11.6 GUI init registered pid {}", pid);
+            #[cfg(feature = "wp116-statusd-restart")]
+            if let Err(e) = process::start_statusd_supervisor() {
+                log_warn!("WP11.6 status worker supervisor unavailable: {}", abi::sys::errno::describe(e));
+            }
+        }
+        Err(e) => log_warn!("WP11.6 GUI init unavailable: {}; desktop app launches disabled", abi::sys::errno::describe(e)),
     }
 
     log_ok!("System calls: int 0x80 ({} calls), user programs run in ring 3", abi::sys::SYSCALL_COUNT);

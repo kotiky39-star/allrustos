@@ -14,32 +14,18 @@ use userland::{Args, entry, println};
 
 entry!(main);
 
-struct ReadOnly(u64);
-impl Drop for ReadOnly {
-    fn drop(&mut self) {
-        userland::close(self.0);
-    }
-}
-
-impl Image for ReadOnly {
+// WP11.4.2: библиотечный io::File (seek/read_exact) вместо локальной обёртки.
+impl Image for userland::io::File {
     fn len(&mut self) -> Result<u64, Reject> {
-        u64::try_from(userland::seek(self.0, 0, SEEK_END)).map_err(|_| Reject::Io)
+        self.seek(0, SEEK_END).map_err(|_| Reject::Io)
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8; SECTOR]) -> Result<(), Reject> {
         let at = i64::try_from(offset).map_err(|_| Reject::Io)?;
-        if userland::seek(self.0, at, SEEK_SET) != at {
+        if self.seek(at, SEEK_SET).map_err(|_| Reject::Io)? != offset {
             return Err(Reject::Io);
         }
-        let mut bytes: &mut [u8] = &mut buf[..];
-        while !bytes.is_empty() {
-            let n = usize::try_from(userland::read(self.0, bytes)).map_err(|_| Reject::Io)?;
-            if n == 0 || n > bytes.len() {
-                return Err(Reject::Io);
-            }
-            bytes = &mut bytes[n..];
-        }
-        Ok(())
+        self.read_exact(buf).map_err(|_| Reject::Io)
     }
 }
 
@@ -65,11 +51,11 @@ fn main(args: Args) -> i32 {
         Ok(req) => req,
         Err(e) => return rejected(e),
     };
-    let fd = userland::open(path, O_RDONLY);
-    if fd < 0 {
-        return rejected(Reject::Io);
-    }
-    let preview = match layout::inspect(&mut ReadOnly(fd as u64), &req) {
+    let mut file = match userland::io::File::open(path, O_RDONLY) {
+        Ok(file) => file,
+        Err(_) => return rejected(Reject::Io),
+    };
+    let preview = match layout::inspect(&mut file, &req) {
         Ok(preview) => preview,
         Err(e) => return rejected(e),
     };

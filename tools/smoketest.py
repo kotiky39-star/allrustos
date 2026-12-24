@@ -27,7 +27,7 @@ from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as
 KEYS = {
     " ": "spc", "\n": "ret", "-": "minus", "=": "equal", ".": "dot", "/": "slash", ",": "comma",
     ";": "semicolon", "'": "apostrophe", "[": "bracket_left", "]": "bracket_right", "\\": "backslash",
-    "`": "grave_accent", "\t": "tab",
+    "`": "grave_accent", "\t": "tab", "\x1a": "ctrl-z",
 }
 SHIFTED = {
     "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
@@ -125,18 +125,22 @@ class Machine:
                 "-device", "ide-hd,bus=ahci.0,drive=sata0,bootindex=1",
             ]
         # WP10.1: SMEP/SMAP в TCG включаются явно; --extra '-cpu host' (KVM) их переопределяет.
+        # WP10.5: +rdrand — источник канарейки стека ядра и процессов в TCG.
         # WP7.1: hostfwd пробрасывает TCP-порт хоста в гостевой (эхо tcpdemo на 7).
         # WP7.6: сетевой адаптер можно заменить на virtio-net.
         # Главная фаза: локальная сеть на кадрах Ethernet (local_net,
         # -netdev dgram на unix-сокете) вместо slirp — без внешнего DNS.
+        # Отдельной консоли WP8.7 не нужны виртуальная сеть и порты хоста.
         if local_net is not None:
             net_args = ["-netdev", local_net.netdev, "-device", "e1000,netdev=net0"]
+        elif netdev is None:
+            net_args = ["-nic", "none"]
         else:
             netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
             net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
                         if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
-               "-cpu", "qemu64,+smep,+smap"] + shlex.split(args.firmware) + disk_args + net_args + [
+               "-cpu", "qemu64,+smep,+smap,+rdrand"] + shlex.split(args.firmware) + disk_args + net_args + [
             "-no-reboot", "-display", "none",
             "-serial", f"file:{self.log_path}",
             "-monitor", f"unix:{self.sock_path},server,nowait",
@@ -276,7 +280,7 @@ def notes_save_smoke(machine, report):
     machine.type("/bin/notes.elf --smoke-save &\n")
     opened = machine.wait_for(ready, 20)
     report("gui: notes window", opened, ready)
-    dialog_ready = saved = closed = readback = False
+    dialog_ready = saved = closed = readback = rejected = False
     if opened:
         machine.chord("alt-tab")
         machine.type(contents)
@@ -287,6 +291,17 @@ def notes_save_smoke(machine, report):
             machine.mark()
             machine.type("gtest.txt\n")
             saved = machine.wait_for(completion, 15)
+        # WP16.1 create-only: повторное сохранение под тем же именем в том же
+        # окне (без переключения фокуса) обязано отказать (EEXIST); исходные
+        # байты проверит read-back ниже. Notes больше не перезаписывает файл.
+        if saved:
+            machine.mark()
+            machine.chord("ctrl-s")
+            if machine.wait_for(dialog, 10):
+                machine.mark()
+                machine.type("gtest.txt\n")
+                rejected = machine.wait_for(
+                    "notes: smoke save failed (name exists; pick new)", 15)
         # Не переключаем фокус между подтверждением диалога и Esc. После
         # отказа не повторяем ввод и не пишем файл через shell.
         machine.mark()
@@ -300,6 +315,39 @@ def notes_save_smoke(machine, report):
                else completion if not saved else "notes: done" if not closed else contents)
     report("gui: notes save + shell read-back", readback, missing)
     report("gui: notes quit", closed, "notes: done")
+    report("gui: notes create-only rejects existing name",
+           bool(opened and rejected and readback),
+           "name exists; pick new + original bytes")
+
+
+def cyrillic_shell_smoke(machine, report):
+    """WP12.2: Alt+Shift, кириллица физическими клавишами PS/2, файл и cat.
+
+    Физические клавиши ЙЦУКЕН: Ghbdtn = «Привет», ntcn = «тест». Текст и
+    имя файла вводятся только переключением раскладки, без готового UTF-8.
+    """
+    machine.mark()
+    machine.type("echo ")
+    machine.chord("alt-shift")
+    machine.type("Ghbdtn")
+    machine.chord("alt-shift")
+    machine.type(" > /docs/")
+    machine.chord("alt-shift")
+    machine.type("ntcn")
+    machine.chord("alt-shift")
+    machine.type(".txt\n")
+    written = machine.wait_for(ROOT_PROMPT_EXPECT, 15)
+    readback = False
+    if written:
+        machine.mark()
+        machine.type("cat /docs/")
+        machine.chord("alt-shift")
+        machine.type("ntcn")
+        machine.chord("alt-shift")
+        machine.type(".txt\n")
+        readback = machine.wait_for("re:^Привет$", 15)
+    report("shell: cyrillic input, file save + read-back", readback,
+           "Привет in /docs/тест.txt")
 
 
 def main():
@@ -315,6 +363,8 @@ def main():
     ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
+    ap.add_argument("--wp163-root-observation", action="store_true",
+                    help="image built with KERNEL_FEATURES=wp163-root-observation")
     args = ap.parse_args()
     n = args.smp
     if n < 2:
@@ -358,6 +408,12 @@ def main():
         "theme self-test": {"boot"},
         "ipi self-test": {"smp"},
         "cpu smep+smap": {"boot"},
+        "stack protector canary": {"boot"},
+        "aslr source": {"boot"},
+        "aslr mmap base": {"ring3"},
+        "aslr stack": {"ring3"},
+        "aslr so base": {"dynlink"},
+        "aslr pie base": {"dynlink"},
         "tlb sync self-test": {"smp"},
         "affinity mask": {"smp"},
         "lockbench mcs vs ticket": {"smp"},
@@ -378,8 +434,14 @@ def main():
         "dhcp lease": {"net"},
         "net config applied": {"net"},
         "e1000 irq delivery": {"net"},
+        "net backend registered": {"net"},
         "net icmp self-test": {"net"},
         "net ping command": {"net"},
+        "e1000 stop quiesce": {"net"},
+        "ping refused while e1000 stopped": {"net"},
+        "e1000 restart": {"net"},
+        "net config preserved after e1000 restart": {"net"},
+        "ping after e1000 restart": {"net"},
         "netdemo udp": {"net"},
         "netd waits without spinning": {"net"},
         "nslookup": {"net"},
@@ -406,6 +468,24 @@ def main():
         "sigtest v2 alarm and EINTR": {"ring3"},
         "sigtest v2 SA_RESTART": {"ring3"},
         "sigtest v2 SA_NODEFER": {"ring3"},
+        "sigtest stop/cont": {"ring3"},
+        "sigtest waitpid": {"ring3"},
+        "shell job start": {"ring3"},
+        "shell job stop": {"ring3"},
+        "shell job stop again": {"ring3"},
+        "shell jobs stopped": {"ring3"},
+        "shell bg resumes": {"ring3"},
+        "shell jobs running": {"ring3"},
+        "shell fg completes": {"ring3"},
+        "shell fg no such job": {"ring3"},
+        "shell ctrl-z at prompt": {"ring3"},
+        "shell ctrl-z foreground start": {"ring3"},
+        "shell ctrl-z stops foreground": {"ring3"},
+        "shell ctrl-z jobs stopped": {"ring3"},
+        "shell ctrl-z bg resumes": {"ring3"},
+        "shell ctrl-z fg running job": {"ring3"},
+        "shell ctrl-z stops again": {"ring3"},
+        "shell ctrl-z fg completes": {"ring3"},
         "mmap/munmap/mprotect": {"ring3"},
         "mmap kernel range rejected": {"ring3"},
         "mmap vma split": {"ring3"},
@@ -439,9 +519,52 @@ def main():
         "insmod unresolved symbol": {"lkm"},
         "insmod rollback": {"lkm"},
         "insmod non-module": {"lkm"},
+        "wp94 insmod leakcheck": {"lkm"},
+        "wp94 lsmod heap bytes": {"lkm"},
+        "wp94 modcall": {"lkm"},
+        "wp94 rmmod leaked bytes": {"lkm"},
+        "wp94 lsmod after rmmod": {"lkm"},
+        "wp94 initfail rollback": {"lkm"},
+        "wp94 reload same slot": {"lkm"},
+        "wp94 reloaded heap": {"lkm"},
+        "wp94 reloaded modcall": {"lkm"},
+        "wp94 reloaded rmmod": {"lkm"},
+        "wp95 insmod user without base": {"lkm"},
+        "wp95 insmod base": {"lkm"},
+        "wp95 failuser init rollback": {"lkm"},
+        "wp95 rollback unpins base": {"lkm"},
+        "wp95 insmod user": {"lkm"},
+        "wp95 user resolved base symbol": {"lkm"},
+        "wp95 insmod user deps": {"lkm"},
+        "wp95 modcall through dependency": {"lkm"},
+        "wp95 lsmod base pinned": {"lkm"},
+        "wp95 lsmod user deps": {"lkm"},
+        "wp95 rmmod base busy": {"lkm"},
+        "wp95 rmmod user": {"lkm"},
+        "wp95 rmmod user unloaded": {"lkm"},
+        "wp95 rmmod base after user": {"lkm"},
+        "wp95 frames back to zero": {"lkm"},
+        "wp95 insmod heap base": {"lkm"},
+        "wp95 heap dependency refused": {"lkm"},
+        "wp95 rmmod heap base": {"lkm"},
         "livepatch self-test": {"livepatch"},
         "livepatch stops all other CPUs": {"livepatch"},
         "livepatch wp restored": {"livepatch"},
+        "livepatch bad-sig module": {"livepatch"},
+        "livepatch bad-sig refused": {"livepatch"},
+        "livepatch bad-sig target unchanged": {"livepatch"},
+        "livepatch bad-sig demo intact": {"livepatch"},
+        "livepatch bad-sig no active patches": {"livepatch"},
+        "livepatch bad-sig rmmod unpinned": {"livepatch"},
+        "livepatch unknown-target module": {"livepatch"},
+        "livepatch unknown-target refused": {"livepatch"},
+        "livepatch unknown-target rmmod": {"livepatch"},
+        "livepatch stale-build module": {"livepatch"},
+        "livepatch stale-build refused": {"livepatch"},
+        "livepatch stale-build rmmod": {"livepatch"},
+        "livepatch no-metadata module": {"livepatch"},
+        "livepatch no-metadata refused": {"livepatch"},
+        "livepatch no-metadata rmmod": {"livepatch"},
         "livepatch hotfix module": {"livepatch"},
         "livepatch apply from module": {"livepatch"},
         "livepatch via thunk": {"livepatch"},
@@ -453,6 +576,68 @@ def main():
         "livepatch revert non-demo target": {"livepatch"},
         "livepatch non-demo restored": {"livepatch"},
         "livepatch unpinned rmmod": {"livepatch"},
+        "livepatch alias module": {"livepatch"},
+        "livepatch alias mismatch refused": {"livepatch"},
+        "livepatch alias apply": {"livepatch"},
+        "livepatch alias revert": {"livepatch"},
+        "livepatch alias rmmod": {"livepatch"},
+        "livepatch sleeper module": {"livepatch"},
+        "livepatch sleeper spawn blocked": {"livepatch"},
+        "livepatch stacks old target sees sleeper": {"livepatch"},
+        "livepatch sleeper apply": {"livepatch"},
+        "livepatch sleeper new call": {"livepatch"},
+        "livepatch sleeper wake old value": {"livepatch"},
+        "livepatch sleeper revert": {"livepatch"},
+        "livepatch sleeper rmmod": {"livepatch"},
+        "livepatch stacks module": {"livepatch"},
+        "livepatch stacks empty": {"livepatch"},
+        "livepatch stacks apply": {"livepatch"},
+        "livepatch stacks spawn in replacement": {"livepatch"},
+        "livepatch stacks sees sleeper": {"livepatch"},
+        "livepatch stacks old target empty": {"livepatch"},
+        "livepatch stacks wake replacement": {"livepatch"},
+        "livepatch stacks clean after wake": {"livepatch"},
+        "livepatch stacks revert": {"livepatch"},
+        "livepatch stacks rmmod": {"livepatch"},
+        "livepatch drain module": {"livepatch"},
+        "livepatch drain apply": {"livepatch"},
+        "livepatch drain spawn in replacement": {"livepatch"},
+        "livepatch drain revert blocked": {"livepatch"},
+        "livepatch drain rmmod ebusy": {"livepatch"},
+        "livepatch drain status": {"livepatch"},
+        "livepatch drain wake replacement": {"livepatch"},
+        "livepatch drain complete": {"livepatch"},
+        "livepatch drain rmmod clean": {"livepatch"},
+        "livepatch hard module": {"livepatch"},
+        "livepatch hard apply": {"livepatch"},
+        "livepatch hard spawn in replacement": {"livepatch"},
+        "livepatch hard revert blocked": {"livepatch"},
+        "livepatch hard apply during drain ebusy": {"livepatch"},
+        "livepatch hard revert during drain ebusy": {"livepatch"},
+        "livepatch hard kill blocker": {"livepatch"},
+        "livepatch hard drain complete after kill": {"livepatch"},
+        "livepatch hard rmmod clean": {"livepatch"},
+        "livepatch zombie module": {"livepatch"},
+        "livepatch zombie apply": {"livepatch"},
+        "livepatch zombie spawn in replacement": {"livepatch"},
+        "livepatch zombie kill in replacement": {"livepatch"},
+        "livepatch zombie stacks empty": {"livepatch"},
+        "livepatch zombie revert instant drain": {"livepatch"},
+        "livepatch zombie rmmod clean": {"livepatch"},
+        "livepatch oldsleep module": {"livepatch"},
+        "livepatch oldsleep spawn in old": {"livepatch"},
+        "livepatch oldsleep apply": {"livepatch"},
+        "livepatch oldsleep revert instant drain": {"livepatch"},
+        "livepatch oldsleep rmmod while sleeping": {"livepatch"},
+        "livepatch oldsleep wake old value": {"livepatch"},
+        "kexec check kernel ok": {"kexec"},
+        "kexec check text refused": {"kexec"},
+        "kexec check truncated refused": {"kexec"},
+        "kexec usage no args": {"kexec"},
+        "kexec usage bad flag": {"kexec"},
+        "kexec stage kernel ok": {"kexec"},
+        "kexec stage text refused": {"kexec"},
+        "kexec stage missing refused": {"kexec"},
         "dumpcat (no dump yet)": {"crashdump"},
         "help": {"fs"},
         "echo": {"fs"},
@@ -477,6 +662,8 @@ def main():
         "user page fault": {"ring3"},
         "fault isolated": {"ring3"},
         "user #GP": {"ring3"},
+        "user stack smash": {"ring3"},
+        "user stack smash exit": {"ring3"},
         "background spin": {"ring3"},
         "ps": {"ring3"},
         "demo threads": {"ring3", "smp"},
@@ -492,11 +679,53 @@ def main():
         "devfs": {"fs"},
         "procfs meminfo": {"fs"},
         "procfs tasks": {"fs"},
+        "kaslr relocations applied": {"boot"},
+        "kaslr shell measurement": {"fs"},
+        "kaslr proc redacted": {"fs"},
+        "kaslr proc slots": {"fs"},
         "volume read-only inventory root": {"fs"},
         "volume read-only inventory write refused": {"fs"},
         "volume read-only inventory remove refused": {"fs"},
         "volume read-only inventory stable": {"fs"},
+        "wp163 root observation": {"fs"},
         "ctrl-c": {"ring3"},
+        # WP11.2.1/WP11.2.2: PIE и зависимости/COPY — набор dynlink для ONLY-прогонов.
+        "pie exec from shell": {"dynlink"},
+        "pie loaded in window": {"dynlink"},
+        "pie relative data": {"dynlink"},
+        "pie got counter": {"dynlink"},
+        "pie all ok": {"dynlink"},
+        "pie deps exec from shell": {"dynlink"},
+        "pie deps imports": {"dynlink"},
+        "pie deps missing dependency": {"dynlink"},
+        "pie deps dependency cycle": {"dynlink"},
+        "pie deps all ok": {"dynlink"},
+        "pie copy reloc": {"dynlink"},
+        "pie copy all ok": {"dynlink"},
+        # WP11.1.3: PT_TLS главный образ/зависимости, clone/fork, негативы.
+        "dynload tls initial-exec": {"dynlink"},
+        "dynload tls global-dynamic": {"dynlink"},
+        "dynload tls clone thread": {"dynlink"},
+        "dynload tls fork": {"dynlink"},
+        "dynload broken pt_tls": {"dynlink"},
+        # WP11.1.4: DT_FINI/FINI_ARRAY, выгрузка каскадом, refcount.
+        "dynload fini at exit": {"dynlink"},
+        "dynload fini recurse ebusy": {"dynlink"},
+        "dynload exit fini child": {"dynlink"},
+        "dynload finib via finia": {"dynlink"},
+        "dynload unload held by dependent": {"dynlink"},
+        "dynload fini order dependent first": {"dynlink"},
+        "dynload fini array reverse": {"dynlink"},
+        "dynload dlsym after unload": {"dynlink"},
+        "dynload double unload": {"dynlink"},
+        "dynload reload after unload": {"dynlink"},
+        "dynload unload liba held": {"dynlink"},
+        "dynload tls unload": {"dynlink"},
+        "dynload tls reload template": {"dynlink"},
+        "dynload demo reload fresh": {"dynlink"},
+        "pie tls exec from shell": {"dynlink"},
+        "pie tls clone thread": {"dynlink"},
+        "pie tls all ok": {"dynlink"},
     }
 
     def step_sets(name):
@@ -520,7 +749,8 @@ def main():
         if selected is None:
             return True
         sets = step_sets(name)
-        return "boot" in sets or bool(sets & selected)
+        # Гейты фаз зовут should_run именем набора ("crashdump", "virtio", ...).
+        return name in selected or "boot" in sets or bool(sets & selected)
 
     results = []
 
@@ -546,6 +776,16 @@ def main():
     print("local network: dgram/unix, DHCP 10.0.2.15/24 gw 10.0.2.2 "
           "dns 10.0.2.3, DNS server 10.0.2.100:53")
 
+
+    def record_init_ready(machine, label, group):
+        """WP11.6: ring-3 init registered by kernel and ready, same PID."""
+        text = machine.text()
+        reg = re.findall(r"^\[ OK \] WP11\.6 GUI init registered pid ([1-9][0-9]*)$", text, re.M)
+        ready = re.findall(r"^wp116-init: ready pid=([1-9][0-9]*) ppid=([1-9][0-9]*)$", text, re.M)
+        ok = len(reg) == 1 and len(ready) == 1 and reg[0] == ready[0][0] and ready[0][1] != reg[0]
+        record(f"wp116 init-ready: {label}", ok, group,
+               "WP11.6 GUI init registered + wp116-init ready, same pid")
+
     steps = [
     ("boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
         ("sync mcs lock", None, "force-unlock + waiters OK", 1),
@@ -558,6 +798,17 @@ def main():
         ("ipi self-test", None, "IPI self-test: OK", 1),
         # WP10.1: SMEP и SMAP включены; ядро читает страницы ring 3 только в окне STAC.
         ("cpu smep+smap", None, "SMEP true SMAP true", 1),
+        # WP10.5: канарейка поставлена до kernel_main; источник назван честно
+        # (rdrand в TCG, на KVM-хосте без него допустим tsc-mix).
+        # WP10.3.2: перемещаемый образ ядра; загрузчик применил RELATIVE-
+        # релокации при slide=0, ядро сверило каждый слот с addend.
+        ("kaslr relocations applied", None,
+         r"re:kaslr: relocations [1-9][0-9]* applied slide 0x0", 1),
+        ("stack protector canary", None,
+         r"re:stack protector: strong \(canary: (rdrand|rdseed|tsc-mix), kernel\+modules\+userland\)", 1),
+        # WP10.2: ASLR userland включён, источник назван честно.
+        ("aslr source", None,
+         r"re:aslr: userland PIE/\.so/mmap/stack bases randomized \(source: (rdrand|tsc-mix)\)", 1),
         ("smap self-test", None, "SMAP: on (kernel read of a user page faults without stac", 1),
     ] + ap_steps + [
         ("smp cpus online", None, f"SMP: {n} CPUs online", 5),
@@ -571,7 +822,7 @@ def main():
         # WP3.1: область модулей ядра подготовлена при загрузке.
         ("lkm region", None, "LKM: module region", 5),
         # WP3.3: файл дампа зарезервирован, LBA секторов известны до любой паники.
-        ("crashdump reserved", None, "crashdump: /crash.dmp reserved: 128 sectors", 5),
+        ("crashdump reserved", None, "crashdump: /crash.dmp reserved: 65536 sectors", 5),
         # WP4.8: таблица символов встроена tools/kallsyms.py и прошла проверку.
         ("kallsyms embedded", None, "(names in backtraces)", 5),
         # WP1.3: AHCI-контроллер найден по PCI, порт с диском активен.
@@ -584,6 +835,7 @@ def main():
         ("e1000 link", None, "e1000: MAC", 5),
         # WP7.2: адрес, маска, шлюз и DNS получены по DHCP (локальная сеть).
         ("dhcp lease", None, "dhcp: lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3", 10),
+        ("net backend registered", None, "net: backend e1000 (builtin)", 20),
         ("net icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
         ("net config applied", "net\n", "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3", 10),
         ("net ping command", "ping\n", "3 received", 15),
@@ -601,6 +853,16 @@ def main():
         ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 10),
         # WP7.4: RX/TX обслуживаются по прерыванию (netd спит до IRQ).
         ("e1000 irq delivery", "cpuinfo\n", "re:e1000 (msi|irq): .*[1-9][0-9]* interrupts", 10),
+        # WP9.6.2: stop/start встроенного e1000 (quiesce DMA): ping работает
+        # выше, после stop честно отказывает, после start снова 3 received.
+        # Линк после сброса поднимается ~1 с, ARP-резолв ждёт до 1.5 с на
+        # попытку — таймаут шага с запасом, порог 3 received не ослаблен.
+        ("e1000 stop quiesce", "net stop\n", "e1000: stopped, DMA quiesced", 15),
+        ("ping refused while e1000 stopped", "ping\n", "ping: no network device", 10),
+        ("e1000 restart", "net start\n", "e1000: restarted", 15),
+        ("net config preserved after e1000 restart", "net\n",
+         "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3", 10),
+        ("ping after e1000 restart", "ping\n", "3 received", 25),
         # WP2.1: POSIX-подобные сигналы (sigaction, sigprocmask, sigreturn, kill_sig).
         ("sigtest signals", "sigtest\n", "SIGTEST: ALL OK", 15),
         # WP16.2 prototype: only SHA-256 pin and integrity preflight, no signing/staging.
@@ -629,6 +891,38 @@ def main():
         ("sigtest v2 alarm and EINTR", "sigtest alarm\n", "SIGTEST ALARM: ALL OK", 25),
         ("sigtest v2 SA_RESTART", "sigtest restart\n", "SIGTEST RESTART: ALL OK", 25),
         ("sigtest v2 SA_NODEFER", "sigtest nodefer\n", "SIGTEST NODEFER: ALL OK", 25),
+        # WP11.3.1: stopped-состояние: SIGSTOP/SIGTSTP замораживают ребёнка,
+        # SIGCONT возобновляет (и зовёт обработчик), SIGKILL добивает остановленного.
+        ("sigtest stop/cont", "sigtest stop\n", "STOPTEST: ALL OK", 25),
+        # WP11.3.2: waitpid WUNTRACED/WCONTINUED/WNOHANG, POSIX-статусы,
+        # SIGCHLD при остановке и продолжении, EINVAL/ECHILD.
+        ("sigtest waitpid", "sigtest waitpid\n", "WAITTEST: ALL OK", 25),
+        # WP11.3.2: job control в shell: фон -> SIGSTOP -> jobs stopped ->
+        # bg -> jobs running -> снова STOP -> fg доводит до выхода с кодом 7.
+        ("shell job start", "sigtest jobchild &\n", "sigtest started in background", 15),
+        ("shell job stop", "kill -STOP %+\n", r"re:kill: signal 19 sent to \d+", 15),
+        ("shell jobs stopped", "jobs\n", r"re:%\d+ pid=\d+ stopped sigtest", 15),
+        ("shell bg resumes", "bg\n", r"re:bg: %\d+ sigtest running in background", 15),
+        ("shell jobs running", "jobs\n", r"re:%\d+ pid=\d+ running sigtest", 15),
+        ("shell job stop again", "kill -STOP %+\n", r"re:kill: signal 19 sent to \d+", 15),
+        ("shell fg completes", "fg\n", r"re:JOBCHILD: DONE[\s\S]*\[%\d+\] sigtest done, exit code 7", 30),
+        ("shell fg no such job", "fg %999\nbg %999\n", "bg: %999: no such job", 15),
+        # WP11.3.3: Ctrl-Z (PS/2 sendkey ctrl-z) -> SIGTSTP foreground-задаче.
+        # Без foreground Ctrl-Z посреди строки ввод shell не ломает; затем
+        # долгая foreground-программа останавливается в stopped job,
+        # bg продолжает в фоне, fg возвращает на передний план, повторный
+        # Ctrl-Z снова останавливает, fg доводит до выхода с кодом 7.
+        ("shell ctrl-z at prompt", "echo ctrlz\x1a-ok\n", r"re:^ctrlz-ok$", 15),
+        ("shell ctrl-z foreground start", "sigtest jobchild\n", "JOBCHILD: START", 15),
+        ("shell ctrl-z stops foreground", "\x1a",
+         r"re:\^Z[\s\S]*\[%\d+\] sigtest stopped \(signal 20\)", 15),
+        ("shell ctrl-z jobs stopped", "jobs\n", r"re:%\d+ pid=\d+ stopped sigtest", 15),
+        ("shell ctrl-z bg resumes", "bg\n", r"re:bg: %\d+ sigtest running in background", 15),
+        ("shell ctrl-z fg running job", "fg\n", r"re:fg: %\d+ sigtest", 15),
+        ("shell ctrl-z stops again", "\x1a",
+         r"re:\^Z[\s\S]*\[%\d+\] sigtest stopped \(signal 20\)", 15),
+        ("shell ctrl-z fg completes", "fg\n",
+         r"re:JOBCHILD: DONE[\s\S]*\[%\d+\] sigtest done, exit code 7", 30),
         # WP2.2: mmap/munmap/mprotect (анонимная и файловая память).
         ("mmap/munmap/mprotect", "mmaptest\n", "MMAPTEST: ALL OK", 15),
         # WP2.2-fix: адреса ядра в mmap/munmap/mprotect отвергаются.
@@ -636,10 +930,22 @@ def main():
         # WP5.3: частичные munmap/mprotect режут VMA; MAP_FIXED заменяет; PROT_NONE.
         ("mmap vma split", None, "vma split: OK", 1),
         ("mmap independent shared files", None, "independent shared file mappings: OK", 1),
+        # WP10.2: mmaptest exec-ит себя: базы mmap без подсказки и стека у
+        # двух запусков разные и в своих окнах (проверяет гость, не парсинг).
+        ("aslr mmap base", None, "ASLR mmap base different in window: OK", 1),
+        ("aslr stack", None, "ASLR stack different in window: OK", 1),
         # WP5.5: куча процесса (alloc) поверх mmap: рост, переиспользование, возврат ядру.
         ("userland heap", "heaptest\n", "HEAPTEST: ALL OK", 15),
         # WP6.6: каналы (блокировка без опроса, EOF, EPIPE) и dup2.
         ("pipes and dup2", "pipetest\n", "PIPETEST: ALL OK", 15),
+        # WP11.4: стандартная библиотека userland (env/process/time/directory/io).
+        ("userland stdlib", 'export WP114_ENV="stdlib ok"\nstdlibtest\n',
+         "STDLIBTEST: ALL OK", 15),
+        ("userland stdlib signal status", None, "STDLIBTEST: wait_status signal PASS", 1),
+        # WP11.4.2: fs/net/args обёртки того же гостевого stdlibtest.
+        ("userland stdlib fs", None, "STDLIBTEST: fs write/read/remove PASS", 1),
+        ("userland stdlib net", None, "STDLIBTEST: net addr parse/pack PASS", 1),
+        ("userland stdlib args", None, "STDLIBTEST: args flag/value_after PASS", 1),
         # Match exactly one standalone filename, not the serial echo of the command.
         ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 15),
         ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 15),
@@ -661,15 +967,101 @@ def main():
          r"re:^wp113 expanded redirect$", 20),
         ("cow fork", "cowtest\n", "COWTEST: ALL OK", 15),
         ("mem limit", "memlimit\n", "MEMLIMIT: ALL OK", 15),
+        # WP10.6.1: идентичность процесса. Shell — root; uidtest проверяет
+        # наследование spawn/fork, сохранение при exec, сброс в 1000 и
+        # отказ не-root вернуться (EPERM). Прав на файлы ещё нет.
+        ("shell id root", "id\n", r"re:^uid=0\(root\) gid=0\(root\) groups=0\(root\)$", 15),
+        ("shell whoami root", "whoami\n", r"re:^root$", 15),
+        ("uid/gid identity", "uidtest\n", "UIDTEST: ALL OK", 15),
+        # WP10.6.2: права между процессами. Актёр uid 1000 не убивает
+        # root и чужого 1001 (EPERM на kill/sigsend/sig=0), не пишет
+        # системные настройки, не видит clipboard root, своих потомков
+        # убивает; root убивает любого.
+        ("process permissions", "permtest\n", "PERMTEST: ALL OK", 15),
+        ("ps shows uid", "ps\n", r"re:PID\s+PPID\s+UID\s+GID\s+TYPE", 15),
         # WP2.3: загрузка .so, все типы релокаций, RELRO, наследование при fork.
         ("hexdump so", "hexdump /lib/libdemo.so 32\n", "7f 45 4c 46", 10),
         ("hexdump ko", "hexdump /lib/modules/hello.ko 32\n", "7f 45 4c 46", 10),
-        ("elf dynamic linking", "dynload\n", "DYNLOAD: ALL OK", 15),
+        # WP11.1.1: libb→liba по DT_NEEDED, конструкторы liba (DT_INIT +
+        # INIT_ARRAY = 11) раньше libb, отсутствующая зависимость -ENOENT,
+        # цикл -ELOOP; строки идут в порядке вывода dynload.
+        ("elf dynamic linking", "dynload\n", "libb_answer() via liba = 42: OK", 15),
+        # WP10.2 приёмка: два запуска dynload (exec себя) — разные базы
+        # libdemo.so, обе в окне .so; сравнивает сам dynload.
+        ("aslr so base", None, "ASLR so base different in window: OK", 5),
+        ("dynload ctor order liba before libb", None, "libb ctor saw liba ctors = 11: OK", 5),
+        ("dynload missing dependency", None, "load_so(missing dependency) = -2: OK", 5),
+        ("dynload dependency cycle", None, "load_so(dependency cycle) = -40: OK", 5),
+        # WP11.1.2: libgnu только с DT_GNU_HASH (символ найден и вызван),
+        # libgnubad с битой корзиной .gnu.hash — ENOEXEC (-8), не паника.
+        ("dynload gnu hash only", None, "gnu_answer() (DT_GNU_HASH only) = 42: OK", 5),
+        ("dynload broken gnu hash", None, "load_so(broken GNU hash) = -8: OK", 5),
+        # WP11.1.3: libtls initial-exec (шаблон 41/.tbss 0), libtlsuser
+        # global-dynamic через __tls_get_addr (своя 7 и чужая TLS_VAL),
+        # clone-поток с шаблонов и изоляция родителя, fork COW, битый
+        # PT_TLS (filesz > memsz и align не степень двойки) — ENOEXEC.
+        ("dynload tls initial-exec", None, "tls_inc() (initial-exec) = 42: OK", 5),
+        ("dynload tls global-dynamic", None, "tlsuser_ext_add(1) = 43: OK", 5),
+        ("dynload tls clone thread", None, "parent tls_get after clone = 44: OK", 5),
+        ("dynload tls fork", None, "fork child: TLS values inherited = 42: OK", 5),
+        ("dynload broken pt_tls", None, "load_so(broken PT_TLS align) = -8: OK", 5),
+        # WP11.1.4: fini при выходе потомка (FINI_ARRAY обратный порядок,
+        # рекурсия из DT_FINI — EBUSY), каскад libfinib->libfinia
+        # (зависимые раньше зависимостей), refcount живых зависимых,
+        # двойная выгрузка/dlsym после выгрузки — EINVAL, повторная
+        # загрузка и TLS-выгрузка с чистого листа.
+        ("dynload fini at exit", None, "FINI libfinia array2", 5),
+        ("dynload fini recurse ebusy", None, "FINI libfinia recurse EBUSY", 5),
+        ("dynload exit fini child", None, "exit fini child code = 42: OK", 5),
+        ("dynload finib via finia", None, "finib_answer() via finia = 42: OK", 5),
+        ("dynload unload held by dependent", None, "unload finia held by finib = 0: OK", 5),
+        ("dynload fini order dependent first", None, "FINI libfinib dt_fini", 5),
+        ("dynload fini array reverse", None, "FINI libfinia array2", 5),
+        ("dynload dlsym after unload", None, "dlsym after unload = -22: OK", 5),
+        ("dynload double unload", None, "double unload = -22: OK", 5),
+        ("dynload reload after unload", None, "finia ctors after reload = 1: OK", 5),
+        ("dynload unload liba held", None, "unload liba held by libb = 0: OK", 5),
+        ("dynload tls unload", None, "dlsym TLS_VAL after unload = -3: OK", 5),
+        ("dynload tls reload template", None, "tls_get() template after unload reload = 41: OK", 5),
+        ("dynload demo reload fresh", None, "cos_inc() fresh after unload reload = 1: OK", 5),
+        ("dynload all ok", None, "DYNLOAD: ALL OK", 15),
+        # WP11.2.1/WP10.2: PIE (ET_DYN без зависимостей) из shell по
+        # случайной базе окна PIE; внутри — exec битого ET_DYN (piebad, битый
+        # DT_RELA) обязан дать -ENOEXEC, RELATIVE-таблица/данные и GOT
+        # счётчик проверяют релокации главного образа.
+        ("pie exec from shell", "pietest\n", "PIETEST: broken ET_DYN exec = -8 OK", 15),
+        ("pie loaded in window", None, r"re:^PIETEST: loaded at 0x[0-9a-f]{8}$", 5),
+        # WP10.2: pietest exec-ит себя со своим адресом — база второго
+        # запуска другая, обе в окне PIE (проверяет гость).
+        ("aslr pie base", None, "PIETEST: ASLR base different in window OK", 5),
+        ("pie relative data", None, "PIETEST: RELATIVE data OK", 5),
+        ("pie got counter", None, "PIETEST: GOT counter OK", 5),
+        ("pie all ok", None, "PIETEST: ALL OK", 5),
+        # WP11.2.2: PIE с DT_NEEDED libb+liba и PT_INTERP /lib/ld-qah.so из
+        # shell; конструкторы liba(11) -> libb(видел 11) -> главный образ
+        # (DT_INIT видел 11/1, INIT_ARRAY видел 10) до entry трамплином,
+        # импорты JUMP_SLOT/GLOB_DAT/R_X86_64_64; негативы exec внутри:
+        # отсутствующая зависимость -ENOEXEC, цикл -ELOOP, процесс жив.
+        ("pie deps exec from shell", "piedep\n", "PIEDEP: ctor order liba libb main OK", 15),
+        ("pie deps imports", None, "PIEDEP: imports libb_answer=42 liba_value=40 LIBB_DATA=7 OK", 5),
+        ("pie deps missing dependency", None, "PIEDEP: missing dependency exec = -8 OK", 5),
+        ("pie deps dependency cycle", None, "PIEDEP: dependency cycle exec = -40 OK", 5),
+        ("pie deps all ok", None, "PIEDEP: ALL OK", 5),
+        # WP11.2.2: piecopy (static-модель) — R_X86_64_COPY данных libb.
+        ("pie copy reloc", "piecopy\n", "PIECOPY: COPY LIBB_DATA=7 libb_answer=42 OK", 15),
+        ("pie copy all ok", None, "PIECOPY: ALL OK", 5),
+        # WP11.1.3: PIE с собственным PT_TLS (local-exec, конструктор видит
+        # шаблон) и зависимостью libtls (initial-exec); clone-поток с
+        # шаблонов, родитель изолирован.
+        ("pie tls exec from shell", "pietls\n", "PIETLS: main local-exec template and ctor OK", 15),
+        ("pie tls clone thread", None, "PIETLS: clone thread templates OK", 5),
+        ("pie tls all ok", None, "PIETLS: ALL OK", 5),
         # WP3.1: модули ядра — загрузка, импорт экспортов ядра, вызов, выгрузка без утечек.
         ("insmod hello.ko", "insmod /lib/modules/hello.ko\n", "hello.ko: init (kernel symbols", 15),
         # WP15.8: уведомление-капсула при загрузке модуля — строка в журнале + капсула на экране.
         ("notification appears on insmod", None, "notification: lkm: hello loaded", 5),
-        ("insmod linked", None, "3 kernel symbols, 1 RELRO page", 5),
+        # WP10.5: 3 cos_* + __stack_chk_guard/__stack_chk_fail (канарейка модуля).
+        ("insmod linked", None, "5 imported symbols, 1 RELRO page(s); dependencies: none", 5),
         ("lsmod", "lsmod\n", "1 module(s)", 10),
         ("modcall", "modcall hello hello_answer\n", "hello.hello_answer() = 42", 10),
         ("modcall count", "modcall hello hello_calls\n", "hello.hello_calls() = 1", 10),
@@ -678,22 +1070,185 @@ def main():
         ("insmod unresolved symbol", "insmod /lib/modules/badimport.ko\n", "unresolved symbol 'cos_not_exported'", 10),
         ("insmod rollback", None, "rolled back, module frames in use: 0", 5),
         ("insmod non-module", "insmod /lib/libdemo.so\n", "no cos_module_init export", 10),
+        # WP9.4: учёт памяти модуля — утечка видна при rmmod и возвращается;
+        # отказ init откатывает выделение; повторная загрузка — тот же слот.
+        ("wp94 insmod leakcheck", "insmod /lib/modules/wp94_leakcheck.ko\n", "wp94_leakcheck loaded at 0xffffd00000000000-", 15),
+        # WP10.5: импортов 4 = cos_alloc/cos_free + пара __stack_chk_*.
+        ("wp94 lsmod heap bytes", "lsmod\n", r"re:^wp94_leakcheck\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+4\s+0\s+74\s+-$", 10),
+        ("wp94 modcall", "modcall wp94_leakcheck cos_module_call_heap_v1\n", "wp94_leakcheck.cos_module_call_heap_v1() = 63", 10),
+        ("wp94 rmmod leaked bytes", "rmmod wp94_leakcheck\n", "lkm: wp94_leakcheck leaked 63 bytes, reclaimed 63 bytes", 10),
+        ("wp94 lsmod after rmmod", "lsmod\n", "0 module(s), 0 frames held by modules", 10),
+        ("wp94 initfail rollback", "insmod /lib/modules/wp94_initfail.ko\n", "cos_module_init_heap_v1 returned 9; reclaimed 87 requested bytes", 15),
+        ("wp94 reload same slot", "insmod /lib/modules/wp94_leakcheck.ko\n", "(slot 0):", 15),
+        ("wp94 reloaded heap", "lsmod\n", r"re:^wp94_leakcheck\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+4\s+0\s+74\s+-$", 10),
+        ("wp94 reloaded modcall", "modcall wp94_leakcheck cos_module_call_heap_v1\n", "wp94_leakcheck.cos_module_call_heap_v1() = 63", 10),
+        ("wp94 reloaded rmmod", "rmmod wp94_leakcheck\n", "lkm: wp94_leakcheck leaked 63 bytes, reclaimed 63 bytes", 10),
+        # WP9.5: зависимости модулей по DT_NEEDED — без базового отказ с именем,
+        # откат init зависимого снимает pin, живой зависимый держит базовый
+        # (rmmod -> EBUSY), порядок выгрузки зависимый -> базовый чистый,
+        # heap-модуль зависимостью быть не может (контракт WP9.4).
+        ("wp95 insmod user without base", "insmod /lib/modules/wp95_user.ko\n", "missing dependency 'wp95_base' (DT_NEEDED wp95_base.ko)", 10),
+        ("wp95 insmod base", "insmod /lib/modules/wp95_base.ko\n", "wp95_base.ko: init (exports wp95_answer)", 15),
+        ("wp95 failuser init rollback", "insmod /lib/modules/wp95_failuser.ko\n", "cos_module_init returned 7", 10),
+        ("wp95 rollback unpins base", "lsmod\n", r"re:^wp95_base\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+1\s+0\s+—\s+-$", 10),
+        ("wp95 insmod user", "insmod /lib/modules/wp95_user.ko\n", "wp95_user.ko: init (dependency wp95_base resolved)", 15),
+        ("wp95 user resolved base symbol", None, "wp95_user.ko: wp95_answer() = 90", 5),
+        ("wp95 insmod user deps", None, "dependencies: wp95_base", 5),
+        ("wp95 modcall through dependency", "modcall wp95_user wp95_user_answer\n", "wp95_user.wp95_user_answer() = 95", 10),
+        ("wp95 lsmod base pinned", "lsmod\n", r"re:^wp95_base\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+1\s+1\s+—\s+-$", 10),
+        ("wp95 lsmod user deps", None, r"re:^wp95_user\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+3\s+0\s+—\s+wp95_base$", 10),
+        ("wp95 rmmod base busy", "rmmod wp95_base\n", "device or resource busy (1 user(s): active calls, live patches or dependent modules)", 10),
+        ("wp95 rmmod user", "rmmod wp95_user\n", "wp95_user.ko: exit", 10),
+        ("wp95 rmmod user unloaded", None, "wp95_user unloaded: freed", 5),
+        ("wp95 rmmod base after user", "rmmod wp95_base\n", "wp95_base unloaded: freed", 10),
+        ("wp95 frames back to zero", None, "0 frames leaked, slot clear; module frames in use: 0", 5),
+        ("wp95 insmod heap base", "insmod /lib/modules/wp94_leakcheck.ko\n", "wp94_leakcheck loaded at", 15),
+        ("wp95 heap dependency refused", "insmod /lib/modules/wp95_heapdep.ko\n", "operation not permitted (dependency 'wp94_leakcheck' is a heap module", 10),
+        ("wp95 rmmod heap base", "rmmod wp94_leakcheck\n", "lkm: wp94_leakcheck leaked 63 bytes, reclaimed 63 bytes", 10),
         # WP3.2: live patching — stop_machine + text_poke (CR0.WP) + cpuid на всех CPU.
         ("livepatch self-test", "livepatch test\n", f"livepatch: self-test OK: lp_demo_answer(20) 41 -> 42 -> 41 on {n} CPU(s)", 15),
         ("livepatch stops all other CPUs", None, f"stop_machine stopped {n - 1} CPU(s)", 1),
         ("livepatch wp restored", None, "CR0.WP restored", 5),
+        # WP9.2: неверная сигнатура -> ABI mismatch, код цели не изменён,
+        # модуль не закреплён (rmmod проходит сразу).
+        ("livepatch bad-sig module", "insmod /lib/modules/lpbad.ko\n", "lpbad.ko: patch with wrong signature", 15),
+        ("livepatch bad-sig refused", "livepatch apply lpbad\n", "livepatch: ABI mismatch: kernel::livepatch::lp_demo_answer signature hash", 15),
+        ("livepatch bad-sig target unchanged", "mouse\n", "mouse sensitivity: 100%", 10),
+        ("livepatch bad-sig demo intact", "livepatch test\n", f"livepatch: self-test OK: lp_demo_answer(20) 41 -> 42 -> 41 on {n} CPU(s)", 15),
+        ("livepatch bad-sig no active patches", "livepatch status\n", "livepatch: no active patches", 10),
+        ("livepatch bad-sig rmmod unpinned", "rmmod lpbad\n", "lpbad unloaded: freed", 10),
+        # WP9.2: цель вне реестра сигнатур -> отказ, не патчим вслепую.
+        ("livepatch unknown-target module", "insmod /lib/modules/lpunknown.ko\n", "lpunknown.ko: patch for unregistered target", 15),
+        ("livepatch unknown-target refused", "livepatch apply lpunknown\n", "livepatch: ABI mismatch: target kernel::mouse::set_sensitivity is not in the signature registry", 15),
+        ("livepatch unknown-target rmmod", "rmmod lpunknown\n", "lpunknown unloaded: freed", 10),
+        # WP9.2: чужой build-id (lpstale не штампуется) -> отказ.
+        ("livepatch stale-build module", "insmod /lib/modules/lpstale.ko\n", "lpstale.ko: patch for another kernel build", 15),
+        ("livepatch stale-build refused", "livepatch apply lpstale\n", "livepatch: ABI mismatch: kernel::livepatch::lp_demo_answer build-id deadbeefdeadbeef != kernel build-id", 15),
+        ("livepatch stale-build rmmod", "rmmod lpstale\n", "lpstale unloaded: freed", 10),
+        # WP9.2: модуль без .cos_patch для livepatch отклоняется.
+        ("livepatch no-metadata module", "insmod /lib/modules/hello.ko\n", "hello.ko: init", 15),
+        ("livepatch no-metadata refused", "livepatch apply hello\n", "livepatch: ABI mismatch: module 'hello' has no .cos_patch metadata", 15),
+        ("livepatch no-metadata rmmod", "rmmod hello\n", "hello unloaded: freed", 10),
+        # WP9.2 основной путь: цели и замены из метаданных, обе записи lpfix.
         ("livepatch hotfix module", "insmod /lib/modules/lpfix.ko\n", "lpfix.ko: hotfix", 15),
-        ("livepatch apply from module", "livepatch apply lp_demo_answer lpfix:lp_demo_answer_v2\n", "lp_demo_answer -> lpfix:lp_demo_answer_v2", 15),
+        ("livepatch apply from module", "livepatch apply lpfix\n", "lp_demo_answer -> lpfix:lp_demo_answer_v2", 15),
         ("livepatch via thunk", None, "lpfix:lp_demo_answer_v2 (thunk 0 at 0xffffffff8", 1),
+        # WP9.1: цель вне демо-функции; теперь вторая запись метаданных lpfix.
+        ("livepatch apply non-demo target", None, "mouse::sensitivity -> lpfix:lp_mouse_sensitivity_v2", 5),
         ("livepatch status", "livepatch status\n", "PATCHED -> lpfix:lp_demo_answer_v2", 10),
-        ("livepatch pins module", "rmmod lpfix\n", "active calls or live patches", 10),
-        ("livepatch revert", "livepatch revert lp_demo_answer\n", f"entry byte 0x0f on {n} CPU(s)", 15),
-        # WP9.1: цель вне демо-функции находится по имени в kallsyms, а не в реестре.
-        ("livepatch apply non-demo target", "livepatch apply mouse::sensitivity lpfix:lp_mouse_sensitivity_v2\n", "mouse::sensitivity -> lpfix:lp_mouse_sensitivity_v2", 15),
         ("livepatch non-demo patched", "mouse\n", "mouse sensitivity: 250%", 10),
+        ("livepatch pins module", "rmmod lpfix\n", "active calls, live patches or dependent modules", 10),
+        ("livepatch revert", "livepatch revert lp_demo_answer\n", f"entry byte 0x0f on {n} CPU(s)", 15),
         ("livepatch revert non-demo target", "livepatch revert mouse::sensitivity\n", "kernel::mouse::sensitivity reverted", 15),
         ("livepatch non-demo restored", "mouse\n", "mouse sensitivity: 100%", 10),
         ("livepatch unpinned rmmod", "rmmod lpfix\n", "lpfix unloaded: freed", 10),
+        # WP9.2: старая форма — валидируемый алиас: чужая пара цель/замена
+        # отвергается по метаданным, верная пара применяется как раньше.
+        ("livepatch alias module", "insmod /lib/modules/lpfix.ko\n", "lpfix.ko: hotfix", 15),
+        ("livepatch alias mismatch refused", "livepatch apply mouse::sensitivity lpfix:lp_demo_answer_v2\n", "livepatch: ABI mismatch: module 'lpfix' metadata has no record kernel::mouse::sensitivity -> lp_demo_answer_v2", 15),
+        ("livepatch alias apply", "livepatch apply lp_demo_answer lpfix:lp_demo_answer_v2\n", "lp_demo_answer -> lpfix:lp_demo_answer_v2", 15),
+        ("livepatch alias revert", "livepatch revert lp_demo_answer\n", f"entry byte 0x0f on {n} CPU(s)", 15),
+        ("livepatch alias rmmod", "rmmod lpfix\n", "lpfix unloaded: freed", 10),
+        # WP9.3.1: спящий внутри старой lp_demo_wait; apply переключает
+        # новые вызовы на замену (42), разбуженный спящий заканчивает
+        # старую версию (41). Фиксация семантики до drain (9.3.3).
+        ("livepatch sleeper module", "insmod /lib/modules/lpsleep.ko\n", "lpsleep.ko: hotfix for lp_demo_wait ready", 15),
+        ("livepatch sleeper spawn blocked", "livepatch sleep-spawn\n", r"re:livepatch: sleeper pid \d+ blocked inside lp_demo_wait", 15),
+        # WP9.3.2: диапазон старой цели по kallsyms — спящий в старом
+        # теле виден сканером как блокер lp_demo_wait.
+        ("livepatch stacks old target sees sleeper", "livepatch stacks lp_demo_wait\n", r"re:livepatch: stacks: 1 task\(s\) inside lp_demo_wait \(pid \d+, block\)", 15),
+        ("livepatch sleeper apply", "livepatch apply lpsleep\n", "lp_demo_wait -> lpsleep:lp_demo_wait_v2", 15),
+        ("livepatch sleeper new call", "livepatch sleep-call\n", "livepatch: new call lp_demo_wait(20) = 42, sleeper still blocked in old code", 15),
+        ("livepatch sleeper wake old value", "livepatch sleep-wake\n", "livepatch: sleeper in old lp_demo_wait returned 41, new call 42", 15),
+        ("livepatch sleeper revert", "livepatch revert lp_demo_wait\n", f"entry byte 0x0f on {n} CPU(s)", 15),
+        ("livepatch sleeper rmmod", "rmmod lpsleep\n", "lpsleep unloaded: freed", 10),
+        # WP9.3.2: сканер стеков всех задач. Спящий внутри ЗАМЕНЫ
+        # (spawn при применённом патче, замена блокируется через
+        # стендовый экспорт) виден как единственный блокер образа
+        # модуля; до spawn и после пробуждения блокеров нет, старая
+        # цель блокеров не показывает (спящий не в ней).
+        ("livepatch stacks module", "insmod /lib/modules/lpsleep.ko\n", "lpsleep.ko: hotfix for lp_demo_wait ready", 15),
+        ("livepatch stacks empty", "livepatch stacks lpsleep\n", "livepatch: stacks: 0 task(s) inside lpsleep", 15),
+        ("livepatch stacks apply", "livepatch apply lpsleep\n", "lp_demo_wait -> lpsleep:lp_demo_wait_v2", 15),
+        ("livepatch stacks spawn in replacement", "livepatch sleep-spawn\n", r"re:livepatch: sleeper pid \d+ blocked inside lp_demo_wait", 15),
+        ("livepatch stacks sees sleeper", "livepatch stacks lpsleep\n", r"re:livepatch: stacks: 1 task\(s\) inside lpsleep \(pid \d+, block\)", 15),
+        ("livepatch stacks old target empty", "livepatch stacks lp_demo_wait\n", "livepatch: stacks: 0 task(s) inside lp_demo_wait", 15),
+        ("livepatch stacks wake replacement", "livepatch sleep-wake\n", "livepatch: sleeper in replacement returned 42", 15),
+        ("livepatch stacks clean after wake", "livepatch stacks lpsleep\n", "livepatch: stacks: 0 task(s) inside lpsleep", 15),
+        ("livepatch stacks revert", "livepatch revert lp_demo_wait\n", f"entry byte 0x0f on {n} CPU(s)", 15),
+        ("livepatch stacks rmmod", "rmmod lpsleep\n", "lpsleep unloaded: freed", 10),
+        # WP9.3.3: приёмка карточки WP9.3 — drain при откате. Спящий
+        # внутри замены; revert возвращает NOP, но pin удерживается:
+        # rmmod -> EBUSY, status показывает DRAINING с блокером; после
+        # пробуждения фоновая задача завершает drain сама (строка в
+        # журнале без команды), rmmod проходит чисто.
+        ("livepatch drain module", "insmod /lib/modules/lpsleep.ko\n", "lpsleep.ko: hotfix for lp_demo_wait ready", 15),
+        ("livepatch drain apply", "livepatch apply lpsleep\n", "lp_demo_wait -> lpsleep:lp_demo_wait_v2", 15),
+        ("livepatch drain spawn in replacement", "livepatch sleep-spawn\n", r"re:livepatch: sleeper pid \d+ blocked inside lp_demo_wait", 15),
+        ("livepatch drain revert blocked", "livepatch revert lp_demo_wait\n", r"re:draining, blocked by pid \d+", 15),
+        ("livepatch drain rmmod ebusy", "rmmod lpsleep\n", "active calls, live patches or dependent modules", 10),
+        ("livepatch drain status", "livepatch status\n", r"re:DRAINING \(was -> lpsleep:lp_demo_wait_v2\).*blocked by pid \d+", 10),
+        ("livepatch drain wake replacement", "livepatch sleep-wake\n", "livepatch: sleeper in replacement returned 42", 15),
+        ("livepatch drain complete", None, "livepatch: drain complete for lpsleep, module unpinned", 15),
+        ("livepatch drain rmmod clean", "rmmod lpsleep\n", r"re:lpsleep unloaded: freed \d+ frames.*0 frames leaked.*module frames in use: 0", 10),
+        # WP9.3.4 hardening, случаи 1-3: повторный apply во время drain
+        # — EBUSY с причиной и блокером; повторный revert во время
+        # drain — EBUSY со статусом; kill задачи-блокера завершает
+        # drain сам (фоновая задача), rmmod после этого чистый.
+        ("livepatch hard module", "insmod /lib/modules/lpsleep.ko\n", "lpsleep.ko: hotfix for lp_demo_wait ready", 15),
+        ("livepatch hard apply", "livepatch apply lpsleep\n", "lp_demo_wait -> lpsleep:lp_demo_wait_v2", 15),
+        ("livepatch hard spawn in replacement", "livepatch sleep-spawn\n", r"re:livepatch: sleeper pid \d+ blocked inside lp_demo_wait", 15),
+        ("livepatch hard revert blocked", "livepatch revert lp_demo_wait\n", r"re:draining, blocked by pid \d+", 15),
+        ("livepatch hard apply during drain ebusy", "livepatch apply lpsleep\n", r"re:livepatch: apply: device or resource busy \(kernel::livepatch::lp_demo_wait is draining after revert; apply again after drain completes \(blocked by pid \d+\)\)", 15),
+        ("livepatch hard revert during drain ebusy", "livepatch revert lp_demo_wait\n", r"re:livepatch: reverted: device or resource busy \(kernel::livepatch::lp_demo_wait is already reverted and draining \(blocked by pid \d+\)\)", 15),
+        ("livepatch hard kill blocker", "livepatch sleep-kill\n", r"re:livepatch: sleeper pid \d+ killed inside replacement; zombie stack dead, 0 blocker\(s\) inside lpsleep", 15),
+        ("livepatch hard drain complete after kill", None, "livepatch: drain complete for lpsleep, module unpinned", 15),
+        ("livepatch hard rmmod clean", "rmmod lpsleep\n", r"re:lpsleep unloaded: freed \d+ frames.*0 frames leaked.*module frames in use: 0", 10),
+        # WP9.3.4, случай 4: задача убита внутри замены до revert —
+        # зомби с кадром модуля на мёртвом стеке не блокер: скан
+        # внутри sleep-kill (зомби ещё не забран оболочкой) и stacks
+        # после показывают 0, revert завершает drain мгновенно.
+        ("livepatch zombie module", "insmod /lib/modules/lpsleep.ko\n", "lpsleep.ko: hotfix for lp_demo_wait ready", 15),
+        ("livepatch zombie apply", "livepatch apply lpsleep\n", "lp_demo_wait -> lpsleep:lp_demo_wait_v2", 15),
+        ("livepatch zombie spawn in replacement", "livepatch sleep-spawn\n", r"re:livepatch: sleeper pid \d+ blocked inside lp_demo_wait", 15),
+        ("livepatch zombie kill in replacement", "livepatch sleep-kill\n", r"re:livepatch: sleeper pid \d+ killed inside replacement; zombie stack dead, 0 blocker\(s\) inside lpsleep", 15),
+        ("livepatch zombie stacks empty", "livepatch stacks lpsleep\n", "livepatch: stacks: 0 task(s) inside lpsleep", 15),
+        ("livepatch zombie revert instant drain", "livepatch revert lp_demo_wait\n", "original 5-byte NOP restored; drain complete, module unpinned", 15),
+        ("livepatch zombie rmmod clean", "rmmod lpsleep\n", r"re:lpsleep unloaded: freed \d+ frames.*0 frames leaked.*module frames in use: 0", 10),
+        # WP9.3.4, случай 5: спящий в старой функции, apply и revert до
+        # его пробуждения — модуля ни на чьём стеке нет, drain
+        # мгновенный, rmmod проходит при ещё спящем в старом коде,
+        # пробуждённый возвращает старое значение.
+        ("livepatch oldsleep module", "insmod /lib/modules/lpsleep.ko\n", "lpsleep.ko: hotfix for lp_demo_wait ready", 15),
+        ("livepatch oldsleep spawn in old", "livepatch sleep-spawn\n", r"re:livepatch: sleeper pid \d+ blocked inside lp_demo_wait", 15),
+        ("livepatch oldsleep apply", "livepatch apply lpsleep\n", "lp_demo_wait -> lpsleep:lp_demo_wait_v2", 15),
+        ("livepatch oldsleep revert instant drain", "livepatch revert lp_demo_wait\n", "original 5-byte NOP restored; drain complete, module unpinned", 15),
+        ("livepatch oldsleep rmmod while sleeping", "rmmod lpsleep\n", r"re:lpsleep unloaded: freed \d+ frames.*0 frames leaked.*module frames in use: 0", 10),
+        ("livepatch oldsleep wake old value", "livepatch sleep-wake\n", "livepatch: sleeper in old lp_demo_wait returned 41", 15),
+        # WP9.7.1: kexec --check валидирует образ без перехода: настоящий
+        # /kernel.elf проходит с build-id, текстовый файл и обрезанный
+        # образ (фикстура Makefile) получают честный отказ, система
+        # продолжает работу (следующие шаги), usage — без аргумента и
+        # с неверным флагом.
+        ("kexec check kernel ok", "kexec --check /kernel.elf\n",
+         r"re:kexec: /kernel\.elf ok, \d+ bytes, entry 0xffffffff8[0-9a-f]+, \d+ page\(s\) image \(\d+ segment\(s\), span 0xffffffff8[0-9a-f]+-0xffffffff8[0-9a-f]+\), [1-9][0-9]* relocations, build-id [0-9a-f]{16} \(check only, no transition\)", 30),
+        ("kexec check text refused", "kexec --check /hello.txt\n",
+         "kexec: /hello.txt: refused: bad ELF magic", 15),
+        ("kexec check truncated refused", "kexec --check /kernel-trunc.elf\n",
+         "kexec: /kernel-trunc.elf: refused: segment outside of file", 15),
+        ("kexec usage no args", "kexec\n", "usage: kexec --check <path> | kexec --stage <path>", 10),
+        ("kexec usage bad flag", "kexec --bogus /kernel.elf\n", "usage: kexec --check <path> | kexec --stage <path>", 10),
+        # WP9.7.2: kexec --stage строит staging перехода (образ, BootInfo,
+        # синтезированная карта с LoaderData, таблицы, трамплин) и полностью
+        # откатывает его: свободные фреймы до и после равны (backreference),
+        # перехода нет, система продолжает работу. Негативы: мусор и
+        # отсутствующий файл — отказ без утечки фреймов.
+        ("kexec stage kernel ok", "kexec --stage /kernel.elf\n",
+         r"re:kexec: staged image phys 0x[0-9a-f]+-0x[0-9a-f]+, bootinfo 0x[0-9a-f]+, memmap \d+ descriptors, tables \d+ page\(s\) pml4 0x[0-9a-f]+, trampoline 0x[0-9a-f]+, bitmap 0x[0-9a-f]+, rolled back, frames free (\d+) -> \1 \(stage only, no transition\)", 60),
+        ("kexec stage text refused", "kexec --stage /hello.txt\n",
+         r"re:kexec: /hello\.txt: refused: bad ELF magic \(stage rolled back, frames free (\d+) -> \1\)", 15),
+        ("kexec stage missing refused", "kexec --stage /no-such-kernel.elf\n",
+         r"re:kexec: /no-such-kernel\.elf: no such file or directory \(stage rolled back, frames free (\d+) -> \1\)", 15),
         ("dumpcat (no dump yet)", "dumpcat\n", "crash dump: none recorded", 10),
         ("help", "help\n", "Built-in commands", 10),
         ("echo", "echo Hello COS 123\n", "Hello COS 123", 10),
@@ -715,12 +1270,20 @@ def main():
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
+        # WP10.3.1: измерение KASLR без перемещения; база в /proc скрыта.
+        ("kaslr shell measurement", "kaslr\n", r"re:kaslr: base 0xffffffff80000000 slide 0x0 span \d+ slots \d+ entropy \d+ bits enabled: no", 10),
+        ("kaslr proc redacted", "cat /proc/kaslr\n", "slide: redacted", 10),
+        ("kaslr proc slots", "cat /proc/kaslr\n", "entropy_bits:", 10),
     ] + ([
         ("volume read-only inventory root", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
         ("volume read-only inventory write refused", 'write /PROC/VOLUMES never-write\n', 'write: /PROC/VOLUMES: operation not permitted', 10),
         ("volume read-only inventory remove refused", 'rm /proc/volumes\n', 'rm: /proc/volumes: operation not permitted', 10),
         ("volume read-only inventory stable", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
-    ] if args.volume_inventory else []) + [
+    ] if args.volume_inventory else []) + ([
+        # WP16.3 PARTIAL: addressed root route only; not an active A/B slot.
+        ("wp163 root observation", 'cat /proc/volumes\n',
+         r're:^QAHROOT/1 transport=(ahci|virtio|nvme|ata) address=[0-9a-f]+ unit=\d+ .*data=not-mounted efi=unbound$', 10),
+    ] if args.wp163_root_observation else []) + [
         ("ktest all", "ktest all\n", "ktest: 15/15 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
@@ -737,6 +1300,10 @@ def main():
         ("user page fault", "fault pf\n", "Page Fault", 15),
         ("fault isolated", None, "system keeps running", 5),
         ("user #GP", "fault gp\n", "General Protection", 15),
+        # WP10.5: канарейка ring 3 ловит переполнение буфера, процесс
+        # завершается с кодом 101, ядро и shell продолжают работу.
+        ("user stack smash", "fault smash\n", "stack smashing detected", 15),
+        ("user stack smash exit", None, "[exit code 101]", 5),
         # Нагрузка остаётся активной до kill. Периодический вывод портил общий журнал COM1.
         ("background spin", "spin 300 --quiet &\n", "started in background", 15),
         ("ps", "ps\n", "spin", 10),
@@ -780,6 +1347,13 @@ def main():
                 json.dump(dict(ok=False, status="BLOCKED", reason=reason, smp=n, only=args.only,
                                total=0, passed=0, failed=0, failures=0, skipped=0, steps=[]), report, indent=2)
             sys.exit(f"BLOCKED: {reason}")
+
+    # WP8.7 дополняет только запрошенную полную матрицу. Обычный прогон без
+    # переменной окружения сохраняет исходные фазы и исходные критерии.
+    wp87 = None
+    if config := os.getenv("QAH_WP87_MATRIX"):
+        from wp87_regression import before_smoke
+        wp87 = before_smoke(args, config)
 
     workdir = tempfile.mkdtemp(prefix="cos-test-")
     machine = Machine(args, workdir, local_net=local_net)
@@ -908,6 +1482,9 @@ def main():
         # Notes: состояние подтверждает само окно; байты независимо читает shell.
         notes_save_smoke(machine, report)
 
+        # WP12.2: раскладка EN/RU в shell, кириллический файл и чтение обратно.
+        cyrillic_shell_smoke(machine, report)
+
         # settings: пресет темы с клавиатуры (проверяет SYS_SETTINGS_SET).
         gui("gui: settings window", "settings\n", "settings: opening")
         focus(2)
@@ -935,11 +1512,47 @@ def main():
         report("gui: paint quit", machine.wait_for("paint: done", 10), "paint: done")
 
         # files и sysinfo: жизненный цикл окна + выход по клавише.
+        # WP15.10: F5 перечитывает каталог целиком (READDIR_COMPLETE);
+        # число записей в логе доказывает обновление списка: probe-файл
+        # есть в первом снимке и отсутствует после rm и повторного F5.
+        machine.mark()
+        machine.type("echo wp1510probe > /wp1510probe.txt\n")
+        machine.wait_for(ROOT_PROMPT_EXPECT, 10)
         gui("gui: files window", "files\n", "files: opening /")
         focus(2)
+
+        def files_f5_count():
+            machine.mark()
+            machine.chord("f5")
+            if not machine.wait_for(r"re:files: refreshed / \(\d+ entries\)", 10):
+                return None
+            found = re.search(r"files: refreshed / \((\d+) entries\)",
+                              machine.text()[machine.offset:])
+            return int(found.group(1)) if found else None
+
+        entries_with_probe = files_f5_count()
+        report("gui: files F5 refresh",
+               entries_with_probe is not None and entries_with_probe > 0,
+               "files: refreshed / (N entries), N > 0")
         machine.mark()
         machine.type("q")
         report("gui: files quit", machine.wait_for("files: done", 10), "files: done")
+        machine.mark()
+        machine.type("rm /wp1510probe.txt\n")
+        machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+        machine.mark()
+        machine.type("files\n")
+        reopened = machine.wait_for("files: opening /", 20)
+        focus(2)
+        entries_without_probe = files_f5_count() if reopened else None
+        machine.mark()
+        machine.type("q")
+        quit_again = machine.wait_for("files: done", 10)
+        report("gui: files F5 list update",
+               entries_with_probe is not None
+               and entries_without_probe == entries_with_probe - 1
+               and quit_again,
+               "F5 count drops by 1 after rm /wp1510probe.txt")
 
         gui("gui: sysinfo window", "sysinfo\n", "sysinfo: creating window")
         focus(2)
@@ -979,6 +1592,52 @@ def main():
                 print(f"WP12.3 HMP: {error}")
                 report(mouse_step, False, notes_ready)
 
+        # WP11.6: Paint из меню лаунчера закрывается кнопкой окна; init
+        # собирает код, в ps не остаётся ни zombie, ни самого PID.
+        paint_step = "wp116 gui: paint from menu reaped, no zombie in ps"
+        if selected is not None and "gui" not in selected:
+            record(paint_step, True, "gui", "wp116-init reaped paint", skip=True, elapsed=0.0)
+        else:
+            try:
+                core, notes, _close = launcher_notes_mouse_points(machine.text())
+                paint_row = (notes[0], notes[1] + 34)
+                paint_close = (519, 111)
+                # Указатель после Notes стоит на (579, 121).
+                machine.mouse_move(core[0] - 579, core[1] - 121)
+                machine.mouse_click()
+                machine.mouse_move(paint_row[0] - core[0], paint_row[1] - core[1])
+                machine.mark()
+                machine.mouse_click()
+                launched = machine.wait_for(
+                    r're:^wp116-gui: launched source=menu pid=([1-9][0-9]*) image="/bin/paint\.elf"$', 15)
+                opened = launched and machine.wait_for("paint: drag to draw", 15)
+                pid = None
+                if opened:
+                    found = re.search(
+                        r'^wp116-gui: launched source=menu pid=([1-9][0-9]*) image="/bin/paint\.elf"$',
+                        machine.text()[machine.offset:], re.M)
+                    pid = int(found.group(1)) if found else None
+                closed = reaped = absent = False
+                if pid is not None:
+                    machine.mouse_move(paint_close[0] - paint_row[0], paint_close[1] - paint_row[1])
+                    machine.mark()
+                    machine.mouse_click()
+                    closed = machine.wait_for("paint: done", 10)
+                    reaped = closed and machine.wait_for(
+                        rf"re:^wp116-init: reaped init=[1-9][0-9]* pid={pid} status=0$", 10)
+                    if reaped:
+                        machine.mark()
+                        machine.type("ps\n")
+                        if machine.wait_for(ROOT_PROMPT_EXPECT, 15):
+                            rows = machine.text()[machine.offset:]
+                            absent = not re.search(rf"^\s*{pid}\s", rows, re.M) \
+                                and "zombie" not in rows
+                report(paint_step, bool(opened and closed and reaped and absent),
+                       "paint menu launch -> close -> init reap -> pid absent from ps")
+            except (OSError, ValueError) as error:
+                print(f"WP11.6 HMP: {error}")
+                report(paint_step, False, "paint menu launch/reap")
+
         time.sleep(1.0)
         shot = machine.screenshot(os.path.abspath(args.screenshot))
         if shot:
@@ -1006,12 +1665,14 @@ def main():
             pass
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
+    record_init_ready(machine, "main", "boot")
 
     # ============ WP3.3: crash dump через перезагрузки ============
     # Тот же образ загружается ещё трижды: паника пишет дамп сырыми секторами
     # (B), следующая загрузка читает его dumpcat и роняет ядро исключением (C),
     # третья проверяет дамп исключения и очищает его (D). Свой журнал у каждой фазы.
     fatal = re.compile(r"^ ?(?:KERNEL PANIC|CPU EXCEPTION|\*\*\* nested kernel panic)", re.M)
+    marker_phys = {}
 
     def crash_phase(label, script, expect_fatal):
         log_keep = args.keep_log.replace(".log", f"-{label}.log")
@@ -1019,6 +1680,8 @@ def main():
         try:
             steps_all = [(f"{label}: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90)] + script
             for name, keys, expect, timeout in steps_all:
+                if keys is not None and "{marker_phys}" in keys:
+                    keys = keys.replace("{marker_phys}", marker_phys.get("phys", "0x0"))
                 if keys == "crash panic\n":
                     time.sleep(2)
                 if keys is not None:
@@ -1028,6 +1691,12 @@ def main():
                     m.type(keys)
                 ok = m.wait_for(expect, timeout)
                 record(name, ok, "crashdump", expect)
+                if name == "crash marker: heap page armed":
+                    found = re.search(r"crash marker: heap page phys (0x[0-9a-f]+) magic QAH-WP98-MARKER",
+                                      m.text()[m.offset:])
+                    if found:
+                        marker_phys["phys"] = found[1]
+                    record("crash marker: phys captured", bool(found), "crashdump")
                 if name == "dumpcat: panic time":
                     stamps = re.search(r"booted ([0-9 :-]{19}) \(RTC\).*\n\s*crash time: ([0-9 :-]{19}) \(RTC\)",
                                        m.text()[m.offset:])
@@ -1045,6 +1714,7 @@ def main():
                 pass
         if not expect_fatal and fatal.search(m.text()):
             record(f"{label}: unexpected kernel panic or exception", False, "crashdump")
+        record_init_ready(m, label, "crashdump")
 
     def virtio_phase():
         """WP6.3: отдельный запуск QEMU с -device virtio-blk-pci вместо AHCI."""
@@ -1090,6 +1760,7 @@ def main():
                 pass
         if fatal.search(m.text()):
             record("virtio: unexpected kernel panic or exception", False, "virtio")
+        record_init_ready(m, "virtio", "virtio")
 
     def nvme_phase():
         """WP6.4: отдельный запуск QEMU с -device nvme вместо AHCI."""
@@ -1124,6 +1795,7 @@ def main():
                 pass
         if fatal.search(m.text()):
             record("nvme: unexpected kernel panic or exception", False, "nvme")
+        record_init_ready(m, "nvme", "nvme")
 
     def tcp_phase():
         """WP7.1: отдельный запуск QEMU с hostfwd и TCP-эхо tcpdemo на порту 7."""
@@ -1178,6 +1850,7 @@ def main():
                 pass
         if fatal.search(m.text()):
             record("tcp: unexpected kernel panic or exception", False, "tcp")
+        record_init_ready(m, "tcp", "tcp")
 
     def virtio_net_phase():
         """WP7.6: отдельный запуск QEMU с virtio-net-pci вместо e1000."""
@@ -1187,8 +1860,14 @@ def main():
             steps_vn = [
                 ("virtio-net: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
                 ("virtio-net: driver", None, "virtio-net: IO", 10),
+                ("virtio-net: backend registered", None, "net: backend virtio-net (builtin)", 10),
                 ("virtio-net: icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
                 ("virtio-net: ping", "ping\n", "3 received", 15),
+                # WP9.6.2: stop/start только для e1000; на virtio-net честный
+                # отказ и сеть продолжает работать.
+                ("virtio-net: net stop refused", "net stop\n",
+                 "net: stop refused: backend is virtio-net", 10),
+                ("virtio-net: ping after refused stop", "ping\n", "3 received", 15),
                 ("virtio-net: shutdown", "shutdown\n", "Powering off...", 15),
             ]
             for name, keys, expect, timeout in steps_vn:
@@ -1209,14 +1888,17 @@ def main():
                 pass
         if fatal.search(m.text()):
             record("virtio-net: unexpected kernel panic or exception", False, "netvirtio")
+        record_init_ready(m, "virtio-net", "netvirtio")
 
     if should_run("crashdump"):
         crash_phase("crash-panic", [
         ("external NMI: kernel stays live", "irq\n", "re:irq: external NMIs [1-9][0-9]*", 5),
         *([("crash NMI: arm IF=0 check", "crash hang-ap\n", "IF=0 test armed for next fatal stop", 5)] if n > 1 else []),
+        ("crash marker: heap page armed", "crash marker\n", "re:crash marker: heap page phys 0x[0-9a-f]+ magic QAH-WP98-MARKER", 10),
         ("crash panic: dump saved", "crash panic\n", "crash dump: saved #1 to /crash.dmp", 30),
         *([("crash NMI: target had IF=0", None, "crash NMI: parked test peer with IF=0", 5)] if n > 1 else []),
         ("crash panic: other CPUs halted, flushed", None, f"flush ok, {n - 1}/{n - 1} other CPU(s) halted", 5),
+        ("crash panic: mem image saved", None, r"re:crash dump: mem \d+ regions, \d+ chunks \(\d+ zero pages\), \d+/\d+ MiB RAM saved", 5),
         ("panic backtrace symbolized", None, "re:^  #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
     ], expect_fatal=True)
         crash_phase("crash-dumpcat", [
@@ -1236,6 +1918,11 @@ def main():
         ("dumpcat: symbolized backtrace", None, "re:^    #\\d+ +0x[0-9a-f]+ <kernel::shell::Shell>::cmd_crash\\+0x", 5),
         ("dumpcat: stack memory", None, "bytes saved (first 64 shown)", 5),
         ("dumpcat: console tail", None, DUMP_TAIL_PROMPT, 5),
+        ("dumpcat: sensitive data warning", None, "WARNING: crash dump contains raw RAM", 5),
+        ("dumpcat: mem summary", None, r"re:mem: \d+ regions, \d+ chunks \(\d+ zero pages skipped\)", 5),
+        ("dumpcat mem: marker magic", "dumpcat mem {marker_phys} 64\n", "QAH-WP98-MARKER", 15),
+        ("dumpcat mem: sensitive data warning", None, "WARNING: crash dump contains raw RAM", 5),
+        ("dumpcat mem: outside RAM regions", "dumpcat mem 0x40000000 16\n", "is not in a saved RAM region", 10),
         ("crash pf: dump saved", "crash pf\n", "crash dump: saved #2 to /crash.dmp", 30),
         ], expect_fatal=True)
         crash_phase("crash-exception", [
@@ -1245,7 +1932,11 @@ def main():
         ("dumpcat: full registers", None, "RFLAGS", 5),
         ("dumpcat clear", "dumpcat clear\n", "crash dump cleared", 10),
         ("dumpcat after clear", "dumpcat\n", "crash dump: none recorded", 10),
-        ], expect_fatal=False)
+        # WP10.5 (приёмка карточки): переполнение буфера в ядре портит
+        # канарейку, эпилог уходит в __stack_chk_fail -> паника и дамп.
+        ("crash stack-smash: panic", "crash stack-smash\n", "stack smashing detected", 30),
+        ("crash stack-smash: dump saved", None, "crash dump: saved #", 30),
+        ], expect_fatal=True)
 
     if should_run("virtio"):
         virtio_phase()
@@ -1255,6 +1946,13 @@ def main():
         tcp_phase()
     if should_run("virtio-net"):
         virtio_net_phase()
+
+    if wp87 is not None:
+        from wp87_regression import after_smoke
+        try:
+            after_smoke(wp87, record)
+        except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+            record("WP8.7 evidence incomplete", False, "smp", str(error))
 
     failures = sum(r["status"] == "FAIL" for r in results)
     print("RESULT:", "OK" if failures == 0 else f"{failures} failure(s)")

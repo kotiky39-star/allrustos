@@ -8,6 +8,11 @@
 //! WP7.4: MSI включён (вектор `VECTOR_E1000`), обработчик подтверждает ICR и
 //! будит `netd`; без MSI (или до планировщика) `netd` спит по 10 мс и опрашивает
 //! RX-кольцо, как раньше. Блокирующие ожидания в syscall по-прежнему опрашивают.
+//!
+//! WP9.6.2: stop/start встроенного драйвера (репетиция quiesce перед выносом
+//! в .ko): `stop` маскирует IRQ, гасит RCTL/TCTL, дожидается тишины DMA и
+//! освобождает кадры колец; `start` выделяет кольца заново и поднимает
+//! устройство тем же путём, что и первичный `init`.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -75,7 +80,9 @@ const ICR_RXT0: u32 = 1 << 7;
 /// Задержка RX-таймера (единицы ~1.024 мкс): короткая, чтобы RXT0 приходил сразу.
 const RDTR_DELAY: u32 = 0x40;
 
-/// Кольца и буферы DMA (живут вечно, выделяются один раз).
+/// Кольца и буферы DMA. WP9.6.2: кадры принадлежат работающему драйверу:
+/// выделяются при init/start, освобождаются при stop (раньше утекали через
+/// `Box::leak` навсегда).
 struct Rings {
     rx_desc_phys: u64,
     tx_desc_phys: u64,
@@ -87,7 +94,7 @@ struct Rings {
 struct Nic {
     base: u64,
     mac: [u8; 6],
-    rings: &'static Rings,
+    rings: Rings,
     rx_head: u32,
     tx_tail: u32,
 }
@@ -99,6 +106,9 @@ static RX_ERRORS: AtomicU64 = AtomicU64::new(0);
 /// WP7.4: BAR0 для обработчика прерывания (без взятия замка NIC).
 static BASE: AtomicU64 = AtomicU64::new(0);
 static IRQ_ON: AtomicBool = AtomicBool::new(false);
+/// WP9.6.2: маршрутизация IRQ (MSI/INTx) уже настроена `enable_irq` и
+/// переживает stop/start: при start достаточно снова размаскировать IMS.
+static IRQ_CONFIGURED: AtomicBool = AtomicBool::new(false);
 static IRQS: AtomicU64 = AtomicU64::new(0);
 /// Линия прерывания (INTx GSI); u32::MAX — прерывания не подключены.
 static IRQ_LINE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
@@ -149,28 +159,47 @@ unsafe fn get_u8(p: *const u8, off: usize) -> u8 {
     unsafe { core::ptr::read_unaligned(p.add(off)) }
 }
 
-/// Выделяет кольца и буферы (один раз).
-fn rings() -> Option<&'static Rings> {
-    static RINGS: AtomicU64 = AtomicU64::new(0);
-    let v = RINGS.load(Ordering::Acquire);
-    if v != 0 {
-        // SAFETY: создано ниже один раз, живёт вечно (Box::leak).
-        return Some(unsafe { &*(v as *const Rings) });
-    }
+/// Выделяет кольца и буферы DMA; при нехватке кадров откатывает уже
+/// выделенное (частичная утечка при неудачном start недопустима).
+fn alloc_rings() -> Option<Rings> {
     let rx_desc_phys = frame::alloc_zeroed()?;
-    let tx_desc_phys = frame::alloc_zeroed()?;
+    let tx_desc_phys = match frame::alloc_zeroed() {
+        Some(p) => p,
+        None => {
+            frame::free(rx_desc_phys);
+            return None;
+        }
+    };
     let mut rx_buf_phys = [0u64; RX_DESC];
-    for slot in rx_buf_phys.iter_mut() {
-        *slot = frame::alloc_zeroed()?;
-    }
     let mut tx_buf_phys = [0u64; TX_DESC];
-    for slot in tx_buf_phys.iter_mut() {
-        *slot = frame::alloc_zeroed()?;
+    let mut filled = 0usize;
+    for slot in rx_buf_phys.iter_mut().chain(tx_buf_phys.iter_mut()) {
+        match frame::alloc_zeroed() {
+            Some(p) => {
+                *slot = p;
+                filled += 1;
+            }
+            None => {
+                for p in rx_buf_phys.iter().chain(tx_buf_phys.iter()).take(filled) {
+                    frame::free(*p);
+                }
+                frame::free(rx_desc_phys);
+                frame::free(tx_desc_phys);
+                return None;
+            }
+        }
     }
-    let r = Rings { rx_desc_phys, tx_desc_phys, rx_buf_phys, tx_buf_phys };
-    let leaked = alloc::boxed::Box::leak(alloc::boxed::Box::new(r));
-    RINGS.store(leaked as *const Rings as u64, Ordering::Release);
-    Some(leaked)
+    Some(Rings { rx_desc_phys, tx_desc_phys, rx_buf_phys, tx_buf_phys })
+}
+
+/// Освобождает все кадры колец. Вызывать только после quiesce DMA
+/// (см. `stop`): контроллер не должен писать в освобождённые кадры.
+fn free_rings(rings: &Rings) {
+    frame::free(rings.rx_desc_phys);
+    frame::free(rings.tx_desc_phys);
+    for p in rings.rx_buf_phys.iter().chain(rings.tx_buf_phys.iter()) {
+        frame::free(*p);
+    }
 }
 
 fn read_mac(m: &Mmio) -> [u8; 6] {
@@ -229,7 +258,7 @@ pub fn init() -> bool {
         m.write32(MTA + i * 4, 0);
     }
     let mac = read_mac(&m);
-    let Some(rings) = rings() else { return false };
+    let Some(rings) = alloc_rings() else { return false };
 
     // RX-кольцо.
     for i in 0..RX_DESC {
@@ -327,6 +356,7 @@ pub fn enable_irq() -> core::result::Result<(u16, u16, IrqMode), &'static str> {
     let _ = m.read32(ICR); // сбросить старые причины
     m.write32(RDTR, RDTR_DELAY);
     m.write32(IMS, ICR_RXT0 | ICR_RXDMT0 | ICR_RXO | ICR_LSC | ICR_TXDW);
+    IRQ_CONFIGURED.store(true, Ordering::Release);
     IRQ_ON.store(true, Ordering::Release);
     Ok((dev.vendor, dev.device, mode))
 }
@@ -459,14 +489,105 @@ pub fn link_up() -> bool {
     }
 }
 
-/// Текущие RDH/RDT (диагностика кольца).
-pub fn ring_state() -> (u32, u32) {
-    let guard = NIC.lock();
-    match guard.as_ref() {
-        Some(nic) => {
-            let m = mmio(nic.base);
-            (m.read32(RDH), m.read32(RDT))
+// ─── WP9.6.2: stop/start встроенного драйвера (quiesce DMA) ───────────────
+// Порядок остановки принципиален: сначала маска IRQ (обработчик больше не
+// будит netd и не трогает ICR), затем RCTL.EN off (контроллер перестаёт
+// писать принятые кадры в RX-буферы), ожидание тишины TX при ещё включённом
+// TCTL (TDH догнал TDT; transmit синхронный, обычно уже тихо), TCTL.EN off,
+// ожидание стабильности RDH (последняя RX-запись завершена), сброс ICR и
+// только потом освобождение кадров колец. Если тишины за бюджет спинов нет,
+// кадры НЕ освобождаются (утечка честнее, чем DMA в чужой кадр) и stop
+// возвращает false.
+
+/// Работает ли драйвер (кольца выделены, устройство поднято).
+pub fn is_running() -> bool {
+    NIC.lock().is_some()
+}
+
+/// Останавливает устройство и освобождает кадры колец. `false` — драйвер
+/// не работал или DMA не затих за бюджет (кадры тогда намеренно утекают).
+pub fn stop() -> bool {
+    let mut guard = NIC.lock();
+    let Some(nic) = guard.take() else { return false };
+    let m = mmio(nic.base);
+    // 1. Маска IRQ: все источники, обработчик больше не нужен.
+    m.write32(IMC, 0xFFFF_FFFF);
+    IRQ_ON.store(false, Ordering::Release);
+    // 2. Приём выключен: новых RX-записей в буферы не будет.
+    m.write32(RCTL, m.read32(RCTL) & !RCTL_EN);
+    // 3. Тишина TX: голова догнала хвост (бюджет как у transmit).
+    let mut tx_quiet = false;
+    for _ in 0..1_000_000 {
+        if m.read32(TDH) == m.read32(TDT) {
+            tx_quiet = true;
+            break;
         }
-        None => (0, 0),
+        core::hint::spin_loop();
     }
+    // 4. Передача выключена.
+    m.write32(TCTL, m.read32(TCTL) & !TCTL_EN);
+    // 5. RDH стабилен: контроллер завершил последнюю RX-запись.
+    let mut rdh_stable = false;
+    let mut prev = m.read32(RDH);
+    let mut stable_reads = 0u32;
+    for _ in 0..100_000 {
+        let cur = m.read32(RDH);
+        if cur == prev {
+            stable_reads += 1;
+            if stable_reads >= 64 {
+                rdh_stable = true;
+                break;
+            }
+        } else {
+            prev = cur;
+            stable_reads = 0;
+        }
+        core::hint::spin_loop();
+    }
+    // 6. Сброс причин прерываний и повторная маска (на всякий случай).
+    let _ = m.read32(ICR);
+    m.write32(IMC, 0xFFFF_FFFF);
+    let quiesced = tx_quiet && rdh_stable;
+    if quiesced {
+        // 7. DMA тиха — кадры колец можно освобождать.
+        free_rings(&nic.rings);
+    }
+    drop(guard);
+    if !quiesced {
+        crate::log_warn!(
+            "e1000: stop incomplete (tx_quiet {} rdh_stable {}), ring frames leaked intentionally",
+            tx_quiet,
+            rdh_stable
+        );
+    }
+    quiesced
+}
+
+/// Повторный старт после `stop`: тот же путь, что первичный init
+/// (сброс контроллера, новые кадры колец). IRQ размаскирует
+/// `resume_irq` после регистрации бэкенда.
+pub fn start() -> bool {
+    if is_running() {
+        return false;
+    }
+    init()
+}
+
+/// WP9.6.2: снова размаскировать IRQ после start, если маршрутизация
+/// (MSI/INTx) была настроена при загрузке. Вызывать после регистрации
+/// бэкенда, чтобы обработчик сразу мог подтвердить ICR.
+pub fn resume_irq() {
+    if !IRQ_CONFIGURED.load(Ordering::Acquire) || !is_running() {
+        return;
+    }
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let m = mmio(base);
+    m.write32(IMC, 0xFFFF_FFFF);
+    let _ = m.read32(ICR);
+    m.write32(RDTR, RDTR_DELAY);
+    m.write32(IMS, ICR_RXT0 | ICR_RXDMT0 | ICR_RXO | ICR_LSC | ICR_TXDW);
+    IRQ_ON.store(true, Ordering::Release);
 }

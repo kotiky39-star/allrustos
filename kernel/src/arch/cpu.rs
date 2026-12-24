@@ -280,6 +280,15 @@ pub fn disable_interrupts() {
     unsafe { asm!("cli", options(nomem, nostack)) };
 }
 
+/// Ограниченная пауза между опросами виртуальных часов. Не измеряет время:
+/// срок ожидания по-прежнему проверяется по HPET и PM после паузы.
+#[cfg(feature = "wp87-exact")]
+pub(crate) fn watchdog_pause() {
+    for _ in 0..2048 {
+        core::hint::spin_loop();
+    }
+}
+
 /// Запрещает прерывания и возвращает их прежнее состояние.
 pub fn irq_save() -> bool {
     let enabled = interrupts_enabled();
@@ -302,9 +311,22 @@ pub fn hlt() {
 
 /// Атомарно разрешает прерывания и останавливается (без гонки «sti; hlt»).
 pub fn enable_and_hlt() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() {
+        // После постановки задач в очередь schedule() может вернуться на старый стек idle.
+        // Снова проверяем очередь при IF=0. Более поздний IPI уже ожидает к моменту HLT.
+        disable_interrupts();
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        if !crate::scheduler::may_halt() {
+            enable_interrupts();
+            return;
+        }
+    }
+    #[cfg(feature="wp87-witness")]
+    if crate::time::audit::idle_wait(){return;}
     // SAFETY: sti откладывает приём прерываний на одну инструкцию, поэтому
     // прерывание не может «проскочить» между sti и hlt.
-    unsafe { asm!("sti", "hlt", options(nomem, nostack)) };
+    unsafe { asm!("sti", "hlt", options(nostack)) };
 }
 
 /// Навсегда останавливает процессор.

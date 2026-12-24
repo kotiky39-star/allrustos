@@ -158,3 +158,146 @@ fn sysv_hash_matches_linker_table() {
         assert!(found.iter().any(|n| n == expected), "{} missing", expected);
     }
 }
+
+#[test]
+fn gnu_hash_vectors() {
+    // djb2: h=5381, h=h*33+c (значения посчитаны вручную по спецификации).
+    assert_eq!(gnu_hash(b""), 5381);
+    assert_eq!(gnu_hash(b"a"), 177_670);
+    assert_eq!(gnu_hash(b"abc"), 193_485_963);
+}
+
+/// WP11.1.2: `gnu_hash` и разбор `.gnu.hash` проверяются независимой
+/// реализацией — таблицей, которую построил `rust-lld` в
+/// `build/so/libgnu.so` (`--hash-style=gnu`, DT_HASH в файле нет):
+/// число символов выводится из максимальной корзины, каждый определённый
+/// символ находится bloom+bucket/chain поиском, хэш цепочки совпадает
+/// с именем.
+#[test]
+fn gnu_hash_matches_linker_table() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../build/so/libgnu.so");
+    let data = std::fs::read(path).expect("build/so/libgnu.so (make unit builds it first)");
+    let elf = ElfFile::parse_shared(&data).expect("valid ET_DYN");
+    let dynamic = elf.dynamic_segment().expect("PT_DYNAMIC");
+    let mut tags = std::collections::BTreeMap::new();
+    for i in 0..(dynamic.p_filesz as usize / size_of::<Elf64Dyn>()) {
+        let d: Elf64Dyn = read_pod(&data, dynamic.p_offset as usize + i * size_of::<Elf64Dyn>()).expect("dyn");
+        if d.d_tag == DT_NULL {
+            break;
+        }
+        tags.insert(d.d_tag, d.d_val);
+    }
+    assert!(!tags.contains_key(&DT_HASH), "libgnu.so обязана быть gnu-only");
+    let gnu = file_offset(&elf, tags[&DT_GNU_HASH]);
+    let symtab = file_offset(&elf, tags[&DT_SYMTAB]);
+    let strtab = file_offset(&elf, tags[&DT_STRTAB]);
+    let word = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().expect("u32"));
+    let (nbuckets, symoffset, bloom_size, bloom_shift) =
+        (word(gnu), word(gnu + 4), word(gnu + 8), word(gnu + 12));
+    assert!(nbuckets > 0 && bloom_shift < 64);
+    let bloom = gnu + 16;
+    let buckets = bloom + bloom_size as usize * 8;
+    let chain = buckets + nbuckets as usize * 4;
+    // Число символов — как в загрузчике: максимальная корзина + её цепочка.
+    let max_bucket = (0..nbuckets).map(|i| word(buckets + i as usize * 4)).max().expect("buckets");
+    assert!(max_bucket >= symoffset && symoffset >= 1);
+    let mut count = max_bucket;
+    loop {
+        let entry = word(chain + (count - symoffset) as usize * 4);
+        count += 1;
+        if entry & 1 != 0 {
+            break;
+        }
+    }
+    let name_of = |idx: u32| {
+        let sym: Elf64Sym = read_pod(&data, symtab + idx as usize * size_of::<Elf64Sym>()).expect("sym");
+        let name_at = strtab + sym.st_name as usize;
+        let len = data[name_at..].iter().position(|&b| b == 0).expect("NUL");
+        (sym, &data[name_at..name_at + len])
+    };
+    // Хэш каждой записи цепочки совпадает с именем символа.
+    for idx in symoffset..count {
+        let (_sym, name) = name_of(idx);
+        let entry = word(chain + (idx - symoffset) as usize * 4);
+        assert_eq!(entry & !1, gnu_hash(name) & !1, "chain hash for {:?}", core::str::from_utf8(name));
+    }
+    // Поиск каждого определённого символа: bloom, корзина, цепочка.
+    let mut found = Vec::new();
+    for idx in 1..count {
+        let (sym, name) = name_of(idx);
+        if !sym.is_defined() {
+            continue;
+        }
+        let h = gnu_hash(name);
+        if bloom_size > 0 {
+            let at = bloom + ((h / 64) % bloom_size) as usize * 8;
+            let word64 = u64::from_le_bytes(data[at..at + 8].try_into().expect("u64"));
+            assert!(word64 >> (h % 64) & 1 != 0, "bloom bit1 for {:?}", core::str::from_utf8(name));
+            assert!(
+                word64 >> ((h >> bloom_shift) % 64) & 1 != 0,
+                "bloom bit2 for {:?}",
+                core::str::from_utf8(name)
+            );
+        }
+        let mut cur = word(buckets + (h % nbuckets) as usize * 4);
+        assert!(cur >= symoffset && cur < count, "bucket for {:?}", core::str::from_utf8(name));
+        loop {
+            let entry = word(chain + (cur - symoffset) as usize * 4);
+            if entry & !1 == h & !1 && name_of(cur).1 == name {
+                break;
+            }
+            assert!(entry & 1 == 0 && cur + 1 < count, "symbol {:?} not in GNU chain", core::str::from_utf8(name));
+            cur += 1;
+        }
+        assert_eq!(cur, idx, "symbol {:?} resolved to wrong index", core::str::from_utf8(name));
+        found.push(std::string::String::from_utf8_lossy(name).into_owned());
+    }
+    for expected in ["gnu_answer", "gnu_add", "gnu_mul", "gnu_inc", "GNU_COUNTER"] {
+        assert!(found.iter().any(|n| n == expected), "{} missing", expected);
+    }
+}
+
+/// WP11.2.1: PIE-проверка ET_DYN — entry в исполняемом PT_LOAD; `.so`
+/// (entry 0) и entry в данных отклоняются. WP11.2.2: PT_INTERP здесь не
+/// отклоняется (путь проверяет загрузчик), а читается `interp_path`.
+#[test]
+fn pie_entry_validation() {
+    let data_off = (EHDR + PHDR) as u64;
+    let mut text = load(data_off, 0, 0x10, 0x1000);
+    text.p_flags = PF_R | PF_X;
+    let mut h = header(ET_DYN, 1);
+    h.e_entry = 0x100;
+    let data = image(h, &[text], 0x10);
+    let elf = ElfFile::parse_shared(&data).expect("valid ET_DYN PIE");
+    assert_eq!(elf.pie_entry(), Ok(0x100));
+    // ET_EXEC тем же путём не принимается.
+    let exec = image(header(ET_EXEC, 1), &[text], 0x10);
+    assert_eq!(ElfFile::parse(&exec).expect("ET_EXEC").pie_entry(), Err(ElfError::BadSegment));
+    // .so: entry 0.
+    h.e_entry = 0;
+    let so = image(h, &[text], 0x10);
+    assert_eq!(ElfFile::parse_shared(&so).expect(".so").pie_entry(), Err(ElfError::BadSegment));
+    // Entry вне исполняемого сегмента.
+    h.e_entry = 0x2000;
+    let bad = image(h, &[text], 0x10);
+    assert_eq!(ElfFile::parse_shared(&bad).expect("ET_DYN").pie_entry(), Err(ElfError::BadSegment));
+    // PT_INTERP (WP11.2.2): pie_entry не отклоняет, путь отдаёт interp_path.
+    h.e_entry = 0x100;
+    h.e_phnum = 2;
+    let interp_off = (EHDR + 2 * PHDR) as u64;
+    let mut interp = load(interp_off, 0x2000, 0x10, 0x10);
+    interp.p_type = PT_INTERP;
+    let mut dyn_prog = image(h, &[text, interp], 0x10);
+    dyn_prog[interp_off as usize..interp_off as usize + 14].copy_from_slice(b"/lib/ld-qah.so");
+    let elf = ElfFile::parse_shared(&dyn_prog).expect("ET_DYN+interp");
+    assert_eq!(elf.pie_entry(), Ok(0x100));
+    assert_eq!(elf.interp_path(), Ok(Some("/lib/ld-qah.so")));
+    // Без PT_INTERP — None; без NUL в сегменте — битый файл, не игнор.
+    let plain = image(header(ET_DYN, 1), &[text], 0x10);
+    assert_eq!(ElfFile::parse_shared(&plain).expect("PIE").interp_path(), Ok(None));
+    dyn_prog[interp_off as usize..interp_off as usize + 0x10].copy_from_slice(b"/lib/ld-qah.soXX");
+    assert_eq!(
+        ElfFile::parse_shared(&dyn_prog).expect("ET_DYN+interp").interp_path(),
+        Err(ElfError::BadSegment)
+    );
+}

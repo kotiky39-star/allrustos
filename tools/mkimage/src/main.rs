@@ -34,7 +34,14 @@ impl BlockDevice for ImageFile {
     }
 
     fn timestamp(&self) -> FatTimestamp {
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        // WP16.1: SOURCE_DATE_EPOCH (Makefile задаёт фиксированный) делает
+        // FAT-метки детерминированными; без него — прежнее текущее время.
+        let secs = std::env::var("SOURCE_DATE_EPOCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| {
+                SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+            });
         let (y, m, d) = civil_from_days((secs / 86_400) as i64);
         let rem = secs % 86_400;
         FatTimestamp::new(y as u16, m as u8, d as u8, (rem / 3600) as u8, (rem % 3600 / 60) as u8, (rem % 60) as u8)

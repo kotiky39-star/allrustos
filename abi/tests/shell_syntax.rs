@@ -96,5 +96,15 @@ fn distinct_merged_syscall_slots() {
     assert_eq!(abi::sys::SYS_RECV, 57);
     assert_eq!(abi::sys::SYS_ALARM, 58);
     assert_eq!(abi::sys::SYS_GETENV, 59);
-    assert_eq!(abi::sys::SYSCALL_COUNT, 60);
+    assert_eq!(abi::sys::SYS_CREATE_NEW_FILE, 60);
+    assert_eq!(abi::sys::SYS_WAITPID, 61);
+    assert_eq!(abi::sys::SYS_SO_NEXT_INIT, 62);
+    assert_eq!(abi::sys::SYS_UNLOAD_SO, 63);
+    assert_eq!(abi::sys::SYS_SO_NEXT_FINI, 64);
+    assert_eq!(abi::sys::SYS_SO_FINISH_UNLOAD, 65);
+    assert_eq!(abi::sys::SYS_GETUID, 66);
+    assert_eq!(abi::sys::SYS_GETGID, 67);
+    assert_eq!(abi::sys::SYS_SETUID, 68);
+    assert_eq!(abi::sys::SYS_SETGID, 69);
+    assert_eq!(abi::sys::SYSCALL_COUNT, 70);
 }

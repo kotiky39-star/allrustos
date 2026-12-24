@@ -13,6 +13,17 @@ pub enum Error {
     InvalidUtf8,
 }
 
+impl Error {
+    /// Положительный errno для Os, иначе None. Для сообщений вида
+    /// `error_text(-code)` и сравнения с константами errno.
+    pub fn raw_code(&self) -> Option<i64> {
+        match *self {
+            Self::Os(code) => Some(code),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
@@ -25,7 +36,7 @@ impl fmt::Display for Error {
     }
 }
 
-pub(crate) fn decode(raw: i64) -> Result<u64> {
+pub fn decode(raw: i64) -> Result<u64> {
     if raw < 0 {
         Err(Error::Os(raw.checked_neg().ok_or(Error::InvalidResult)?))
     } else {
@@ -33,7 +44,7 @@ pub(crate) fn decode(raw: i64) -> Result<u64> {
     }
 }
 
-fn count(raw: i64, capacity: usize) -> Result<usize> {
+pub(crate) fn count(raw: i64, capacity: usize) -> Result<usize> {
     let n = usize::try_from(decode(raw)?).map_err(|_| Error::InvalidResult)?;
     if n > capacity {
         return Err(Error::InvalidResult);
@@ -41,7 +52,7 @@ fn count(raw: i64, capacity: usize) -> Result<usize> {
     Ok(n)
 }
 
-fn write_all(mut bytes: &[u8], mut write: impl FnMut(&[u8]) -> i64) -> Result<()> {
+pub(crate) fn write_all_with(mut bytes: &[u8], mut write: impl FnMut(&[u8]) -> i64) -> Result<()> {
     while !bytes.is_empty() {
         let n = count(write(bytes), bytes.len())?;
         if n == 0 {
@@ -84,7 +95,7 @@ pub fn read_fd(fd: u64, buf: &mut [u8]) -> Result<usize> {
 /// Полная запись с учётом коротких операций. Ошибки не повторяются скрыто:
 /// часть данных могла быть записана до ошибки.
 pub fn write_all_fd(fd: u64, data: &[u8]) -> Result<()> {
-    write_all(data, |part| crate::write(fd, part))
+    write_all_with(data, |part| crate::write(fd, part))
 }
 
 /// Читает одну порцию UTF-8. Как для read_fd, пустой результат может быть EOF.
@@ -112,6 +123,12 @@ pub struct File(Option<u64>);
 impl File {
     pub fn open(path: &str, flags: u64) -> Result<Self> {
         decode(crate::open(path, flags)).map(|fd| Self(Some(fd)))
+    }
+
+    /// Сырой дескриптор для ABI, которому нужен именно fd (mmap файла).
+    /// Владение остаётся у File.
+    pub fn as_raw_fd(&self) -> u64 {
+        self.fd()
     }
 
     fn fd(&self) -> u64 {
@@ -163,7 +180,7 @@ mod tests {
     fn short_writes_only_send_remaining_bytes() {
         let mut next = [(&b"abcd"[..], 1), (&b"bcd"[..], 2), (&b"d"[..], 1)].into_iter();
         assert_eq!(
-            write_all(b"abcd", |bytes| {
+            write_all_with(b"abcd", |bytes| {
                 let (expected, result) = next.next().unwrap();
                 assert_eq!(bytes, expected);
                 result
@@ -177,17 +194,17 @@ mod tests {
     fn failed_write_is_not_retried_and_zero_or_invalid_is_rejected() {
         let mut calls = 0;
         assert_eq!(
-            write_all(b"abc", |_| {
+            write_all_with(b"abc", |_| {
                 calls += 1;
                 if calls == 1 { 1 } else { -errno::EINTR }
             }),
             Err(Error::Os(errno::EINTR))
         );
         assert_eq!(calls, 2);
-        assert_eq!(write_all(b"a", |_| 0), Err(Error::WriteZero));
-        assert_eq!(write_all(b"a", |_| 2), Err(Error::InvalidResult));
-        assert_eq!(write_all(b"a", |_| i64::MIN), Err(Error::InvalidResult));
-        assert_eq!(write_all(b"", |_| unreachable!()), Ok(()));
+        assert_eq!(write_all_with(b"a", |_| 0), Err(Error::WriteZero));
+        assert_eq!(write_all_with(b"a", |_| 2), Err(Error::InvalidResult));
+        assert_eq!(write_all_with(b"a", |_| i64::MIN), Err(Error::InvalidResult));
+        assert_eq!(write_all_with(b"", |_| unreachable!()), Ok(()));
     }
 
     #[test]

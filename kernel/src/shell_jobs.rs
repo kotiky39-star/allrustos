@@ -1,6 +1,9 @@
-//! WP11.3 first slice: shell-local IDs for directly launched background jobs.
+//! WP11.3: shell-local IDs for shell jobs: background launches and
+//! foreground programs stopped via Ctrl-Z (WP11.3.3).
 //! The shell's own wait path supplies exits; never look up a retained PID in
-//! the global task table after reaping. No process groups or stopped state.
+//! the global task table after reaping. No process groups; stopped state
+//! lives in the scheduler (WP11.3.1), `jobs` displays it for live PIDs, and
+//! WP11.3.2 `fg`/`bg` resolve `%n`/current job through this table.
 use alloc::{string::String, vec::Vec};
 
 const MAX_JOBS: usize = 32;
@@ -52,7 +55,12 @@ impl Jobs {
     }
 
     /// Commit only after reserve_start and a successful spawn on the shell task.
-    pub fn started(&mut self, pid: u32, name: String) {
+    /// WP11.3.3: returns the job ID so a stopped foreground program can be
+    /// announced as `[%n] name stopped`. The reservation must still hold at
+    /// commit time; the shell task is the only mutator and it blocks in
+    /// waitpid between reserve and a Ctrl-Z stop, so the table cannot fill
+    /// up in between.
+    pub fn started(&mut self, pid: u32, name: String) -> u64 {
         assert!(self.can_start());
         assert!(self.records.len() == MAX_JOBS || self.records.len() < self.records.capacity());
         // The real scheduler does not recycle a PID while a task with that
@@ -66,12 +74,25 @@ impl Jobs {
             self.records.remove(oldest);
         }
         self.records.push(Job { id, pid, name, state: State::Running });
+        id
     }
 
     pub fn reaped(&mut self, pid: u32, code: i32) {
         if let Some(job) = self.records.iter_mut().find(|job| job.pid == pid && job.state == State::Running) {
             job.state = State::Done(code);
         }
+    }
+
+    /// WP11.3.2: задание по номеру `%n` (включая завершённые — вызывающий
+    /// отличает «нет такого» от «уже завершилось»).
+    pub fn by_id(&self, id: u64) -> Option<&Job> {
+        self.records.iter().find(|job| job.id == id)
+    }
+
+    /// WP11.3.2: текущее задание для fg/bg без аргумента — последнее
+    /// запущенное ещё не завершённое.
+    pub fn current(&self) -> Option<&Job> {
+        self.records.iter().rev().find(|job| job.state == State::Running)
     }
 
     pub fn rows(&self) -> &[Job] {
@@ -138,6 +159,32 @@ mod tests {
         }
         assert_eq!(j.rows().len(),MAX_JOBS);
         assert_eq!(j.rows()[0].id,4096-MAX_JOBS as u64+1);
+    }
+    #[test]
+    fn current_is_last_running_and_by_id_keeps_done() {
+        let mut j=Jobs::new();
+        assert!(j.current().is_none());
+        start(&mut j, 3, "a"); start(&mut j, 4, "b"); start(&mut j, 5, "c");
+        assert_eq!(j.current().unwrap().id,3);
+        j.reaped(5,7);
+        assert_eq!(j.current().unwrap().id,2);
+        assert_eq!(j.by_id(3).unwrap().state,State::Done(7));
+        assert!(j.by_id(99).is_none());
+        j.reaped(3,0); j.reaped(4,0);
+        assert!(j.current().is_none());
+    }
+    #[test]
+    fn stopped_foreground_registers_as_current_job_with_returned_id() {
+        // WP11.3.3: Ctrl-Z job is committed only at stop time, after the
+        // reservation made before the foreground spawn; it becomes the
+        // current job for bare fg/bg.
+        let mut j=Jobs::new();
+        start(&mut j, 3, "bg");
+        j.reserve_start().unwrap();
+        let id=j.started(9, "fg".into());
+        assert_eq!(id,2);
+        assert_eq!(j.current().unwrap().id,2);
+        assert_eq!(j.by_id(2).unwrap().pid,9);
     }
     #[test]
     fn overflow_cannot_reuse_ids() {

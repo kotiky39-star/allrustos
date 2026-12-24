@@ -123,6 +123,26 @@ fn file_sectors_match_contents() {
 }
 
 #[test]
+fn preallocate_reserves_clusters_without_writing_data() {
+    // WP9.8a: резерв crash dump — размер и кластеры есть, данные пишет ядро само по LBA.
+    let mut fs = volume(32, 64, "prealloc");
+    let mut entry = fs.open_or_create("/crash.dmp", true).expect("create");
+    fs.preallocate(&mut entry, 1024 * 1024).expect("preallocate");
+    let entry = fs.lookup("/crash.dmp").expect("lookup");
+    assert_eq!(entry.size, 1024 * 1024);
+    let lbas = fs.file_sectors(&entry).expect("sectors");
+    assert_eq!(lbas.len(), 1024 * 1024 / SECTOR_SIZE);
+    // Прямая запись по LBA + инвалидация кэша видна через обычное чтение.
+    let mut sector = [0u8; SECTOR_SIZE];
+    sector[..4].copy_from_slice(b"QAH!");
+    fs.device().write_sector(lbas[0], &sector).expect("raw write");
+    fs.invalidate_data_range(lbas[0], 1);
+    let mut head = [0u8; 4];
+    assert_eq!(fs.read_file(&entry, 0, &mut head).expect("read"), 4);
+    assert_eq!(&head, b"QAH!");
+}
+
+#[test]
 fn data_cache_hits_on_reread() {
     let mut fs = volume(32, 64, "cache");
     let data = pattern(2000, 7);
@@ -573,3 +593,8 @@ mod volume_inventory_host {
         assert_refused(bad, Some(DISK), Layout::RootMismatch);
     }
 }
+
+mod durable_close;
+
+#[path = "tests/create_only.rs"]
+mod create_only;

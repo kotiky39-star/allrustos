@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use userland::{Args, entry, eprintln, println};
 
 entry!(main);
@@ -30,29 +32,23 @@ fn main(args: Args) -> i32 {
         }
         "--wp113-check" => {
             if !value() { return 2; }
-            let child = userland::spawn("/bin/getenv.elf", "--wp113-child");
-            if child <= 0 || !userland::wait(child).is_ok_and(|(_, code)| code == 0) { return 2; }
+            if !userland::process::spawn_wait("/bin/getenv.elf", "--wp113-child")
+                .is_ok_and(|(_, status)| status.success()) { return 2; }
             let fork = userland::fork();
             if fork == 0 {
                 if value() { let _ = userland::exec("/bin/getenv.elf", "--wp113-exec"); }
                 return 2;
             }
-            if fork <= 0 || !userland::wait(fork).is_ok_and(|(_, code)| code == 0) { return 2; }
+            if fork <= 0 || !userland::process::wait_status(fork).is_ok_and(|(_, status)| status.success()) { return 2; }
             println!("WP113 ENV: INHERITED");
             0
         }
-        name => {
-            let mut out = [0; 1024];
-            let n = userland::getenv(name, &mut out);
-            if n < 0 {
-                if n == -userland::errno::ENOENT { eprintln!("getenv: {} is not set", name); return 1; }
-                eprintln!("getenv: {}", userland::error_text(n));
-                return 2;
-            }
-            match core::str::from_utf8(&out[..n as usize]) {
-                Ok(value) => { println!("{}", value); 0 }
-                Err(_) => 2,
-            }
+        name => match userland::env::var(name) {
+            Ok(Some(value)) => { println!("{}", value); 0 }
+            Ok(None) => { eprintln!("getenv: {} is not set", name); 1 }
+            // Не-UTF-8 раньше молча давал код 2 — вывод не меняем.
+            Err(userland::io::Error::InvalidUtf8) => 2,
+            Err(error) => { eprintln!("getenv: {}", error); 2 }
         }
     }
 }

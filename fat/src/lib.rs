@@ -17,6 +17,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod durable_close;
+pub use durable_close::{DurableCloseError, DurableCloseFailure};
+
 /// Размер сектора (поддерживаются только 512-байтовые секторы).
 pub const SECTOR_SIZE: usize = 512;
 /// WP6.2: предел одного запроса чтения подряд идущих секторов (128 КиБ).
@@ -98,6 +101,10 @@ impl FatError {
 /// Результат операций драйвера.
 pub type Result<T> = core::result::Result<T, FatError>;
 
+mod create_new;
+pub use create_new::{CREATE_NEW_FILE_MAX_BYTES, CREATE_NEW_FILE_MAX_PATH_BYTES, CreateNewFileError};
+use create_new::EntryPublication;
+
 pub mod volume_inventory;
 
 /// Блочное устройство с 512-байтовыми секторами.
@@ -113,6 +120,16 @@ pub trait BlockDevice {
         for (i, chunk) in buf.chunks_exact_mut(SECTOR_SIZE).enumerate() {
             let sector: &mut [u8; SECTOR_SIZE] = chunk.try_into().map_err(|_| FatError::Io)?;
             self.read_sector(lba + i as u64, sector)?;
+        }
+        Ok(())
+    }
+    /// WP9.8a: пишет подряд `buf.len() / SECTOR_SIZE` секторов с `lba`
+    /// (длина кратна сектору). По умолчанию — по одному сектору; AHCI
+    /// переопределяет многосекторной командой (потоковый дамп RAM).
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        for (i, chunk) in buf.chunks_exact(SECTOR_SIZE).enumerate() {
+            let sector: &[u8; SECTOR_SIZE] = chunk.try_into().map_err(|_| FatError::Io)?;
+            self.write_sector(lba + i as u64, sector)?;
         }
         Ok(())
     }
@@ -234,6 +251,18 @@ impl DirEntry {
     pub fn short_name_string(&self) -> String {
         short_name_to_string(&self.short_name, 0)
     }
+
+    fn matches_name(&self, name: &str) -> bool {
+        self.name.eq_ignore_ascii_case(name) || self.short_name_string().eq_ignore_ascii_case(name)
+    }
+}
+
+/// Уже проверенное имя для записи в конкретный каталог.
+struct PlannedEntryName {
+    name: String,
+    short: [u8; 11],
+    nt_flags: u8,
+    lfn_entries: Vec<[u8; DIR_ENTRY_SIZE]>,
 }
 
 /// Где хранится содержимое каталога.
@@ -477,6 +506,34 @@ fn short_basis(name: &str) -> ([u8; 8], usize, [u8; 3]) {
         elen += 1;
     }
     (b, blen, e)
+}
+
+/// Подбирает классическое короткое имя `BASIS~N.EXT` по политике вызывающего.
+fn choose_short_name(name: &str, mut available: impl FnMut(&[u8; 11]) -> bool) -> Option<[u8; 11]> {
+    let (base, blen, ext) = short_basis(name);
+    for n in 1u32..1_000_000 {
+        let mut digits = [0u8; 7];
+        let mut len = 0;
+        let mut v = n;
+        while v > 0 {
+            digits[len] = b'0' + (v % 10) as u8;
+            v /= 10;
+            len += 1;
+        }
+        let tail = len + 1;
+        let keep = blen.min(8 - tail);
+        let mut raw = [b' '; 11];
+        raw[..keep].copy_from_slice(&base[..keep]);
+        raw[keep] = b'~';
+        for i in 0..len {
+            raw[keep + 1 + i] = digits[len - 1 - i];
+        }
+        raw[8..11].copy_from_slice(&ext);
+        if available(&raw) {
+            return Some(raw);
+        }
+    }
+    None
 }
 
 /// Строит LFN-записи (в порядке расположения на диске: последняя часть первой).
@@ -917,6 +974,19 @@ impl<D: BlockDevice> FatFs<D> {
 
     /// Сбрасывает отложенные записи секторов из диапазона [lba, lba+sectors):
     /// прямая многосекторная запись/чтение мимо кэша должна видеть свежие данные.
+    /// WP9.8a: выбрасывает кэш данных диапазона без сброса: секторы были
+    /// переписаны напрямую мимо ФС (резерв дампа), кэшированные копии —
+    /// от прежних владельцев кластеров и не должны всплыть поверх.
+    pub fn invalidate_data_range(&mut self, lba: u64, sectors: usize) {
+        let end = lba + sectors as u64;
+        for entry in self.cache.iter_mut() {
+            if entry.valid && entry.lba >= lba && entry.lba < end {
+                entry.valid = false;
+                entry.dirty = false;
+            }
+        }
+    }
+
     fn flush_range(&mut self, lba: u64, sectors: usize) -> Result<()> {
         let end = lba + sectors as u64;
         for entry in self.cache.iter_mut() {
@@ -1013,6 +1083,42 @@ impl<D: BlockDevice> FatFs<D> {
                 }
             }
             self.write_meta(lba, &data)?;
+        }
+        Ok(())
+    }
+
+    /// WP9.8a: пишет много элементов FAT, группируя по секторам таблицы:
+    /// сектор читается и пишется один раз на копию, а не на элемент
+    /// (цепочка резерва дампа — 65536 кластеров).
+    fn write_fat_batch(&mut self, entries: &[(u32, u32)]) -> Result<()> {
+        let mut sorted: Vec<(u32, u32)> = entries.to_vec();
+        sorted.sort_by_key(|(cluster, _)| *cluster);
+        let mut at = 0;
+        while at < sorted.len() {
+            let (sector, _) = self.fat_location(sorted[at].0);
+            let mut end = at;
+            while end < sorted.len() && self.fat_location(sorted[end].0).0 == sector {
+                end += 1;
+            }
+            for copy in 0..self.num_fats {
+                let lba = self.part_start
+                    + u64::from(self.reserved_sectors)
+                    + u64::from(copy) * u64::from(self.fat_size)
+                    + sector;
+                let mut data = self.read_meta(lba)?;
+                for (cluster, value) in &sorted[at..end] {
+                    let (_, offset) = self.fat_location(*cluster);
+                    match self.fat_type {
+                        FatType::Fat16 => put16(&mut data, offset, *value as u16),
+                        FatType::Fat32 => {
+                            let old = le32(&data, offset);
+                            put32(&mut data, offset, (old & 0xF000_0000) | (value & 0x0FFF_FFFF));
+                        }
+                    }
+                }
+                self.write_meta(lba, &data)?;
+            }
+            at = end;
         }
         Ok(())
     }
@@ -1117,12 +1223,15 @@ impl<D: BlockDevice> FatFs<D> {
         if !self.fsinfo_dirty {
             return Ok(());
         }
+        if let Some(lba) = self.fsinfo_lba {
+            let mut info = self.read_meta(lba)?;
+            put32(&mut info, 488, self.free_count.unwrap_or(0xFFFF_FFFF));
+            put32(&mut info, 492, self.next_free);
+            self.write_meta(lba, &info)?;
+        }
+        // Keep a pending FSInfo update available for a later explicit sync.
         self.fsinfo_dirty = false;
-        let Some(lba) = self.fsinfo_lba else { return Ok(()) };
-        let mut info = self.read_meta(lba)?;
-        put32(&mut info, 488, self.free_count.unwrap_or(0xFFFF_FFFF));
-        put32(&mut info, 492, self.next_free);
-        self.write_meta(lba, &info)
+        Ok(())
     }
 
     /// Количество свободных кластеров (при необходимости — полным сканированием FAT).
@@ -1316,7 +1425,7 @@ impl<D: BlockDevice> FatFs<D> {
             let entries = self.read_dir(&current)?;
             let found = entries
                 .into_iter()
-                .find(|e| e.name.eq_ignore_ascii_case(comp) || e.short_name_string().eq_ignore_ascii_case(comp))
+                .find(|e| e.matches_name(comp))
                 .ok_or(FatError::NotFound)?;
             stack.push(found);
         }
@@ -1361,21 +1470,32 @@ impl<D: BlockDevice> FatFs<D> {
     }
 
     /// Ищет `count` подряд идущих свободных слотов, при необходимости расширяя каталог.
-    fn find_free_slots(&mut self, loc: DirLoc, count: usize) -> Result<Vec<EntryPos>> {
+    fn find_free_slots(&mut self, loc: DirLoc, count: usize, reject_orphan_lfn: bool) -> Result<Vec<EntryPos>> {
         let mut run: Vec<EntryPos> = Vec::new();
+        let mut previous_is_lfn = false;
         for lba in self.dir_sectors(loc)? {
             let data = self.read_meta(lba)?;
             for slot in 0..ENTRIES_PER_SECTOR {
                 let off = slot * DIR_ENTRY_SIZE;
                 if data[off] == 0x00 || data[off] == DELETED {
+                    // Незавершённый LFN после ошибки прежней записи может
+                    // привязаться к новой короткой записи по совпадению checksum.
+                    if reject_orphan_lfn && run.is_empty() && previous_is_lfn {
+                        return Err(FatError::Corrupted);
+                    }
+                    previous_is_lfn = false;
                     run.push(EntryPos { lba, offset: off as u16 });
                     if run.len() == count {
                         return Ok(run);
                     }
                 } else {
+                    previous_is_lfn = reject_orphan_lfn && data[off + 11] & ATTR_LONG_NAME_MASK == ATTR_LONG_NAME;
                     run.clear();
                 }
             }
+        }
+        if reject_orphan_lfn && run.is_empty() && previous_is_lfn {
+            return Err(FatError::Corrupted);
         }
         let DirLoc::Chain(start) = loc else { return Err(FatError::DirectoryFull) };
         let mut last = *self.chain(start)?.last().ok_or(FatError::Corrupted)?;
@@ -1396,39 +1516,23 @@ impl<D: BlockDevice> FatFs<D> {
     }
 
     fn write_raw_entry(&mut self, pos: EntryPos, raw: &[u8; DIR_ENTRY_SIZE]) -> Result<()> {
+        self.write_raw_entry_with_submit(pos, raw, || {})
+    }
+
+    fn write_raw_entry_with_submit(
+        &mut self, pos: EntryPos, raw: &[u8; DIR_ENTRY_SIZE], before_submit: impl FnOnce(),
+    ) -> Result<()> {
         let mut data = self.read_meta(pos.lba)?;
         let off = pos.offset as usize;
         data[off..off + DIR_ENTRY_SIZE].copy_from_slice(raw);
+        before_submit();
         self.write_meta(pos.lba, &data)
     }
 
     /// Генерирует уникальное короткое имя `BASIS~N.EXT` для длинного имени.
     fn generate_short_name(&mut self, loc: DirLoc, name: &str) -> Result<[u8; 11]> {
         let existing: Vec<[u8; 11]> = self.read_dir_loc(loc)?.iter().map(|e| e.short_name).collect();
-        let (base, blen, ext) = short_basis(name);
-        for n in 1u32..1_000_000 {
-            let mut digits = [0u8; 7];
-            let mut len = 0;
-            let mut v = n;
-            while v > 0 {
-                digits[len] = b'0' + (v % 10) as u8;
-                v /= 10;
-                len += 1;
-            }
-            let tail = len + 1;
-            let keep = blen.min(8 - tail);
-            let mut raw = [b' '; 11];
-            raw[..keep].copy_from_slice(&base[..keep]);
-            raw[keep] = b'~';
-            for i in 0..len {
-                raw[keep + 1 + i] = digits[len - 1 - i];
-            }
-            raw[8..11].copy_from_slice(&ext);
-            if !existing.contains(&raw) {
-                return Ok(raw);
-            }
-        }
-        Err(FatError::AlreadyExists)
+        choose_short_name(name, |raw| !existing.contains(raw)).ok_or(FatError::AlreadyExists)
     }
 
     /// Создаёт пустой файл или каталог по абсолютному пути.
@@ -1441,10 +1545,7 @@ impl<D: BlockDevice> FatFs<D> {
         }
         let loc = self.dir_loc_of_cluster(if parent.is_root() { 0 } else { parent.first_cluster });
         let siblings = self.read_dir_loc(loc)?;
-        if siblings
-            .iter()
-            .any(|e| e.name.eq_ignore_ascii_case(&name) || e.short_name_string().eq_ignore_ascii_case(&name))
-        {
+        if siblings.iter().any(|e| e.matches_name(&name)) {
             return Err(FatError::AlreadyExists);
         }
 
@@ -1457,9 +1558,25 @@ impl<D: BlockDevice> FatFs<D> {
             }
         };
 
+        let planned = PlannedEntryName { name, short, nt_flags, lfn_entries };
+        self.insert_new_entry(
+            &parent, loc, planned, directory, false, &mut EntryPublication::NotSubmitted,
+        )
+    }
+
+    fn insert_new_entry(
+        &mut self,
+        parent: &DirEntry,
+        loc: DirLoc,
+        planned: PlannedEntryName,
+        directory: bool,
+        reject_orphan_lfn: bool,
+        publication: &mut EntryPublication,
+    ) -> Result<DirEntry> {
+        let PlannedEntryName { name, short, nt_flags, lfn_entries } = planned;
         let now = self.dev.timestamp();
         let first_cluster = if directory { self.alloc_cluster(None, true)? } else { 0 };
-        let slots = self.find_free_slots(loc, lfn_entries.len() + 1)?;
+        let slots = self.find_free_slots(loc, lfn_entries.len() + 1, reject_orphan_lfn && lfn_entries.is_empty())?;
         for (pos, raw) in slots.iter().zip(lfn_entries.iter()) {
             self.write_raw_entry(*pos, raw)?;
         }
@@ -1479,7 +1596,8 @@ impl<D: BlockDevice> FatFs<D> {
         put16(&mut raw, 26, first_cluster as u16);
         put32(&mut raw, 28, 0);
         let short_pos = *slots.last().ok_or(FatError::Corrupted)?;
-        self.write_raw_entry(short_pos, &raw)?;
+        self.write_raw_entry_with_submit(short_pos, &raw, || *publication = EntryPublication::Submitted)?;
+        *publication = EntryPublication::Acknowledged;
 
         if directory {
             let parent_cluster = if parent.is_root() { 0 } else { parent.first_cluster };
@@ -1731,6 +1849,68 @@ impl<D: BlockDevice> FatFs<D> {
         }
         entry.size = new_size;
         entry.modified = self.dev.timestamp();
+        self.update_entry(entry)?;
+        self.sync_fsinfo()
+    }
+
+    /// WP9.8a: выделяет кластеры под `size` байт и ставит размер файла, НЕ
+    /// записывая данные (содержимое кластеров не определено; вызывающий сам
+    /// затирает нужное напрямую по LBA — резерв crash dump).
+    pub fn preallocate(&mut self, entry: &mut DirEntry, size: u32) -> Result<()> {
+        if entry.is_dir() {
+            return Err(FatError::IsADirectory);
+        }
+        let needed = u64::from(size).div_ceil(u64::from(self.cluster_size())) as usize;
+        if entry.first_cluster == 0 && needed > 0 {
+            // Свежий резерв: ищем свободные кластеры одним сканом FAT и пишем
+            // цепочку пачками по секторам таблицы (иначе 65536 кластеров —
+            // сотни тысяч посекторных записей FAT на первой загрузке).
+            let total = self.cluster_count;
+            let start = if self.is_valid_cluster(self.next_free) { self.next_free } else { 2 };
+            let mut free: Vec<u32> = Vec::with_capacity(needed);
+            for i in 0..total {
+                if free.len() == needed {
+                    break;
+                }
+                let cluster = 2 + (start - 2 + i) % total;
+                if self.read_fat(cluster)? == 0 {
+                    free.push(cluster);
+                }
+            }
+            if free.len() < needed {
+                return Err(FatError::NoSpace);
+            }
+            let eoc = self.eoc();
+            let chain: Vec<(u32, u32)> = free
+                .iter()
+                .enumerate()
+                .map(|(i, cluster)| (*cluster, free.get(i + 1).copied().unwrap_or(eoc)))
+                .collect();
+            self.write_fat_batch(&chain)?;
+            entry.first_cluster = free[0];
+            if let Some(free_count) = self.free_count.as_mut() {
+                *free_count = free_count.saturating_sub(needed as u32);
+            }
+            let last = *free.last().expect("needed > 0");
+            self.next_free = if last + 1 < total + 2 { last + 1 } else { 2 };
+            self.fsinfo_dirty = true;
+            entry.size = size;
+            entry.modified = self.dev.timestamp();
+            entry.attr |= ATTR_ARCHIVE;
+            self.update_entry(entry)?;
+            return self.sync_fsinfo();
+        }
+        match self.ensure_clusters(entry, needed) {
+            Ok(_) => {}
+            Err(e) => {
+                self.update_entry(entry)?;
+                self.sync_fsinfo()?;
+                return Err(e);
+            }
+        }
+        entry.size = size;
+        entry.modified = self.dev.timestamp();
+        entry.attr |= ATTR_ARCHIVE;
         self.update_entry(entry)?;
         self.sync_fsinfo()
     }

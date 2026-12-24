@@ -25,6 +25,7 @@
 //! | `rtc` | rtc.rs | задача | под `vfs` (timestamp) |
 //! | `scheduler` | scheduler.rs | таймер + задача | берёт `heap` (snapshot/clone) |
 //! | `serial` | serial.rs | задача + IRQ1 | под `console` |
+//! | `tls-state` | ld.rs (на процесс) | syscall/exit | под `scheduler` при load_so; берёт `heap`/`frames` (страницы блока потока) |
 //! | `tty` | tty.rs | syscall | лист |
 //! | `windows` | window.rs | задача + IRQ1 | НЕ берёт `console` |
 //! | `resize_hint` | window.rs | inputd/композитор | лист |
@@ -34,6 +35,9 @@
 //! * `console -> windows -> heap -> frames -> kernel-map`
 //! * `console -> serial`
 //! * `scheduler -> heap`
+//! * `scheduler -> tls-state -> heap -> frames` (WP11.1.3: load_so расширяет
+//!   блок TLS под замком планировщика; clone/exit берут только
+//!   `tls-state -> heap -> frames`)
 //! * `vfs -> ata -> rtc`
 //!
 //! Запрещено и проверено отсутствующим: `windows -> console`,

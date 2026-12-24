@@ -48,7 +48,13 @@ pub extern "C" fn cos_module_exit() {
 #[unsafe(no_mangle)]
 pub extern "C" fn hello_answer() -> u64 {
     CALLS.fetch_add(1, Ordering::Relaxed);
-    42
+    // WP10.5: локальный массив заставляет stack-protector=strong поставить
+    // канарейку: модуль импортирует __stack_chk_guard/__stack_chk_fail, и
+    // загрузчик обязан разрешить их в адреса ядра (проверяется modcall).
+    let mut buf = [0u8; 16];
+    buf[0] = 42;
+    core::hint::black_box(buf.as_mut_ptr());
+    u64::from(buf[0])
 }
 
 /// Для `modcall hello hello_calls`: число вызовов `hello_answer`.
