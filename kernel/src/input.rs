@@ -128,7 +128,28 @@ extern "C" fn inputd(_arg: u64) {
             {
                 if id == crate::deskicons::ICON_CTX {
                     let sel = crate::deskicons::selected();
-                    match k { 0 => crate::deskicons::open(sel), 1 => crate::deskicons::request_delete(sel), _ => {} }
+                    match k {
+                        0 => crate::deskicons::open(sel),
+                        // WP15.5: закрепить/снять приложение, файл или папку.
+                        1 => {
+                            if let Some((kind, path)) = crate::deskicons::pin_target(sel) {
+                                crate::pins::toggle(kind, &path);
+                            }
+                        }
+                        2 => crate::deskicons::request_delete(sel),
+                        _ => {}
+                    }
+                    desktop::ctx_close();
+                    continue;
+                }
+                if id == desktop::PIN_CTX {
+                    if let Some(i) = desktop::ctx_pin_index() {
+                        match k {
+                            0 => crate::pins::launch_index(i),
+                            1 => crate::pins::unpin_index(i),
+                            _ => {}
+                        }
+                    }
                     desktop::ctx_close();
                     continue;
                 }
@@ -171,7 +192,23 @@ extern "C" fn inputd(_arg: u64) {
             continue;
         }
         // F3: ПКМ — контекстное меню окна под курсором (пусто — закрыть меню).
+        // WP15.5: ПКМ по пункту открытого лаунчера закрепляет/снимает
+        // приложение, ПКМ по плитке закреплённого — её меню Open/Unpin;
+        // панель и лаунчер рисуются поверх окон, поэтому разбираются раньше.
         if pressed & mouse::BTN_RIGHT != 0 {
+            if desktop::is_launcher_open() {
+                if let Some(idx) = desktop::launcher_hit(mx, my, screen_h) {
+                    if let Some((_name, path)) = desktop::launcher_app(idx) {
+                        crate::pins::toggle(crate::pins::Kind::App, path);
+                    }
+                    desktop::close_launcher();
+                    continue;
+                }
+            }
+            if let Some(i) = desktop::pins_hit(mx, my, screen_h, crate::pins::count()) {
+                desktop::ctx_open_pin(mx, my, i);
+                continue;
+            }
             match window::top_at(mx, my) {
                 Some((id, _)) => {
                     window::raise_and_focus(id);
@@ -204,6 +241,46 @@ extern "C" fn inputd(_arg: u64) {
             desktop::toggle_pulser();
             desktop::close_launcher();
             continue;
+        }
+        // WP15.6/WP15.5: лаунчер и нижняя панель — оверлей поверх окон
+        // (панель перекрывает окно консоли и нижнюю рамку развёрнутого
+        // окна), поэтому их клики разбираются до hit-test окон, как
+        // Пульт выше. Открытый лаунчер поглощает клик: пункт запускает
+        // приложение, клик мимо (в т.ч. по окну и по кнопке «Ядро»)
+        // закрывает и не уходит окну под панелью.
+        if pressed & BTN_LEFT != 0 && desktop::is_launcher_open() {
+            if let Some(idx) = desktop::launcher_hit(mx, my, screen_h) {
+                if let Some((name, path)) = desktop::launcher_app(idx) {
+                    crate::process::launch_desktop(
+                        crate::process::GuiSource::Menu,
+                        path,
+                        &[alloc::string::String::from(name)],
+                        "/",
+                    );
+                }
+            }
+            desktop::close_launcher();
+            continue;
+        }
+        if pressed & BTN_LEFT != 0 && desktop::launcher_button_hit(mx, my, screen_h) {
+            desktop::toggle_launcher();
+            desktop::close_pulser();
+            continue;
+        }
+        if pressed & BTN_LEFT != 0 {
+            // Клик по плитке закреплённого запускает объект (WP15.5).
+            let pin_count = crate::pins::count();
+            if let Some(i) = desktop::pins_hit(mx, my, screen_h, pin_count) {
+                crate::pins::launch_index(i);
+                continue;
+            }
+            let items = window::list();
+            if let Some(k) = desktop::taskbar_hit(mx, my, screen_w, screen_h, items.len(), pin_count) {
+                if let Some((id, ..)) = items.get(k) {
+                    window::raise_and_focus(*id);
+                }
+                continue;
+            }
         }
         // Нажатие левой кнопки: hit-test верхнего окна в точке курсора.
         if pressed & BTN_LEFT != 0 {
@@ -278,41 +355,10 @@ extern "C" fn inputd(_arg: u64) {
                         continue;
                     }
                     crate::deskicons::select(None);
-                    // D: выпадающее меню и кнопка меню.
-                    // WP15.5/15.6: клик в нижней панели (острова, лаунчер).
-                    // WP15.7: Пульт и его кнопка — сверху, разобраны до
-                    // hit-test окон; регулятора-динамика в панели нет.
-                    let bar_top = screen_h.saturating_sub(desktop::TASKBAR_HEIGHT) as i32;
-                    let ly = my - bar_top;
-                    let core_x_end = desktop::CORE_X as i32 + 48;
-
-                    if desktop::is_launcher_open() {
-                        if let Some(idx) = desktop::launcher_hit(mx, my, screen_h) {
-                            match idx {
-                                0 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/notes.elf", &[alloc::string::String::from("notes")], "/"); }
-                                1 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/paint.elf", &[alloc::string::String::from("paint")], "/"); }
-                                2 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/files.elf", &[alloc::string::String::from("files")], "/"); }
-                                3 => { crate::process::launch_desktop(crate::process::GuiSource::Menu, "/bin/sysinfo.elf", &[alloc::string::String::from("sysinfo")], "/"); }
-                                _ => {}
-                            }
-                            desktop::close_launcher();
-                        } else {
-                            desktop::close_launcher();
-                        }
-                    } else if ly >= desktop::ISLAND_Y as i32 && ly < (desktop::ISLAND_Y + desktop::ISLAND_H) as i32 &&
-                              mx >= desktop::CORE_X as i32 && mx < core_x_end {
-                        desktop::toggle_launcher();
-                    } else {
-                        let items = window::list();
-                        match desktop::taskbar_hit(mx, my, screen_w, screen_h, items.len()) {
-                            Some(k) => {
-                                if let Some((id, ..)) = items.get(k) {
-                                    window::raise_and_focus(*id);
-                                }
-                            }
-                            None => window::clear_focus(),
-                        }
-                    }
+                    // Лаунчер, кнопка «Ядро», плитки закреплённых и задач
+                    // разобраны до hit-test окон выше (WP15.6/WP15.5);
+                    // здесь остался пустой стол.
+                    window::clear_focus();
                 }
             }
         }
@@ -405,23 +451,23 @@ pub fn self_test() -> Result<&'static str, &'static str> {
 
     // C2b: taskbar_hit — ЭКРАННЫЕ координаты -> индекс кнопки окна.
     // Панель 48px внизу экрана 768 => верх панели 720, кнопка 0: y 728..760.
-    let (bx, by, bw, bh) = desktop::taskbar_button_rect(0);
+    let (bx, by, bw, bh) = desktop::taskbar_button_rect(0, 0);
     let cx = (bx + bw / 2) as i32;
     let cy = (768 - desktop::TASKBAR_HEIGHT + by + bh / 2) as i32;
-    if desktop::taskbar_hit(cx, cy, 1024, 768, 1) != Some(0) {
+    if desktop::taskbar_hit(cx, cy, 1024, 768, 1, 0) != Some(0) {
         return Err("taskbar hit: button 0 center");
     }
     // Выше панели кнопок нет.
-    if desktop::taskbar_hit(cx, 700, 1024, 768, 1).is_some() {
+    if desktop::taskbar_hit(cx, 700, 1024, 768, 1, 0).is_some() {
         return Err("taskbar hit: above bar");
     }
     // Нет окон — нет кнопок.
-    if desktop::taskbar_hit(cx, cy, 1024, 768, 0).is_some() {
+    if desktop::taskbar_hit(cx, cy, 1024, 768, 0, 0).is_some() {
         return Err("taskbar hit: no windows");
     }
     // Кнопка 1 не ловится, пока окно одно.
-    let (bx1, ..) = desktop::taskbar_button_rect(1);
-    if desktop::taskbar_hit((bx1 + 4) as i32, cy, 1024, 768, 1).is_some() {
+    let (bx1, ..) = desktop::taskbar_button_rect(1, 0);
+    if desktop::taskbar_hit((bx1 + 4) as i32, cy, 1024, 768, 1, 0).is_some() {
         return Err("taskbar hit: index >= count");
     }
 

@@ -401,6 +401,10 @@ extern "C" fn compositor_main(_arg: u64) {
     let mut prev_resize_cursor = false;
     // C3: прошлая сигнатура hover — триггер пересборки при наведении.
     let mut last_hover_sig = u64::MAX;
+    // WP15.6: состояние оверлеев прошлого предъявленного кадра и флаг
+    // «нужна полная пересборка» (закрывшийся оверлей частичная не стирает).
+    let mut shown_overlay = u64::MAX;
+    let mut overlay_dirty = false;
 
     loop {
         if crate::scheduler::current_killed() {
@@ -412,6 +416,29 @@ extern "C" fn compositor_main(_arg: u64) {
         let hsig = desktop::hover_signature(mx, my, w, h);
         if hsig != last_hover_sig {
             last_hover_sig = hsig;
+            window::bump();
+        }
+        // WP14.2: наведение на значок стола. Значки живут в слое обоев
+        // под окнами, поэтому hover — только когда курсор не над окном и
+        // не над открытым меню; смена ячейки бампит deskicons generation
+        // и обои перерисовываются ниже в этом же кадре.
+        let desk_hover = if window::top_at(mx, my).is_none()
+            && !desktop::is_launcher_open()
+            && !desktop::is_pulser_open()
+            && !desktop::ctx_is_open()
+        {
+            crate::deskicons::hit(mx, my, w)
+        } else {
+            None
+        };
+        crate::deskicons::set_hover(desk_hover);
+        // WP15.6: оверлей открылся/закрылся — полная пересборка, иначе
+        // призрак закрытой панели останется в backbuffer. Флаг держится,
+        // пока пересборка реально не произойдёт (троттлинг REBUILD_MIN_MS
+        // может отложить её на несколько кадров).
+        let overlay = desktop::overlay_state();
+        if overlay != shown_overlay && !overlay_dirty {
+            overlay_dirty = true;
             window::bump();
         }
 
@@ -450,7 +477,7 @@ extern "C" fn compositor_main(_arg: u64) {
         let mut rebuilt = false;
         if wgen_changed || clock_ticked || hint_changed || wallpaper_changed {
             let cur = snapshot_windows();
-            let partial = !wallpaper_changed && same_layout(&cache, &cur);
+            let partial = !wallpaper_changed && !overlay_dirty && same_layout(&cache, &cur);
             let due = now
                 .saturating_sub(LAST_REBUILD_MS.load(core::sync::atomic::Ordering::Relaxed))
                 >= REBUILD_MIN_MS;
@@ -470,6 +497,8 @@ extern "C" fn compositor_main(_arg: u64) {
                 LAST_REBUILD_MS.store(now, core::sync::atomic::Ordering::Relaxed);
                 rebuild(&mut backbuffer, &wallpaper, &taskbar, h, &cur, &mut cache, partial);
                 shown_wallpaper = Some(wallpaper.generation());
+                shown_overlay = overlay;
+                overlay_dirty = false;
                 fb.blit_surface_all(&backbuffer, 0, 0);
                 last_wgen = wgen;
                 last_hint = hint;

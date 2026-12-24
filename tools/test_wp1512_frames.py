@@ -46,10 +46,11 @@ def main():
     assert frames.compare(base, changed, frames.masks_for("pulser"))[0] > 0
     assert frames.compare(base, changed, masks)[0] == 0  # под значками стола
 
-    # Кольцо обводки кнопки маскируется только в кадре Пульта.
+    # Кольцо обводки кнопки маскируется в обоих кадрах: сглаживание
+    # углов недетерминированно и на закрытом столе (light Δ=2).
     changed = paint(base, frames.BUTTON_RING[0], (255, 0, 255))
     assert frames.compare(base, changed, frames.masks_for("pulser"))[0] == 0
-    assert frames.compare(base, changed, masks)[0] > 0
+    assert frames.compare(base, changed, masks)[0] == 0
 
     # Отрицательные контроли: сдвиг и «чужая тема» (инверсия) не проходят.
     assert frames.compare(base, frames.shifted(base), masks)[0] > 1000

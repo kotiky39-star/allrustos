@@ -79,22 +79,51 @@ pub const TASK_TILE_H: usize = 40;
 pub const TASK_TILE_GAP: usize = 4;
 pub const TASKS_X: usize = CORE_X + CORE_W + GAP; // 76
 
-pub fn taskbar_button_rect(i: usize) -> (usize, usize, usize, usize) {
+// WP15.5: остров закреплённых между «Ядром» и островом задач. Без
+// закреплений острова нет и геометрия панели байт-в-байт прежняя
+// (эталонные кадры WP15.12 не сдвигаются); с закреплениями остров задач
+// уезжает вправо на ширину острова закреплённых плюс зазор.
+pub const PINS_X: usize = TASKS_X;
+
+pub fn pins_island_w(pin_count: usize) -> usize {
+    if pin_count == 0 {
+        0
+    } else {
+        8 + pin_count.min(crate::pins::MAX_PINS) * (TASK_TILE_W + TASK_TILE_GAP)
+    }
+}
+
+pub fn tasks_x(pin_count: usize) -> usize {
+    PINS_X + pins_island_w(pin_count) + if pin_count == 0 { 0 } else { GAP }
+}
+
+pub fn pin_tile_rect(i: usize) -> (usize, usize, usize, usize) {
+    let bx = PINS_X + 4 + i * (TASK_TILE_W + TASK_TILE_GAP);
+    (bx, ISLAND_Y + 4, TASK_TILE_W, TASK_TILE_H)
+}
+
+pub fn taskbar_button_rect(i: usize, pin_count: usize) -> (usize, usize, usize, usize) {
     // Внутри острова задач (внутренний отступ 4 px)
-    let bx = TASKS_X + 4 + i * (TASK_TILE_W + TASK_TILE_GAP);
+    let bx = tasks_x(pin_count) + 4 + i * (TASK_TILE_W + TASK_TILE_GAP);
     let by = ISLAND_Y + 4;
     (bx, by, TASK_TILE_W, TASK_TILE_H)
 }
 
-pub fn taskbar_capacity(screen_w: usize) -> usize {
+pub fn taskbar_capacity(screen_w: usize, pin_count: usize) -> usize {
     // WP15.7: трея и фейкового регулятора-динамика справа больше нет
     // (docs/DESIGN.md: неработающие регуляторы не рисуем), часы ушли наверх.
     // Остров задач может занимать панель до правого поля 16 px.
-    let available = screen_w.saturating_sub(TASKS_X).saturating_sub(16);
+    let available = screen_w.saturating_sub(tasks_x(pin_count)).saturating_sub(16);
     available / (TASK_TILE_W + TASK_TILE_GAP)
 }
 
-pub fn taskbar_hit(mx: i32, my: i32, screen_w: usize, screen_h: usize, count: usize) -> Option<usize> {
+fn island_tile_hit(
+    mx: i32,
+    my: i32,
+    screen_h: usize,
+    count: usize,
+    rect: impl Fn(usize) -> (usize, usize, usize, usize),
+) -> Option<usize> {
     if mx < 0 || my < 0 {
         return None;
     }
@@ -103,14 +132,31 @@ pub fn taskbar_hit(mx: i32, my: i32, screen_w: usize, screen_h: usize, count: us
     if ly < ISLAND_Y as i32 || ly >= (ISLAND_Y + ISLAND_H) as i32 {
         return None;
     }
-    let (lx, _ly) = (mx as usize, (ly - ISLAND_Y as i32) as usize);
-    for i in 0..count.min(taskbar_capacity(screen_w)) {
-        let (x, _y, w, h) = taskbar_button_rect(i);
-        if lx >= x && lx < x + w && _ly >= 4 && _ly < 4 + h {
+    let (lx, ly) = (mx as usize, (ly - ISLAND_Y as i32) as usize);
+    for i in 0..count {
+        let (x, _y, w, h) = rect(i);
+        if lx >= x && lx < x + w && ly >= 4 && ly < 4 + h {
             return Some(i);
         }
     }
     None
+}
+
+pub fn taskbar_hit(
+    mx: i32,
+    my: i32,
+    screen_w: usize,
+    screen_h: usize,
+    count: usize,
+    pin_count: usize,
+) -> Option<usize> {
+    let count = count.min(taskbar_capacity(screen_w, pin_count));
+    island_tile_hit(mx, my, screen_h, count, |i| taskbar_button_rect(i, pin_count))
+}
+
+/// WP15.5: плитка закреплённого под курсором.
+pub fn pins_hit(mx: i32, my: i32, screen_h: usize, pin_count: usize) -> Option<usize> {
+    island_tile_hit(mx, my, screen_h, pin_count.min(crate::pins::MAX_PINS), pin_tile_rect)
 }
 
 pub fn draw_taskbar(surface: &mut Surface) {
@@ -129,20 +175,50 @@ pub fn draw_taskbar(surface: &mut Surface) {
     // Center the 16px ink region of the approved 20px navigation icon.
     crate::icons::draw(surface, core_x + (CORE_W - 16) / 2, island_y + (ISLAND_H - 16) / 2, &crate::icons::LAUNCHER, theme::accent());
 
-    // Остров 2: «Задачи» (Tasks island)
+    let (cmx, cmy) = crate::mouse::position();
+    let sh = crate::framebuffer::get().map(|f| f.height()).unwrap_or(0);
+
+    // WP15.5: остров закреплённых (приложения/файлы/папки). Плитка —
+    // значок и короткая подпись имени; клик запускает, ПКМ — Open/Unpin.
+    // Неработающих регуляторов здесь нет (docs/DESIGN.md).
+    let pins = crate::pins::list();
+    let pin_count = pins.len();
+    if pin_count > 0 {
+        let pins_w = pins_island_w(pin_count);
+        gfx::rect_rounded_fill(surface, PINS_X, island_y, pins_w, ISLAND_H, theme::radius::LG, theme::elevated());
+        gfx::rect_rounded_outline(surface, PINS_X, island_y, pins_w, ISLAND_H, theme::radius::LG, theme::border());
+        let pin_hover = pins_hit(cmx, cmy, sh, pin_count);
+        for (i, pin) in pins.iter().enumerate() {
+            let (bx, by, bw, bh) = pin_tile_rect(i);
+            let by = bar_top + by;
+            let fill = if pin_hover == Some(i) { theme::border() } else { theme::elevated() };
+            gfx::rect_rounded_fill(surface, bx, by, bw, bh, theme::radius::MD, fill);
+            crate::icons::draw(surface, bx + (bw - 16) / 2, by + 3, crate::pins::icon(pin), theme::text());
+            // Подпись — первые 5 знаков имени по центру плитки; полное
+            // имя видно в хранилище и при запуске, плитка узкая.
+            let label: alloc::vec::Vec<char> =
+                crate::pins::basename(&pin.path).chars().take(5).collect();
+            let label_w = label.len() * 8;
+            let lx = bx + bw.saturating_sub(label_w) / 2;
+            for (j, ch) in label.iter().enumerate() {
+                let byte = if ch.is_ascii() { *ch as u8 } else { b'?' };
+                surface.draw_char(lx + j * 8, by + 21, byte, theme::text_dim(), fill);
+            }
+        }
+    }
+
+    // Остров задач (Tasks island), правее закреплённых.
     let items = window::list();
-    let cap = taskbar_capacity(w);
+    let cap = taskbar_capacity(w, pin_count);
     let tasks_w = if items.is_empty() { 52 } else { 8 + items.len().min(cap) * (TASK_TILE_W + TASK_TILE_GAP) };
-    let tasks_x = TASKS_X;
+    let tasks_x = tasks_x(pin_count);
     gfx::rect_rounded_fill(surface, tasks_x, island_y, tasks_w, ISLAND_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, tasks_x, island_y, tasks_w, ISLAND_H, theme::radius::LG, theme::border());
 
-    let (cmx, cmy) = crate::mouse::position();
-    let sh = crate::framebuffer::get().map(|f| f.height()).unwrap_or(0);
-    let hover_idx = taskbar_hit(cmx, cmy, w, sh, items.len());
+    let hover_idx = taskbar_hit(cmx, cmy, w, sh, items.len(), pin_count);
 
     for (i, (_id, title, focused, minimized)) in items.iter().take(cap).enumerate() {
-        let (bx, by, bw, bh) = taskbar_button_rect(i);
+        let (bx, by, bw, bh) = taskbar_button_rect(i, pin_count);
         let by = bar_top + by;
         let active = *focused && !*minimized;
         let hover = hover_idx == Some(i);
@@ -336,17 +412,43 @@ const CTX_ITEM_H: usize = 28;
 const CTX_ITEMS: &[&str] = &["Minimize", "Maximize", "Close"];
 /// F3: пункты меню на пустом рабочем столе (Paste — disabled).
 const DESK_ITEMS: &[&str] = &["New Folder", "Paste", "Settings", "Sysinfo"];
-/// F7: пункты контекстного меню иконки рабочего стола.
-const ICON_ITEMS: &[&str] = &["Open", "Delete"];
+/// F7 + WP15.5: пункты контекстного меню иконки рабочего стола. Средний
+/// пункт рисуется как «Unpin», если объект уже закреплён (draw_ctx).
+const ICON_ITEMS: &[&str] = &["Open", "Pin to panel", "Delete"];
+/// WP15.5: пункты контекстного меню плитки закреплённого.
+const PIN_ITEMS: &[&str] = &["Open", "Unpin"];
 /// F3: sentinel вместо id окна = меню рабочего стола.
 pub const DESKTOP_CTX: window::WindowId = u32::MAX;
+/// WP15.5: sentinel меню плитки закреплённого; индекс плитки — CTX_PIN.
+pub const PIN_CTX: window::WindowId = u32::MAX - 2;
+static CTX_PIN: SpinLock<Option<usize>> = SpinLock::new("ctx_pin", None);
 fn ctx_items(id: window::WindowId) -> &'static [&'static str] {
-    if id == DESKTOP_CTX { DESK_ITEMS } else if id == crate::deskicons::ICON_CTX { ICON_ITEMS } else { CTX_ITEMS }
+    if id == DESKTOP_CTX {
+        DESK_ITEMS
+    } else if id == crate::deskicons::ICON_CTX {
+        ICON_ITEMS
+    } else if id == PIN_CTX {
+        PIN_ITEMS
+    } else {
+        CTX_ITEMS
+    }
 }
 
 pub fn ctx_open(x: i32, y: i32, id: window::WindowId) {
+    *CTX_PIN.lock() = None;
     *CTX.lock() = Some((x, y, id));
     window::bump();
+}
+
+/// WP15.5: меню плитки закреплённого с её индексом.
+pub fn ctx_open_pin(x: i32, y: i32, pin_index: usize) {
+    *CTX_PIN.lock() = Some(pin_index);
+    *CTX.lock() = Some((x, y, PIN_CTX));
+    window::bump();
+}
+
+pub fn ctx_pin_index() -> Option<usize> {
+    *CTX_PIN.lock()
 }
 
 pub fn ctx_close() {
@@ -401,6 +503,15 @@ pub fn draw_ctx(bb: &mut Surface, screen_w: usize, screen_h: usize) {
             let rh = if k + 1 == items.len() { CTX_ITEM_H.saturating_sub(rr) } else { CTX_ITEM_H };
             gfx::rect_rounded_fill(bb, x, iy + ry, w, rh, rr, fill);
         }
+        // WP15.5: пункт закрепления иконки честно называет действие.
+        let title = if ctx_target() == Some(crate::deskicons::ICON_CTX) && k == 1 {
+            match crate::deskicons::pin_target(crate::deskicons::selected()) {
+                Some((_, path)) if crate::pins::is_pinned(&path) => "Unpin",
+                _ => title,
+            }
+        } else {
+            title
+        };
         for (j, ch) in title.bytes().take((w - 16) / 8).enumerate() {
             let cfg = if desk && k == 1 { theme::border() } else { theme::text() };
             bb.draw_char(x + 8 + j * 8, iy + 6, ch, cfg, fill);
@@ -414,11 +525,26 @@ pub fn draw_ctx(bb: &mut Surface, screen_w: usize, screen_h: usize) {
 pub fn hover_signature(mx: i32, my: i32, screen_w: usize, screen_h: usize) -> u64 {
     let mut sig = 0u64;
     let items = window::list();
-    if let Some(i) = taskbar_hit(mx, my, screen_w, screen_h, items.len()) {
+    let pin_count = crate::pins::count();
+    if let Some(i) = taskbar_hit(mx, my, screen_w, screen_h, items.len(), pin_count) {
         sig |= ((i as u64) + 1) << 8;
     }
+    // WP15.5: наведение на плитку закреплённого и само число плиток
+    // пересобирают кадр (pin/unpin из меню виден сразу).
+    if let Some(i) = pins_hit(mx, my, screen_h, pin_count) {
+        sig |= ((i as u64) + 1) << 24;
+    }
+    sig |= (pin_count as u64) << 40;
     if is_launcher_open() {
         sig |= 1;
+        // WP15.6: наведение на пункт лаунчера пересобирает кадр сразу,
+        // как у Пульта, а не по секундному тику часов.
+        if let Some(i) = launcher_item_at(mx, my, screen_h) {
+            sig |= ((i as u64) + 1) << 24;
+        }
+    }
+    if launcher_button_hit(mx, my, screen_h) {
+        sig |= 1 << 3;
     }
     // WP15.7: открытие/закрытие Пульта и наведение на его кнопку и пункты
     // обязаны пересобирать кадр сразу, а не по секундному тику часов.
@@ -434,7 +560,35 @@ pub fn hover_signature(mx: i32, my: i32, screen_w: usize, screen_h: usize) -> u6
     sig
 }
 
-/// Лаунчер «Ядро» (WP15.6)
+/// WP15.6: состояние оверлеев поверх окон (лаунчер, Пульт, контекстное
+/// меню, число живых уведомлений). Композитор сравнивает его между
+/// кадрами: частичная пересборка не восстанавливает фон под закрывшимся
+/// оверлеем, поэтому смена состояния требует полной пересборки, иначе в
+/// backbuffer остаётся призрак панели.
+pub fn overlay_state() -> u64 {
+    let mut bits = 0u64;
+    if is_launcher_open() {
+        bits |= 1;
+    }
+    if is_pulser_open() {
+        bits |= 1 << 1;
+    }
+    if ctx_is_open() {
+        bits |= 1 << 2;
+    }
+    let now = crate::time::uptime_ms();
+    let live = NOTIFICATIONS
+        .lock()
+        .iter()
+        .filter(|n| n.map(|n| now <= n.expires_at).unwrap_or(false))
+        .count() as u64;
+    bits | (live << 3)
+}
+
+/// Лаунчер «Ядро» (WP15.6): компактная панель над кнопкой панели задач.
+/// Полноэкранное меню не утверждено владельцем и здесь не делается;
+/// функциональный объём — русские подписи, запуск четырёх приложений
+/// кликом, закрытие кликом мимо, повторным кликом по кнопке и по Esc.
 static LAUNCHER_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 pub fn is_launcher_open() -> bool {
@@ -452,49 +606,103 @@ pub fn close_launcher() {
 
 pub const LAUNCHER_W: usize = 240;
 pub const LAUNCHER_H: usize = 220;
+pub const LAUNCHER_ITEM_H: usize = 34;
+pub const LAUNCHER_ITEMS_Y: usize = 46; // заголовок + разделитель, как в Пульте
+pub const LAUNCHER_ITEM_COUNT: usize = 4;
+/// Русские подписи пунктов (char-путь Onest, кириллица; байтовый
+/// `draw_char` здесь больше не используется). Порядок совпадает с
+/// запуском в input.rs: notes, paint, files, sysinfo.
+pub const LAUNCHER_LABELS: [&str; LAUNCHER_ITEM_COUNT] =
+    ["Заметки", "Рисование", "Файлы", "Сведения"];
+
+/// Панель лаунчера: над островом «Ядро», зазор 8 px от панели задач.
+/// Геометрия — единственный источник для отрисовки, hit-test в input.rs
+/// и hover-сигнатуры композитора.
+pub fn launcher_rect(screen_h: usize) -> (usize, usize, usize, usize) {
+    let bar_top = screen_h.saturating_sub(TASKBAR_HEIGHT);
+    (CORE_X, bar_top.saturating_sub(LAUNCHER_H + 8), LAUNCHER_W, LAUNCHER_H)
+}
+
+/// Кнопка «Ядро» на нижней панели (остров CORE_X..CORE_X+CORE_W).
+pub fn launcher_button_hit(mx: i32, my: i32, screen_h: usize) -> bool {
+    let bar_top = screen_h.saturating_sub(TASKBAR_HEIGHT) as i32;
+    let ly = my - bar_top;
+    ly >= ISLAND_Y as i32
+        && ly < (ISLAND_Y + ISLAND_H) as i32
+        && mx >= CORE_X as i32
+        && mx < (CORE_X + CORE_W) as i32
+}
+
+/// Приложения лаунчера: имя argv (= ключ `icons::for_title`, WP14.2) и
+/// путь запуска/закрепления. Один источник для отрисовки, запуска и pin
+/// по ПКМ (WP15.5); русская подпись пункта — `LAUNCHER_LABELS` (WP15.6),
+/// порядок совпадает.
+pub const LAUNCHER_APPS: [(&str, &str); LAUNCHER_ITEM_COUNT] = [
+    ("notes", "/bin/notes.elf"),
+    ("paint", "/bin/paint.elf"),
+    ("files", "/bin/files.elf"),
+    ("sysinfo", "/bin/sysinfo.elf"),
+];
+
+pub fn launcher_app(i: usize) -> Option<(&'static str, &'static str)> {
+    LAUNCHER_APPS.get(i).copied()
+}
 
 pub fn draw_launcher(surface: &mut Surface) {
     if !is_launcher_open() {
         return;
     }
-    let screen_h = surface.height();
-    let bar_top = screen_h.saturating_sub(TASKBAR_HEIGHT);
-    let lx = CORE_X;
-    let ly = bar_top.saturating_sub(LAUNCHER_H + 8);
+    let (lx, ly, _, _) = launcher_rect(surface.height());
 
     gfx::rect_rounded_fill(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::elevated());
     gfx::rect_rounded_outline(surface, lx, ly, LAUNCHER_W, LAUNCHER_H, theme::radius::LG, theme::border());
 
-    let title = b"QAH";
-    for (i, &ch) in title.iter().enumerate() {
-        surface.draw_char(lx + 16 + i * 8, ly + 16, ch, theme::accent(), theme::elevated());
-    }
+    onest_title::draw(surface, lx + 16, ly + 16, LAUNCHER_W - 32, "QAH", theme::accent(), true);
     gfx::hline(surface, lx + 12, ly + 36, LAUNCHER_W - 24, theme::border());
 
-    let items = [
-        ("Notes", &crate::icons::NOTE),
-        ("Paint", &crate::icons::BRUSH),
-        ("Files", &crate::icons::FILE),
-        ("Sysinfo", &crate::icons::GAUGE),
-    ];
-
+    // WP14.2: значок пункта — тот же, что у окна приложения
+    // (icons::for_title по имени argv): Files — папка, а не лист файла.
+    // Подпись — русская (WP15.6, LAUNCHER_LABELS), путь запуска и
+    // закрепления — из LAUNCHER_APPS (WP15.5); порядок всех трёх один.
     let (cmx, cmy) = crate::mouse::position();
-    let item_y_start = ly + 46;
-    let item_h = 34;
-
-    for (i, (name, icon)) in items.iter().enumerate() {
-        let iy = item_y_start + i * item_h;
+    for (i, ((name, path), label)) in
+        LAUNCHER_APPS.iter().zip(LAUNCHER_LABELS.iter()).enumerate()
+    {
+        let iy = ly + LAUNCHER_ITEMS_Y + i * LAUNCHER_ITEM_H;
         let hover = cmx >= (lx as i32 + 12) && cmx < (lx as i32 + LAUNCHER_W as i32 - 12) &&
-                    cmy >= (iy as i32) && cmy < (iy as i32 + item_h as i32);
-        
+                    cmy >= (iy as i32) && cmy < (iy as i32 + LAUNCHER_ITEM_H as i32);
+
         if hover {
-            gfx::rect_rounded_fill(surface, lx + 12, iy, LAUNCHER_W - 24, item_h, theme::radius::MD, theme::raised());
+            gfx::rect_rounded_fill(surface, lx + 12, iy, LAUNCHER_W - 24, LAUNCHER_ITEM_H, theme::radius::MD, theme::raised());
         }
 
-        crate::icons::draw(surface, lx + 20, iy + 5, icon, theme::accent());
-        for (j, ch) in name.bytes().enumerate() {
-            surface.draw_char(lx + 52 + j * 8, iy + 9, ch, theme::text(), if hover { theme::raised() } else { theme::elevated() });
+        crate::icons::draw(surface, lx + 20, iy + 9, crate::icons::for_title(name), theme::accent());
+        onest_title::draw(surface, lx + 52, iy + 9, LAUNCHER_W - 64, label, theme::text(), false);
+        // WP15.5: закреплённое приложение отмечено точкой; ПКМ по пункту
+        // закрепляет/снимает (input.rs), ЛКМ по-прежнему запускает.
+        if crate::pins::is_pinned(path) {
+            gfx::rect_filled(surface, lx + LAUNCHER_W - 28, iy + 13, 8, 8, theme::accent());
         }
+    }
+}
+
+/// Индекс пункта лаунчера под курсором по чистой геометрии (без проверки,
+/// открыт ли лаунчер) — для hover-сигнатуры и самотеста.
+pub fn launcher_item_at(mx: i32, my: i32, screen_h: usize) -> Option<usize> {
+    let (lx, ly, lw, lh) = launcher_rect(screen_h);
+    let (lx, ly) = (lx as i32, ly as i32);
+    if mx < lx || mx >= lx + lw as i32 || my < ly || my >= ly + lh as i32 {
+        return None;
+    }
+    let item_y_start = ly + LAUNCHER_ITEMS_Y as i32;
+    if my < item_y_start {
+        return None;
+    }
+    let idx = ((my - item_y_start) / LAUNCHER_ITEM_H as i32) as usize;
+    if idx < LAUNCHER_ITEM_COUNT {
+        Some(idx)
+    } else {
+        None
     }
 }
 
@@ -502,27 +710,8 @@ pub fn launcher_hit(mx: i32, my: i32, screen_h: usize) -> Option<usize> {
     if !is_launcher_open() {
         return None;
     }
-    let bar_top = screen_h.saturating_sub(TASKBAR_HEIGHT);
-    let lx = CORE_X as i32;
-    let ly = bar_top.saturating_sub(LAUNCHER_H + 8) as i32;
-
-    if mx < lx || mx >= lx + LAUNCHER_W as i32 || my < ly || my >= ly + LAUNCHER_H as i32 {
-        return None;
-    }
-
-    let item_y_start = ly + 46;
-    let item_h = 34;
-    if my < item_y_start {
-        return None;
-    }
-    let idx = ((my - item_y_start) / item_h as i32) as usize;
-    if idx < 4 {
-        Some(idx)
-    } else {
-        None
-    }
+    launcher_item_at(mx, my, screen_h)
 }
-
 
 
 /// Пульт / Панель быстрых настроек (WP15.7)
@@ -659,10 +848,72 @@ pub fn self_test() -> Result<&'static str, &'static str> {
             return Err("pulser padding must not be an item");
         }
     }
+    // WP15.6: лаунчер — пункты кликабельны по центрам, заголовок и
+    // область под пунктами не пункты, кнопка «Ядро» попадает в остров,
+    // русские подписи целиком кириллические и влезают в панель.
+    for h in [768usize, 600] {
+        let (lx, ly, lw, lh) = launcher_rect(h);
+        if lx + lw > 1024 || ly + lh > h.saturating_sub(TASKBAR_HEIGHT) {
+            return Err("launcher panel geometry");
+        }
+        for i in 0..LAUNCHER_ITEM_COUNT {
+            let iy = ly + LAUNCHER_ITEMS_Y + i * LAUNCHER_ITEM_H + LAUNCHER_ITEM_H / 2;
+            if launcher_item_at((lx + lw / 2) as i32, iy as i32, h) != Some(i) {
+                return Err("launcher item hit");
+            }
+        }
+        if launcher_item_at((lx + lw / 2) as i32, (ly + 8) as i32, h).is_some() {
+            return Err("launcher title must not be an item");
+        }
+        if launcher_item_at((lx + lw / 2) as i32, (ly + lh - 2) as i32, h).is_some() {
+            return Err("launcher padding must not be an item");
+        }
+        let btn_y = (h - TASKBAR_HEIGHT + ISLAND_Y + ISLAND_H / 2) as i32;
+        if !launcher_button_hit((CORE_X + CORE_W / 2) as i32, btn_y, h) {
+            return Err("launcher button hit");
+        }
+        if launcher_button_hit((CORE_X + CORE_W + GAP) as i32, btn_y, h) {
+            return Err("tasks island must not hit launcher button");
+        }
+    }
+    for label in LAUNCHER_LABELS {
+        if label.is_empty()
+            || !label.chars().all(|c| ('А'..='я').contains(&c) || c == 'Ё' || c == 'ё')
+            || onest_title::text_width(label, false) > LAUNCHER_W - 64
+        {
+            return Err("launcher label must be cyrillic and fit");
+        }
+    }
     // Подписи значков: не режутся на 8 знаках, длинные переносятся на
     // вторую строку по разделителю, строки центрируются под значком.
     crate::deskicons::label_self_test()?;
-    Ok("desktop top geometry and icon labels passed")
+    // WP14.2: используемые битмапы непусты и попарно различны, стол и
+    // заголовки/лаунчер подключены на ожидаемые силуэты.
+    crate::icons::self_test()?;
+    // WP15.5: без закреплений панель прежняя (задачи с TASKS_X), с тремя
+    // плитками остров задач сдвигается ровно на остров закреплённых.
+    crate::pins::self_test()?;
+    if tasks_x(0) != TASKS_X || pins_island_w(0) != 0 {
+        return Err("pins empty geometry must match old panel");
+    }
+    if tasks_x(3) != TASKS_X + (8 + 3 * (TASK_TILE_W + TASK_TILE_GAP)) + GAP {
+        return Err("pins island shifts tasks");
+    }
+    let (px, py, pw, ph) = pin_tile_rect(2);
+    let pin_cy = (768 - TASKBAR_HEIGHT + py + ph / 2) as i32;
+    if pins_hit((px + pw / 2) as i32, pin_cy, 768, 3) != Some(2) {
+        return Err("pin tile hit");
+    }
+    if pins_hit((px + pw / 2) as i32, pin_cy, 768, 2).is_some() {
+        return Err("pin tile hit beyond count");
+    }
+    let (tx, _ty, tw, _th) = taskbar_button_rect(0, 3);
+    if taskbar_hit((tx + tw / 2) as i32, pin_cy, 1024, 768, 1, 3) != Some(0)
+        || pins_hit((tx + tw / 2) as i32, pin_cy, 768, 3).is_some()
+    {
+        return Err("task tile after pins island");
+    }
+    Ok("desktop top, launcher geometry, icon labels, icon bitmaps and pins passed")
 }
 
 /// Уведомления-капсулы (WP15.8, философия Zero-Nagging)

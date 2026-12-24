@@ -141,6 +141,12 @@ pub fn init(hz: u32) {
 
 /// Обработка векторов >= 32.
 pub fn dispatch(frame: &mut TrapFrame) {
+    // WP13.4: запись в собственную monitor line — взведённый MONITOR
+    // idle-пути запоминает событие, и MWAIT после этого прерывания
+    // не уснёт мимо уже поставленной работы (гонка check->mwait).
+    if cpu::has(cpu::Feature::Monitor) && crate::arch::percpu::ready() {
+        cpu::poke_idle(crate::arch::percpu::current().cpu_id);
+    }
     let vector = frame.vector as u8;
     #[cfg(feature="wp87-witness")]
     crate::time::audit::note_irq(crate::arch::percpu::current().cpu_id,vector,frame.rip);

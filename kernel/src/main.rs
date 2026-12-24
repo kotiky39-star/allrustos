@@ -37,6 +37,7 @@ mod mouse;
 mod net;
 mod nvme;
 mod panic;
+mod pins;
 mod pipe;
 mod process;
 mod environment;
@@ -66,6 +67,7 @@ mod vfs;
 mod vma;
 mod virtio;
 mod volatile;
+mod xhci;
 
 use abi::boot::{BOOT_INFO_MAGIC, BootInfo, HHDM_BASE};
 use arch::cpu::{self, Feature};
@@ -356,6 +358,56 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         Err(e) => log_warn!("{}", e),
     }
 
+    // WP13.2.1: xHCI (PCI 0c:03:30) — подъём контроллера и No-Op;
+    // отсутствие контроллера штатно (без -device qemu-xhci).
+    match xhci::init() {
+        Ok(Some(st)) => {
+            log_ok!(
+                "xhci: {:04x}:{:04x} BAR {:#x} version {}.{:02x} slots {}/{} ports {} intrs {} ctx {}B, running, NoOp OK",
+                st.vendor, st.device, st.bar, st.version >> 8, st.version & 0xFF,
+                st.slots_enabled, st.max_slots, st.max_ports, st.max_intrs,
+                if st.context_64 { 64 } else { 32 }
+            );
+            let mut any = false;
+            for (i, port) in st.ports.iter().enumerate().take(st.max_ports as usize) {
+                if port.connected() {
+                    any = true;
+                    log_ok!(
+                        "xhci: port {} connected speed={} enabled={} pls={}",
+                        i + 1, xhci::speed_name(port.speed()), port.enabled(), port.link_state()
+                    );
+                }
+            }
+            if !any {
+                log_info!("xhci: ports: none connected");
+            }
+            // WP13.2.2: перечисленное устройство и HID-интерфейс, если есть.
+            if let Some(dev) = st.usb_device {
+                log_ok!(
+                    "xhci: device slot {} port {} speed={} vid:pid={:04x}:{:04x} usb={}.{:02x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={}",
+                    dev.slot, dev.port + 1, xhci::speed_name(dev.speed),
+                    dev.vendor, dev.product, dev.bcd_usb >> 8, dev.bcd_usb & 0xFF,
+                    dev.class, dev.subclass, dev.protocol, dev.ep0_max_packet,
+                    dev.config_value, dev.num_interfaces
+                );
+                if let Some(hid) = dev.hid {
+                    log_ok!(
+                        "xhci: hid boot keyboard interface {} ep {:#04x} maxpacket={} interval={}{}",
+                        hid.interface, hid.ep_addr, hid.max_packet, hid.interval,
+                        if st.hid_active { " active" } else { "" }
+                    );
+                }
+                if let Some(e) = st.hid_error {
+                    log_warn!("xhci: HID setup failed: {}", e);
+                }
+            } else if let Some(e) = st.enum_error {
+                log_warn!("xhci: enumeration failed: {}", e);
+            }
+        }
+        Ok(None) => log_info!("xhci: no controller (PCI 0c:03:30)"),
+        Err(e) => log_warn!("{}", e),
+    }
+
     // WP1.4: E1000 (PCI 0x02/0x00) — сеть QEMU user-mode (10.0.2.15/24).
     if net::init() {
         log_ok!(
@@ -388,6 +440,8 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     compositor::start();
     input::start();
 deskicons::start();
+    // WP15.5: закрепления нижней панели читаются из /etc/pins.txt.
+    pins::start();
 
     // Запускаем оболочку и статусную строку
     let shell = scheduler::spawn_kernel("shell", shell::shell_main, 0).expect("cannot start the shell");
@@ -398,6 +452,12 @@ deskicons::start();
     if net::is_ready() {
         let netd = scheduler::spawn_kernel("netd", net::netd, 0).expect("cannot start netd");
         log_ok!("netd started (pid {})", netd);
+    }
+    // WP13.2.3: опросная задача USB HID клавиатуры.
+    if xhci::hid_ready() {
+        let usbkbd = scheduler::spawn_kernel("usbkbd", xhci::hid_task, 0)
+            .expect("cannot start usbkbd");
+        log_ok!("usbkbd started (pid {})", usbkbd);
     }
 
     match process::start_gui_init() {

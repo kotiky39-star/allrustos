@@ -198,6 +198,13 @@ fn deliver(event: KeyEvent) {
             _ => {}
         }
     }
+    // WP15.6: Esc при открытом лаунчере закрывает лаунчер и не уходит
+    // окну в фокусе или shell (иначе Esc закрыл бы, например, Notes под
+    // панелью). Закрытый лаунчер Esc не перехватывает.
+    if event.pressed && event.key == Key::Escape && crate::desktop::is_launcher_open() {
+        crate::desktop::close_launcher();
+        return;
+    }
     // E4: Alt+Tab — цикл по видимым окнам, до маршрутизации клавиши.
     if event.pressed && event.modifiers.alt && event.key == Key::Tab {
         crate::window::cycle_focus();
@@ -226,6 +233,23 @@ fn deliver(event: KeyEvent) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
     crate::scheduler::wake_keyboard_waiters();
+}
+
+/// WP13.2.3: скан-код набора 1 от USB HID клавиатуры — тот же
+/// декодер (раскладки, модификаторы, Alt+Shift) и та же доставка,
+/// что у PS/2 IRQ1. Extended — префикс 0xE0 перед кодом.
+pub fn push_scancode(code: u8, extended: bool, pressed: bool) {
+    SCANCODES.fetch_add(1, Ordering::Relaxed);
+    let event = {
+        let mut kb = KEYBOARD.lock();
+        if extended {
+            let _ = kb.decoder.decode(0xE0);
+        }
+        kb.decoder.decode(code | if pressed { 0 } else { 0x80 })
+    };
+    if let Some(event) = event {
+        deliver(event);
+    }
 }
 
 /// Возвращает текущую раскладку PS/2 для строки состояния.

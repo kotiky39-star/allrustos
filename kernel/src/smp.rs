@@ -267,6 +267,9 @@ pub(crate) fn admit() {
 /// В отличие от [`reschedule_others`] не зависит от контекста: шлётся тому,
 /// чья задача разбужена (см. `scheduler::wake_task`).
 pub fn reschedule_cpu(slot: u32) {
+    // WP13.4: запись в monitor line будит MWAIT цели напрямую, если
+    // MONITOR уже взведён; IPI ниже закрывает окно до взведения.
+    cpu::poke_idle(slot);
     #[cfg(feature="wp87-exact")]
     if crate::time::precise::active() {
         let pc = percpu::current();

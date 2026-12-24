@@ -1,7 +1,7 @@
 //! Инструкции процессора: MSR, регистры управления, CPUID, флаг прерываний.
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 pub const MSR_APIC_BASE: u32 = 0x1B;
 pub const MSR_EFER: u32 = 0xC000_0080;
@@ -31,6 +31,75 @@ pub enum Feature {
     X2Apic = 1 << 5,
     /// WP10.1: Supervisor Mode Access Prevention.
     Smap = 1 << 6,
+    /// WP13.4: MONITOR/MWAIT (CPUID.1:ECX[3]).
+    Monitor = 1 << 7,
+}
+
+/// WP13.4: упакованный результат CPUID.5 (MONITOR/MWAIT):
+/// [15:0] минимальный размер monitor line, [31:16] максимальный,
+/// [39:32] ECX (бит 0 — расширения, бит 1 — interrupt-break),
+/// [62:40] младшие 23 бита EDX (число подсостояний C0..C5),
+/// бит 63 — лист 5 прочитан (иначе все нули TCG неотличимы от отсутствия).
+static MWAIT_INFO: AtomicU64 = AtomicU64::new(0);
+/// WP13.4: входы в idle по веткам (доказательство рабочего пути в cpuinfo).
+static IDLE_MWAIT_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static IDLE_HLT_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// WP13.4: отдельная выровненная линия MONITOR на каждый CPU-слот.
+/// Пишется только `poke_idle` (пробуждение) — чужие записи не будят зря.
+#[repr(align(64))]
+struct MonitorLine {
+    wake: AtomicU64,
+    _pad: [u8; 56],
+}
+static MONITOR_LINES: [MonitorLine; crate::arch::percpu::CPU_SLOTS] =
+    [const { MonitorLine { wake: AtomicU64::new(0), _pad: [0; 56] } };
+        crate::arch::percpu::CPU_SLOTS];
+
+/// WP13.4: режим простоя для cpuinfo.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IdleMode {
+    /// MONITOR/MWAIT: сон в C1 (hint 0).
+    Mwait { line_bytes: u32 },
+    /// MONITOR/MWAIT не поддерживается.
+    HltUnsupported,
+}
+
+/// WP13.4: текущий режим простоя по детекту CPUID.
+pub fn idle_mode() -> IdleMode {
+    if !has(Feature::Monitor) {
+        return IdleMode::HltUnsupported;
+    }
+    let info = MWAIT_INFO.load(Ordering::Relaxed);
+    if info & (1 << 63) == 0 {
+        return IdleMode::HltUnsupported;
+    }
+    // Наша линия — 64 байта с выравниванием 64: она обязана попадать в
+    // заявленный CPU диапазон [min, max], иначе MONITOR не взводим.
+    // QEMU TCG отдаёт CPUID.5:EAX=EBX=0 — диапазон не заявлен, линия 64B.
+    let min = (info & 0xFFFF) as u32;
+    let max = ((info >> 16) & 0xFFFF) as u32;
+    if min > 64 || (max != 0 && max < 64) {
+        return IdleMode::HltUnsupported;
+    }
+    IdleMode::Mwait { line_bytes: 64 }
+}
+
+/// WP13.4: (входы в mwait, входы в hlt) с загрузки.
+pub fn idle_entries() -> (u64, u64) {
+    (
+        IDLE_MWAIT_ENTRIES.load(Ordering::Relaxed),
+        IDLE_HLT_ENTRIES.load(Ordering::Relaxed),
+    )
+}
+
+/// WP13.4: запись в monitor line слота `slot` — будит его MWAIT, если
+/// MONITOR уже взведён. Дополняет reschedule-IPI, не заменяет его:
+/// запись до взведения MONITOR эффекта не имеет, IPI при этом уже в пути.
+pub fn poke_idle(slot: u32) {
+    if let Some(line) = MONITOR_LINES.get(slot as usize) {
+        line.wake.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Результат CPUID.
@@ -309,6 +378,81 @@ pub fn hlt() {
     unsafe { asm!("hlt", options(nomem, nostack, preserves_flags)) };
 }
 
+/// Единый путь простоя всех idle-контекстов (BSP/AP idle, ожидание
+/// клавиатуры и sleep до планировщика): WP13.4 mwait при поддержке,
+/// иначе hlt. Возвращается с разрешёнными прерываниями.
+///
+/// Пробуждение не теряется. MWAIT идёт при IF=1 и ECX=0: вариант
+/// ECX=1 (interrupt-break, CPUID.5:ECX[1]) при IF=0 и при IF=1 в QEMU
+/// TCG не выпускал CPU по прерыванию (AP в ARMED не просыпался от
+/// IPI/таймера, shell не отвечал — focused-прогоны +monitor), а
+/// ECX=0 при IF=1 будится прерыванием и в TCG, и на железе/KVM.
+/// Interrupt-break нужен только паттерну IF=0, который мы не используем.
+/// Гонка «прерывание между проверкой и MWAIT» закрыта тремя путями:
+/// обработчик прерывания и `reschedule_cpu` пишут в monitor line
+/// (`poke_idle`, взведённый MONITOR запоминает событие), а работа,
+/// поставленная без прерывания, ловится проверкой need_resched после
+/// взведения MONITOR (`scheduler::may_halt`: ready-очередь, PENDING_EXIT
+/// и need_resched — тот же предикат, что WP8.7 exact проверяет при IF=0
+/// перед HLT, поэтому tickless-семантика не меняется: лишних IRQ idle
+/// не добавляет, таймер не перевооружается). Удалённое пробуждение
+/// всегда шлёт reschedule-IPI.
+pub fn idle_wait() {
+    if matches!(idle_mode(), IdleMode::Mwait { .. }) {
+        enable_interrupts();
+        let slot = if crate::arch::percpu::ready() {
+            crate::arch::percpu::current().cpu_id as usize
+        } else {
+            0
+        };
+        let line = &MONITOR_LINES[slot.min(MONITOR_LINES.len() - 1)];
+        // SAFETY: MONITOR поддерживается (CPUID.1:ECX[3], idle_mode);
+        // адрес — статическая выровненная линия этого CPU, RCX=RDX=0.
+        unsafe {
+            asm!(
+                "monitor",
+                in("rax") &raw const line.wake as u64,
+                in("rcx") 0u64,
+                in("rdx") 0u64,
+                options(nostack, preserves_flags),
+            );
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        // Гонка lost-wakeup: работа уже поставлена на этот CPU без
+        // ожидающего прерывания — не спим, планировщик подхватит её
+        // на следующем обороте idle-цикла. В wp87-exact сборке предикат
+        // тот же may_halt, что перед HLT (ready/PENDING_EXIT/need_resched);
+        // в обычной — need_resched, удалённая работа всегда идёт с IPI+poke.
+        #[cfg(feature = "wp87-exact")]
+        if crate::arch::percpu::ready() && !crate::scheduler::may_halt() {
+            return;
+        }
+        #[cfg(not(feature = "wp87-exact"))]
+        if crate::arch::percpu::ready()
+            && crate::arch::percpu::current().need_resched.load(Ordering::Acquire)
+        {
+            return;
+        }
+        IDLE_MWAIT_ENTRIES.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: MWAIT поддерживается; hint=0 — C1 (глубже без ACPI
+        // _CST не идём: латентность выхода и APIC-таймер не проверены).
+        // ECX=0: при IF=1 прерывание будит MWAIT (см. idle_wait).
+        unsafe {
+            asm!(
+                "mwait",
+                in("rax") 0u64,
+                in("rcx") 0u64,
+                options(nostack, preserves_flags),
+            );
+        }
+        return;
+    }
+    IDLE_HLT_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: sti откладывает приём прерываний на одну инструкцию, поэтому
+    // прерывание не может «проскочить» между sti и hlt.
+    unsafe { asm!("sti", "hlt", options(nostack)) };
+}
+
 /// Атомарно разрешает прерывания и останавливается (без гонки «sti; hlt»).
 pub fn enable_and_hlt() {
     #[cfg(feature="wp87-exact")]
@@ -322,11 +466,11 @@ pub fn enable_and_hlt() {
             return;
         }
     }
+    // WP8.7 witness-сборка доказывает выход именно из HLT по сохранённому
+    // RIP, поэтому её аудит-путь остаётся на hlt и в mwait не переводится.
     #[cfg(feature="wp87-witness")]
-    if crate::time::audit::idle_wait(){return;}
-    // SAFETY: sti откладывает приём прерываний на одну инструкцию, поэтому
-    // прерывание не может «проскочить» между sti и hlt.
-    unsafe { asm!("sti", "hlt", options(nostack)) };
+    if crate::time::audit::idle_wait(){IDLE_HLT_ENTRIES.fetch_add(1, Ordering::Relaxed);return;}
+    idle_wait();
 }
 
 /// Навсегда останавливает процессор.
@@ -379,6 +523,18 @@ pub fn init_features() {
     }
     if leaf1.ecx & (1 << 21) != 0 {
         features |= Feature::X2Apic as u32;
+    }
+    // WP13.4: MONITOR/MWAIT — CPUID.1:ECX[3]; параметры — CPUID.5
+    // (EAX/EBX размеры monitor line, ECX расширения, EDX подсостояния).
+    if leaf1.ecx & (1 << 3) != 0 && cpuid(0, 0).eax >= 5 {
+        features |= Feature::Monitor as u32;
+        let leaf5 = cpuid(5, 0);
+        let info = (1u64 << 63)
+            | u64::from(leaf5.eax & 0xFFFF)
+            | u64::from(leaf5.ebx & 0xFFFF) << 16
+            | u64::from(leaf5.ecx & 0xFF) << 32
+            | u64::from(leaf5.edx & 0x007F_FFFF) << 40;
+        MWAIT_INFO.store(info, Ordering::Relaxed);
     }
     let max_ext = cpuid(0x8000_0000, 0).eax;
     if max_ext >= 0x8000_0001 && cpuid(0x8000_0001, 0).edx & (1 << 20) != 0 {

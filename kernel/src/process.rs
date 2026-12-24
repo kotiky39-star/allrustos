@@ -346,6 +346,8 @@ pub(crate) fn start_gui_init() -> Result<Pid, i64> {
 pub(crate) enum GuiSource {
     Menu,
     Icon,
+    /// WP15.5: клик по плитке закреплённого на нижней панели.
+    Pin,
 }
 
 /// The launcher must not fall back to inputd as parent. Even on a boot with
@@ -356,6 +358,7 @@ pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd
             let from = match source {
                 GuiSource::Menu => "menu",
                 GuiSource::Icon => "icon",
+                GuiSource::Pin => "pin",
             };
             // One serial write so receipt fields cannot interleave with other tasks.
             crate::serial::write_str(&alloc::format!(
@@ -914,8 +917,9 @@ pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
     let path="/bin/pmsleep.elf";
     let args=[String::from("pmsleep")];
     let image=prepare_image(path,&args)?;
+    let (uid, gid) = scheduler::with_current(|t| (t.uid, t.gid));
     scheduler::spawn_pinned_measurement(UserTaskSpec{
-        name:program_name(path),parent:scheduler::current_pid(),space:image.space,frame:image.frame,
+        name:program_name(path),parent:scheduler::current_pid(),uid,gid,space:image.space,frame:image.frame,
         files:FileTable::new_std(),cwd:String::from("/"),
         env: scheduler::with_current(|t| t.env.clone()), fs_base:image.fs_base,
         tls_state:image.tls_state,tls_block:image.tls_block,

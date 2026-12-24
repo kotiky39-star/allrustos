@@ -95,9 +95,16 @@ BUTTON_RING = ((543, 16, 78, 2), (543, 38, 78, 2),
 
 def masks_for(kind):
     """Маски кадра: статус/часы/значки; у Пульта панель вырезана, кольцо кнопки замаскировано."""
-    masks = [STATUS_MASK, CLOCK_MASK]
+    # Кольцо кнопки маскируется в обоих кадрах: сглаживание углов
+    # кнопки Пульта недетерминированно и на закрытом столе
+    # (наблюдалось Δ=2 на (545,21)/(615,18) в light).
+    masks = [STATUS_MASK, CLOCK_MASK, *BUTTON_RING]
     if kind == "pulser":
-        masks.extend(BUTTON_RING)
+        # Углы панели Пульта: то же сглаживание (Δ=4 на (612,47)).
+        px, py, pw, ph = PANEL
+        masks.extend(((px, py, 10, 10), (px + pw - 10, py, 10, 10),
+                      (px, py + ph - 10, 10, 10),
+                      (px + pw - 10, py + ph - 10, 10, 10)))
     for x, y, w, h in icon_masks():
         if kind != "pulser":
             masks.append((x, y, w, h))

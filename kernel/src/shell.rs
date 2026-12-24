@@ -83,6 +83,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("affinity", "affinity [pid [mask]]: show/set allowed CPUs"),
     ("lockbench", "lockbench: MCS vs ticket lock under load"),
     ("irq", "irq: IRQ routing and per-CPU counters"),
+    ("usb", "usb: xHCI controller and port status (WP13.2)"),
     ("nslookup", "nslookup <name> [server [port]]: resolve A record via DNS (default: DHCP server)"),
     ("insmod", "insmod <file.ko>: load a kernel module"),
     ("rmmod", "rmmod <name>: unload a kernel module (frees pages and tables)"),
@@ -722,6 +723,7 @@ impl Shell {
             "affinity" => self.cmd_affinity(args),
             "lockbench" => self.cmd_lockbench(),
             "irq" => self.cmd_irq(),
+            "usb" => self.cmd_usb(),
             "nslookup" => self.cmd_nslookup(args),
             "history" => {
                 let history = self.history.clone();
@@ -1402,6 +1404,20 @@ impl Shell {
             cpu::has(cpu::Feature::Apic),
             cpu::has(cpu::Feature::Tsc)
         );
+        // WP13.4: режим простоя и счётчики входов — доказательство ветки.
+        let (mwait_entries, hlt_entries) = cpu::idle_entries();
+        match cpu::idle_mode() {
+            cpu::IdleMode::Mwait { line_bytes } => outln!(
+                self,
+                "idle: mwait (monitor line {}B, C1) entries mwait={} hlt={}",
+                line_bytes, mwait_entries, hlt_entries
+            ),
+            cpu::IdleMode::HltUnsupported => outln!(
+                self,
+                "idle: hlt (mwait unsupported) entries mwait={} hlt={}",
+                mwait_entries, hlt_entries
+            ),
+        }
         let cpus = acpi::info().map(|a| a.cpus.as_slice().len()).unwrap_or(1);
         if let Some(a) = acpi::info() {
             let ids: Vec<String> = a.cpus.as_slice().iter().map(|id| alloc::format!("{}", id)).collect();
@@ -1988,6 +2004,57 @@ impl Shell {
             crate::net::ip_str(c.ip), crate::net::ip_str(c.netmask),
             crate::net::ip_str(c.gateway), crate::net::ip_str(c.dns));
         outln!(self, "net: RX {} TX {} errors {}", rx, tx, errs);
+    }
+
+    /// WP13.2.1/13.2.2: диагностика xHCI — контроллер, порты, устройство.
+    /// HID-ввод — задача usbkbd (13.2.3), mass storage — 13.2.4.
+    fn cmd_usb(&mut self) {
+        let Some(st) = crate::xhci::status() else {
+            outln!(self, "usb: no xHCI controller (PCI class 0c:03:30 not found)");
+            return;
+        };
+        outln!(
+            self,
+            "usb: xHCI {:04x}:{:04x} version {}.{:02x} BAR {:#x} slots {}/{} ports {} {} noop={} events={} port-changes={}",
+            st.vendor, st.device, st.version >> 8, st.version & 0xFF, st.bar,
+            st.slots_enabled, st.max_slots, st.max_ports,
+            if st.running { "running" } else { "halted" },
+            if st.noop_ok { "ok" } else { "failed" },
+            st.events, st.port_changes
+        );
+        let mut connected = 0;
+        for (i, port) in st.ports.iter().enumerate().take(st.max_ports as usize) {
+            if port.connected() {
+                connected += 1;
+                outln!(
+                    self,
+                    "usb: port {} connected speed={} enabled={} powered={} pls={} portsc={:#010x}",
+                    i + 1, crate::xhci::speed_name(port.speed()), port.enabled(),
+                    port.powered(), port.link_state(), port.portsc
+                );
+            }
+        }
+        if let Some(dev) = st.usb_device {
+            outln!(
+                self,
+                "usb: device slot {} port {} speed={} vid:pid={:04x}:{:04x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={}",
+                dev.slot, dev.port + 1, crate::xhci::speed_name(dev.speed),
+                dev.vendor, dev.product, dev.class, dev.subclass, dev.protocol,
+                dev.ep0_max_packet, dev.config_value, dev.num_interfaces
+            );
+            if let Some(hid) = dev.hid {
+                outln!(self, "usb: hid boot keyboard interface {} ep {:#04x} maxpacket={} interval={} {} reports={}",
+                    hid.interface, hid.ep_addr, hid.max_packet, hid.interval,
+                    if st.hid_active { "active" } else { "inactive" }, st.hid_reports);
+            }
+            if let Some(e) = st.hid_error {
+                outln!(self, "usb: HID setup failed: {}", e);
+            }
+        } else if let Some(e) = st.enum_error {
+            outln!(self, "usb: enumeration failed: {}", e);
+        }
+        outln!(self, "usb: {} of {} ports connected; mass storage pending (WP13.2.4)",
+            connected, st.max_ports);
     }
 
     /// WP1.4: ICMP echo.

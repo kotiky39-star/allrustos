@@ -76,3 +76,81 @@ pub fn for_title(title: &str) -> &'static [u16; 16] {
         _ => &FILE,
     }
 }
+
+/// WP14.2: значок записи корня на рабочем столе. Вид записи задаёт
+/// `deskicons` (0 = файл, 1 = каталог, 2 = .elf, 3 = .txt); каталог,
+/// программа и текст обязаны различаться силуэтом, а не только подписью:
+/// каталог — папка, .elf — терминал (программа), .txt — заметка,
+/// остальной файл — лист.
+pub fn for_desk_kind(kind: u8) -> &'static [u16; 16] {
+    match kind {
+        1 => &FOLDER,
+        2 => &TERMINAL,
+        3 => &NOTE,
+        _ => &FILE,
+    }
+}
+
+/// WP14.2: все битмапы, подключённые к столу, лаунчеру, Пульту, панели и
+/// заголовкам окон. DISK/SPEAKER сюда не входят: они лежат в каталоге без
+/// поверхности (полный каталог Files/приложений/состояний карточка
+/// откладывает), и подключать их «для количества» нельзя.
+pub const USED: &[(&str, &[u16; 16])] = &[
+    ("folder", &FOLDER),
+    ("file", &FILE),
+    ("terminal", &TERMINAL),
+    ("note", &NOTE),
+    ("launcher", &LAUNCHER),
+    ("brush", &BRUSH),
+    ("gauge", &GAUGE),
+    ("gear", &GEAR),
+    ("power", &POWER),
+];
+
+/// WP14.2: каждый используемый битмап непуст, все попарно различны, а
+/// подключения стол/заголовки ведут на ожидаемые силуэты. Проверка —
+/// чистая арифметика над статиками, поверхности не трогает; тот же код
+/// гоняет хост-тест `tools/wp142_icons_test.rs`.
+pub fn self_test() -> Result<(), &'static str> {
+    for (i, (name, icon)) in USED.iter().enumerate() {
+        if icon.iter().all(|&row| row == 0) {
+            return Err("used icon bitmap is empty");
+        }
+        for (other_name, other) in &USED[i + 1..] {
+            if name == other_name || icon == other {
+                return Err("used icon bitmaps are not pairwise distinct");
+            }
+        }
+    }
+    // Стол: dir/txt/elf/прочий файл — четыре разных силуэта.
+    let desk = [for_desk_kind(0), for_desk_kind(1), for_desk_kind(2), for_desk_kind(3)];
+    let want = [&FILE, &FOLDER, &TERMINAL, &NOTE];
+    for i in 0..desk.len() {
+        if !core::ptr::eq(desk[i], want[i]) {
+            return Err("desk kind icon mapping");
+        }
+        for j in i + 1..desk.len() {
+            if desk[i] == desk[j] {
+                return Err("desk kind icons are not distinct");
+            }
+        }
+    }
+    // Заголовки/лаунчер/панель: Files — папка, а не лист; неизвестное
+    // окно — лист.
+    let titles = [
+        ("console", &TERMINAL),
+        ("notes", &NOTE),
+        ("paint", &BRUSH),
+        ("files", &FOLDER),
+        ("sysinfo", &GAUGE),
+        ("settings", &GEAR),
+        ("shutdown", &POWER),
+        ("unknown-window", &FILE),
+    ];
+    for (title, want) in titles {
+        if !core::ptr::eq(for_title(title), want) {
+            return Err("title icon mapping");
+        }
+    }
+    Ok(())
+}

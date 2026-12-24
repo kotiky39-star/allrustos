@@ -34,6 +34,9 @@ pub struct Entry { pub name: String, pub kind: u8 }
 static LIST: SpinLock<Vec<Entry>> = SpinLock::new("deskicons", Vec::new());
 static GEN: AtomicU64 = AtomicU64::new(0);
 static SEL: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// WP14.2: значок под курсором (usize::MAX — ни одного). Ставит
+/// композитор каждый кадр; смена бампит generation, как выбор.
+static HOVER: AtomicUsize = AtomicUsize::new(usize::MAX);
 static PEND_NAME: SpinLock<Option<String>> = SpinLock::new("deskicons-pend", None);
 
 pub fn generation() -> u64 { GEN.load(Ordering::Relaxed) }
@@ -154,12 +157,20 @@ pub fn draw(s: &mut Surface) {
     let bottom = s.height().saturating_sub(crate::desktop::TASKBAR_HEIGHT);
     let list = LIST.lock();
     let sel = SEL.load(Ordering::Relaxed);
+    let hover = HOVER.load(Ordering::Relaxed);
     for (i, e) in list.iter().enumerate() {
         let (cx, cy) = pos_of(i, cols);
         if cy + BOX_H > bottom { break; }
-        let ic = match e.kind { 1 => &icons::FOLDER, 3 => &icons::NOTE, _ => &icons::FILE };
-        icons::draw(s, cx + (BOX_W - 16) / 2, cy + 4, ic, theme::text());
-        if i == sel { gfx::rect_rounded_outline(s, cx, cy, BOX_W, BOX_H, theme::radius::MD, theme::accent()); }
+        // WP14.2: .elf — терминал, каталог — папка, .txt — заметка
+        // (icons::for_desk_kind, различимость проверяет icons::self_test).
+        icons::draw(s, cx + (BOX_W - 16) / 2, cy + 4, icons::for_desk_kind(e.kind), theme::text());
+        // Состояния без плашки за подписью (docs/DESIGN.md): выбран —
+        // акцентная обводка ячейки, наведение — нейтральная border_strong.
+        if i == sel {
+            gfx::rect_rounded_outline(s, cx, cy, BOX_W, BOX_H, theme::radius::MD, theme::accent());
+        } else if i == hover {
+            gfx::rect_rounded_outline(s, cx, cy, BOX_W, BOX_H, theme::radius::MD, theme::border_strong());
+        }
         // WP14.3: подпись центрируется под значком, длинные имена — две
         // строки; ink выбирает контрастный штрих по фону, плашки нет.
         let (first, second) = label_lines(&e.name);
@@ -192,6 +203,32 @@ pub fn select(i: Option<usize>) {
         GEN.fetch_add(1, Ordering::Relaxed);
         window::bump();
     }
+}
+
+/// WP14.2: наведение курсора на значок. Композитор вызывает каждый кадр
+/// с результатом hit (и None, когда курсор над окном/меню); перерисовка
+/// обоев — только при смене ячейки, как у выбора.
+pub fn set_hover(i: Option<usize>) {
+    let v = i.unwrap_or(usize::MAX);
+    if HOVER.load(Ordering::Relaxed) != v {
+        HOVER.store(v, Ordering::Relaxed);
+        GEN.fetch_add(1, Ordering::Relaxed);
+        window::bump();
+    }
+}
+
+/// WP15.5: объект закрепления для иконки: каталог, .elf-приложение или
+/// файл, с абсолютным путём корня.
+pub fn pin_target(i: usize) -> Option<(crate::pins::Kind, String)> {
+    let l = LIST.lock();
+    l.get(i).map(|e| {
+        let kind = match e.kind {
+            1 => crate::pins::Kind::Dir,
+            2 => crate::pins::Kind::App,
+            _ => crate::pins::Kind::File,
+        };
+        (kind, alloc::format!("/{}", e.name))
+    })
 }
 
 /// Двойной клик / Open: каталог -> files, .txt -> notes, .elf -> spawn.

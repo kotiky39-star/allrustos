@@ -473,6 +473,8 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	build/boot-health-test/suite
 	rustc --edition=2024 --test -D warnings tools/wp122_input_test.rs --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib -o build/wp122-input-test
 	build/wp122-input-test
+	rustc --edition=2024 --test -D warnings tools/wp142_icons_test.rs -o build/wp142-icons-test
+	build/wp142-icons-test
 	rustc --edition=2024 --test tools/wp165_cert_test.rs -o build/wp165-cert-test
 	build/wp165-cert-test
 	python3 -B tools/wp166_preview_fixtures.py

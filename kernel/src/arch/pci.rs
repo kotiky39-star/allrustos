@@ -116,6 +116,38 @@ pub fn find(class: u8, subclass: u8) -> Option<PciDevice> {
     None
 }
 
+/// WP13.2: как `find`, но с prog-if (xHCI: class 0x0C, subclass 0x03,
+/// prog-if 0x30; EHCI/OHCI/UHCI того же класса не подходят).
+pub fn find_prog(class: u8, subclass: u8, prog_if: u8) -> Option<PciDevice> {
+    for dev in 0..32u8 {
+        for func in 0..8u8 {
+            let id = read32(0, dev, func, 0);
+            if id == 0xFFFF_FFFF || id == 0 {
+                if func == 0 {
+                    break;
+                }
+                continue;
+            }
+            let class_rev = read32(0, dev, func, 0x08);
+            if (class_rev >> 24) as u8 == class
+                && (class_rev >> 16) as u8 == subclass
+                && (class_rev >> 8) as u8 == prog_if
+            {
+                return Some(PciDevice {
+                    bus: 0,
+                    dev,
+                    func,
+                    vendor: (id & 0xFFFF) as u16,
+                    device: ((id >> 16) & 0xFFFF) as u16,
+                    class,
+                    subclass,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// WP6.3: находит устройство по vendor/device на нулевой шине (virtio-blk).
 pub fn find_ids(vendor: u16, device: u16) -> Option<PciDevice> {
     for dev in 0..32u8 {

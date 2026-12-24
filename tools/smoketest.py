@@ -23,7 +23,9 @@ from wp86_wide_verify import work_receipt
 from wp124_visual import check_guest as check_wp124_guest
 from wp157_desktop_top import STEPS as WP157_STEPS, check_guest as check_wp157_guest
 from wp154_windows import STEPS as WP154_STEPS, check_guest as check_wp154_guest
+from wp156_launcher import STEPS as WP156_STEPS, check_guest as check_wp156_guest
 from wp1512_frames import check_guest as check_wp1512_guest
+from wp155_pinning import STEPS as WP155_STEPS, check_guest as check_wp155_guest, check_restart as check_wp155_restart
 from boot_health_smoke import STEPS as BOOT_HEALTH_STEPS, check_guest as check_boot_health_guest
 from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as check_assistant_preview
 
@@ -106,7 +108,7 @@ def launcher_notes_mouse_points(log):
 
 
 class Machine:
-    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000", local_net=None):
+    def __init__(self, args, workdir, disk="ahci", hostfwd=None, netdev="e1000", local_net=None, usb=False):
         self.log_path = os.path.join(workdir, "serial.log")
         self.sock_path = os.path.join(workdir, "monitor.sock")
         # WP6.3: диск можно подключить через AHCI (по умолчанию), virtio-blk или NVMe.
@@ -142,8 +144,15 @@ class Machine:
             netdev_str = "user,id=net0" + (f",hostfwd=tcp:127.0.0.1:{hostfwd}-:7" if hostfwd else "")
             net_args = (["-netdev", netdev_str, "-device", "virtio-net-pci,netdev=net0"]
                         if netdev == "virtio" else ["-netdev", netdev_str, "-device", "e1000,netdev=net0"])
+        # WP13.2: фаза usb добавляет qemu-xhci и, при usb=True, USB-клавиатуру
+        # на его шине. При usb="xhci" только контроллер: sendkey QEMU уводит
+        # в usb-kbd вместо PS/2, поэтому shell-команды до HID (13.2.3)
+        # печатаются во второй загрузке без клавиатуры.
+        usb_args = (["-device", "qemu-xhci,id=xhci"] +
+                    (["-device", "usb-kbd,bus=xhci.0"] if usb is True else [])
+                    if usb else [])
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
-               "-cpu", "qemu64,+smep,+smap,+rdrand"] + shlex.split(args.firmware) + disk_args + net_args + [
+               "-cpu", "qemu64,+smep,+smap,+rdrand"] + shlex.split(args.firmware) + disk_args + net_args + usb_args + [
             "-no-reboot", "-display", "none",
             "-serial", f"file:{self.log_path}",
             "-monitor", f"unix:{self.sock_path},server,nowait",
@@ -363,7 +372,7 @@ def main():
     ap.add_argument("--keep-log", default="build/test-serial.log")
     ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
-    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio (набор boot всегда включается)")
+    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
     ap.add_argument("--wp163-root-observation", action="store_true",
@@ -673,6 +682,7 @@ def main():
         "WP8.6: pinned work and reap on every CPU": {"smp"},
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
+        "cpuinfo idle mode": {"boot", "smp"},
         "disk bench": {"fs", "smp"},
         "disk irq completion": {"fs"},
         "data cache": {"fs"},
@@ -859,6 +869,10 @@ def main():
         ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 10),
         # WP7.4: RX/TX обслуживаются по прерыванию (netd спит до IRQ).
         ("e1000 irq delivery", "cpuinfo\n", "re:e1000 (msi|irq): .*[1-9][0-9]* interrupts", 10),
+        # WP13.2.1: без -device qemu-xhci главная фаза честно без USB.
+        # Шаг после net-шагов: печатаемый шаг сдвигает mark за boot-строку
+        # "net: backend e1000", которую проверяет шаг выше по журналу.
+        ("xhci absent without device", "usb\n", "usb: no xHCI controller", 10),
         # WP9.6.2: stop/start встроенного e1000 (quiesce DMA): ping работает
         # выше, после stop честно отказывает, после start снова 3 received.
         # Линк после сброса поднимается ~1 с, ARP-резолв ждёт до 1.5 с на
@@ -1330,6 +1344,10 @@ def main():
              f"WP86 WORK END seed={wp86_seed} slots={n}", min(650, max(90, n * 3)))] if wp86_seed is not None else []),
         ("tlb runtime shootdown", "cpuinfo\n", "re:tlb: AP shootdown active", 15),
         ("ahci msi interrupts", "cpuinfo\n", "re:ahci msi: vector 0x46, [1-9][0-9]* interrupts", 5),
+        # WP13.4: режим простоя виден в cpuinfo; обе ветки честные —
+        # mwait при MONITOR/MWAIT, иначе честный hlt (mwait unsupported).
+        ("cpuinfo idle mode", "cpuinfo\n",
+         r"re:idle: (mwait \(monitor line [0-9]+B, C1\)|hlt \(mwait unsupported\)) entries mwait=[0-9]+ hlt=[0-9]+", 5),
         # WP6.2: многосекторное чтение и завершение команд по прерыванию (без опроса).
         ("disk bench", "diskbench\n", "disk bench: 512 KiB in", 60),
         ("disk irq completion", None, "re:[1-9][0-9]* irq-completed commands", 15),
@@ -1660,9 +1678,26 @@ def main():
             for name, marker in WP154_STEPS.items():
                 record(name, True, "gui", marker, skip=True, elapsed=0.0)
 
+        # WP15.6: лаунчер — русские подписи кадром, все 4 пункта кликами
+        # поверх консоли открывают и закрывают окна, клик мимо и Esc
+        # закрывают панель без запуска.
+        if selected is None or "gui" in selected:
+            check_wp156_guest(machine, report)
+        else:
+            for name, marker in WP156_STEPS.items():
+                record(name, True, "gui", marker, skip=True, elapsed=0.0)
+
         # WP15.12+WP12.1: эталонные кадры стола/Пульта обеих тем с масками
         # часов и значков, отрицательный контроль, глифы echo «Привет».
         check_wp1512_guest(machine, report, record, selected)
+
+        # WP15.5: закрепление файла/папки из меню значков и приложения из
+        # лаунчера; хранение и unpin докажет перезапуск гостя ниже.
+        if selected is None or "gui" in selected:
+            check_wp155_guest(machine, report)
+        else:
+            for name, marker in WP155_STEPS.items():
+                record(name, True, "gui", marker, skip=True, elapsed=0.0)
 
         time.sleep(1.0)
         shot = machine.screenshot(os.path.abspath(args.screenshot))
@@ -1692,6 +1727,10 @@ def main():
     if re.search(r"KERNEL PANIC|CPU EXCEPTION|nested kernel panic", machine.text()):
         record("kernel panic or kernel-mode exception in the log", False, "boot")
     record_init_ready(machine, "main", "boot")
+
+    # WP15.5: перезапуск гостя на том же образе — закрепления пережили,
+    # клики запускают, unpin убирает плитки и очищает хранилище.
+    check_wp155_restart(args, Machine, record, selected)
 
     # ============ WP3.3: crash dump через перезагрузки ============
     # Тот же образ загружается ещё трижды: паника пишет дамп сырыми секторами
@@ -1822,6 +1861,77 @@ def main():
         if fatal.search(m.text()):
             record("nvme: unexpected kernel panic or exception", False, "nvme")
         record_init_ready(m, "nvme", "nvme")
+
+    def usb_phase():
+        """WP13.2.1: qemu-xhci + usb-kbd, затем qemu-xhci без клавиатуры.
+
+        Приёмка подэтапа: контроллер найден по PCI, поднят (halt/reset/
+        кольца/старт), No-Op команда завершилась событием из кольца,
+        порт с usb-kbd виден connected, устройство перечислено, ввод
+        с USB-клавиатуры работает (13.2.3: sendkey QEMU при живом
+        usb-kbd идёт в него, а не в PS/2). Shell `usb` без устройства
+        проверяется второй загрузкой с одним контроллером.
+        """
+        ctrl = (r"re:xhci: [0-9a-f]{4}:[0-9a-f]{4} BAR 0x[0-9a-f]+ version "
+                r"[0-9]+\.[0-9a-f]{2} slots [1-9][0-9]*/[1-9][0-9]* ports "
+                r"[1-9][0-9]* intrs [1-9][0-9]* ctx (32|64)B, running, NoOp OK")
+        boots = [
+            ("usb", True, [
+                ("usb: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("usb: xhci controller running, noop ok", None, ctrl, 10),
+                ("usb: kbd port connected at boot", None,
+                 r"re:xhci: port [1-9][0-9]* connected speed=(full|low|high|super)", 10),
+                # WP13.2.2: перечисление — слот, VID:PID, EP0, конфигурация.
+                ("usb: device enumerated", None,
+                 r"re:xhci: device slot [1-9][0-9]* port [1-9][0-9]* speed=(full|low|high|super) vid:pid=[0-9a-f]{4}:[0-9a-f]{4} usb=[0-9]+\.[0-9a-f]{2} class=[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2} ep0=[0-9]+ config=[1-9][0-9]* interfaces=[1-9][0-9]*", 10),
+                ("usb: hid boot keyboard found", None,
+                 r"re:xhci: hid boot keyboard interface [0-9]+ ep 0x8[0-9a-f] maxpacket=[0-9]+ interval=[0-9]+ active", 10),
+                ("usb: usbkbd task started", None, "usbkbd started (pid", 10),
+                # WP13.2.3: sendkey QEMU при живом usb-kbd идёт в него, а не
+                # в PS/2 (проверено негативом 13.2.1: shell молчал), поэтому
+                # исполненная команда доказывает ввод именно через USB HID.
+                ("usb: hid echo typed via usb-kbd", "echo usb-hid-ok\n",
+                 r"re:^usb-hid-ok$", 20),
+                ("usb: hid shift typed via usb-kbd", "echo USB-HID-OK\n",
+                 r"re:^USB-HID-OK$", 20),
+                ("usb: hid shell status reports", "usb\n",
+                 r"re:usb: hid boot keyboard interface [0-9]+ ep 0x8[0-9a-f] maxpacket=[0-9]+ interval=[0-9]+ active reports=[1-9][0-9]*", 20),
+            ]),
+            ("usb-xhci", "xhci", [
+                ("usb-xhci: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("usb-xhci: controller running, noop ok", None, ctrl, 10),
+                ("usb-xhci: no ports connected", None,
+                 "xhci: ports: none connected", 10),
+                ("usb-xhci: shell status", "usb\n",
+                 r"re:usb: xHCI [0-9a-f]{4}:[0-9a-f]{4} version .* running noop=ok events=[1-9][0-9]*", 15),
+                ("usb-xhci: shell zero connected, pending honest", None,
+                 r"re:usb: 0 of [1-9][0-9]* ports connected; mass storage pending \(WP13\.2\.4\)", 10),
+                ("usb-xhci: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
+        ]
+        for label, usb, steps_u in boots:
+            log_keep = args.keep_log.replace(".log", f"-{label}.log")
+            m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"), usb=usb)
+            try:
+                for name, keys, expect, timeout in steps_u:
+                    if keys is not None:
+                        m.mark()
+                        m.type(keys)
+                    ok = m.wait_for(expect, timeout)
+                    record(name, ok, "usb", expect)
+                    if not ok and keys is None and expect == ROOT_PROMPT_EXPECT:
+                        break
+            finally:
+                m.stop()
+                try:
+                    with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                        dst.write(src.read())
+                    print(f"serial log: {log_keep}")
+                except OSError:
+                    pass
+            if fatal.search(m.text()):
+                record(f"{label}: unexpected kernel panic or exception", False, "usb")
+            record_init_ready(m, label, "usb")
 
     def tcp_phase():
         """WP7.1: отдельный запуск QEMU с hostfwd и TCP-эхо tcpdemo на порту 7."""
@@ -1974,6 +2084,8 @@ def main():
         tcp_phase()
     if should_run("virtio-net"):
         virtio_net_phase()
+    if should_run("usb"):
+        usb_phase()
 
     if wp87 is not None:
         from wp87_regression import after_smoke
