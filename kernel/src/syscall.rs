@@ -132,8 +132,10 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_GETPID => Ok(u64::from(scheduler::current_pid())),
         SYS_GETPPID => Ok(u64::from(scheduler::with_current(|t| t.parent))),
         SYS_SLEEP => {
-            time::sleep_ms(a1.min(86_400_000));
-            if scheduler::current_killed() { Err(errno::EINTR) } else { Ok(0) }
+            match time::sleep_native(a1.min(86_400_000)) {
+                scheduler::SleepOutcome::Elapsed => Ok(0),
+                scheduler::SleepOutcome::Interrupted => Err(errno::EINTR),
+            }
         }
         SYS_WAIT => sys_wait(a1 as i64, a2),
         SYS_UPTIME => Ok(time::uptime_ms()),

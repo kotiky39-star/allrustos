@@ -335,7 +335,7 @@ fn blit_rect(s: &WinSnap, full: bool) -> (i32, i32, usize, usize) {
 
 /// Пересобрать backbuffer: обои -> видимые окна по z -> панель задач.
 ///
-/// F1: если раскладка кадра не изменилась ([`same_layout`]), обои НЕ
+/// F1: если и обои, и раскладка кадра прежние, обои НЕ
 /// перерисовываются, а окна blit'ятся начиная с первого изменившегося и ВСЕ
 /// выше него по z (иначе верхнее окно было бы затёрто нижним). Всё, что ниже,
 /// в backbuffer ещё корректно — он живёт между кадрами.
@@ -357,8 +357,9 @@ fn rebuild(
     cur: &[WinSnap],
     cache: &mut Vec<WinSnap>,
     shadows: &mut Vec<ShadowMask>,
+    partial: bool,
 ) {
-    if same_layout(cache, cur) {
+    if partial {
         // Частичная пересборка с окклюзией (F2-fix3):
         //  * mark — изменившиеся окна И все верхние, перекрывающие их;
         //  * force — верхнее помеченное окно, перекрывающее помеченное нижнее,
@@ -415,8 +416,7 @@ fn rebuild(
             }
         }
     } else {
-        // Полная: раскладка изменилась (окно создано/закрыто/сдвинуто/
-        // сменился фокус или z) — под окнами могли открыться обои.
+        // Полная: изменились обои, значки или раскладка окон.
         bb.blit_all(wallpaper, 0, 0);
         for s in cur {
             // WP15.3: тень окна под его телом (см. draw_window_shadow).
@@ -532,6 +532,9 @@ extern "C" fn compositor_main(_arg: u64) {
     let mut last_wgen = u64::MAX;
     let mut last_theme_gen = theme::generation();
     let mut last_icons_gen = crate::deskicons::generation();
+    // Пустой список окон — тоже допустимая раскладка. Отдельно помним,
+    // какой слой обоев с подписями уже попал в backbuffer.
+    let mut shown_wallpaper = None;
     // F1: раскладка прошлого кадра (для частичной пересборки).
     let mut cache: Vec<WinSnap> = Vec::new();
     // WP15.3: кэш размытых теневых масок (см. ShadowMask). Живёт в задаче
@@ -563,7 +566,6 @@ extern "C" fn compositor_main(_arg: u64) {
             last_theme_gen = tgen;
             desktop::draw_wallpaper(&mut wallpaper);
             crate::deskicons::draw(&mut wallpaper);
-            cache.clear();
             shadows.clear();
         }
         let igen = crate::deskicons::generation();
@@ -571,7 +573,6 @@ extern "C" fn compositor_main(_arg: u64) {
             last_icons_gen = igen;
             desktop::draw_wallpaper(&mut wallpaper);
             crate::deskicons::draw(&mut wallpaper);
-            cache.clear();
         }
         let now = crate::time::uptime_ms();
         let clock_ticked = now.saturating_sub(last_clock) >= 1000;
@@ -590,18 +591,19 @@ extern "C" fn compositor_main(_arg: u64) {
         let shape_changed = resize_cursor != prev_resize_cursor;
         prev_resize_cursor = resize_cursor;
 
-                let wgen_changed = wgen != last_wgen;
+        let wgen_changed = wgen != last_wgen;
+        let wallpaper_changed = shown_wallpaper != Some(wallpaper.generation());
         let mut rebuilt = false;
-        if wgen_changed || clock_ticked || hint_changed {
+        if wgen_changed || clock_ticked || hint_changed || wallpaper_changed {
             let cur = snapshot_windows();
-            let same = same_layout(&cache, &cur);
+            let partial = !wallpaper_changed && same_layout(&cache, &cur);
             let due = now
                 .saturating_sub(LAST_REBUILD_MS.load(core::sync::atomic::Ordering::Relaxed))
                 >= REBUILD_MIN_MS;
             // Полная пересборка дорога (blit всех окон под замком с закрытыми
             // IRQ), поэтому ограничена REBUILD_MIN_MS. Частичная дешёвая —
             // её не ограничиваем: иначе рисование в окне lag'ало бы на 30 мс.
-            if same || due {
+            if partial || due {
                 // C2b: на панели кнопки окон (focus/minimized), поэтому
                 // перерисовываем её при любой пересборке кадра.
                 desktop::draw_taskbar(&mut taskbar);
@@ -612,7 +614,8 @@ extern "C" fn compositor_main(_arg: u64) {
                     last_clock = now;
                 }
                 LAST_REBUILD_MS.store(now, core::sync::atomic::Ordering::Relaxed);
-                rebuild(&mut backbuffer, &wallpaper, &taskbar, h, &cur, &mut cache, &mut shadows);
+                rebuild(&mut backbuffer, &wallpaper, &taskbar, h, &cur, &mut cache, &mut shadows, partial);
+                shown_wallpaper = Some(wallpaper.generation());
                 fb.blit_surface_all(&backbuffer, 0, 0);
                 last_wgen = wgen;
                 last_hint = hint;

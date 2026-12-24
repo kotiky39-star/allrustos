@@ -33,6 +33,11 @@ KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
 USER_PROGRAMS := hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv
+WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
+WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
+ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
+USER_PROGRAMS += pmsleep
+endif
 USER_ELFS := $(addprefix $(USER_DIR)/,$(USER_PROGRAMS))
 MKIMAGE := target/$(HOST)/release/mkimage
 DISK_FILES := $(shell find disk -type f 2>/dev/null | sed 's/ /\\ /g')
@@ -123,7 +128,7 @@ stub:
 	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi
 
 user:
-	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins
+	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins $(if $(WP87_EDGE_WIDE),--features wp87-edge-wide)
 
 tools:
 	$(CARGO) build -p mkimage --release --target $(HOST)

@@ -107,6 +107,8 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
             _ => cpu::halt_forever(),
         }
     }
+    #[cfg(feature="wp87-exact")]
+    crate::time::precise::ap_fence();
     loop {
         crate::scheduler::schedule();
         cpu::enable_and_hlt();
@@ -114,6 +116,16 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
 }
 /// Готовит трамплин и временные таблицы, шлёт INIT-SIPI-SIPI, ждёт online.
 pub fn init() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::fenced() {
+        crate::time::precise::release();
+        return;
+    }
+    admit();
+}
+
+/// Транзакция могла допустить простаивающие CPU до создания служб.
+pub(crate) fn admit() {
     let Some(info) = crate::acpi::info() else { return };
     let Some(bsp) = apic::nmi_hardware_id() else {
         crate::log_warn!("SMP: LAPIC identity unavailable");
@@ -241,6 +253,19 @@ pub fn init() {
 /// В отличие от [`reschedule_others`] не зависит от контекста: шлётся тому,
 /// чья задача разбужена (см. `scheduler::wake_task`).
 pub fn reschedule_cpu(slot: u32) {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() {
+        let pc = percpu::current();
+        if slot==pc.cpu_id {
+            pc.need_resched.store(true,Ordering::Relaxed);
+        } else if slot==0 || is_ap_irq_ready(slot) {
+            let Some(dest)=percpu::apic_for_slot(slot) else{panic!("missing timer owner")};
+            if !apic::send_ipi(dest,crate::interrupts::VECTOR_RESCHED){
+                panic!("lost tickless reschedule IPI");
+            }
+        }
+        return;
+    }
     if is_ap_irq_ready(slot) && let Some(id) = percpu::apic_for_slot(slot) && id != apic::id() {
         let _ = apic::send_ipi(id, crate::interrupts::VECTOR_RESCHED);
     }
@@ -254,7 +279,11 @@ pub fn reschedule_cpu(slot: u32) {
 /// AP пока не исполняет задач (guard в scheduler::on_trap_exit) — это
 /// инфраструктура для 1.1f-d, а не работающий SMP-планировщик.
 pub fn reschedule_others() {
+    #[cfg(feature="wp87-exact")]
+    if crate::time::precise::active() && percpu::current().cpu_id!=0 {reschedule_cpu(0);}
     for slot in 1..CPU_SLOTS as u32 {
+        #[cfg(feature="wp87-exact")]
+        if crate::time::precise::active() && slot==percpu::current().cpu_id {continue;}
         reschedule_cpu(slot);
     }
 }
