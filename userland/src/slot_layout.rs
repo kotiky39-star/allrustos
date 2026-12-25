@@ -1,4 +1,5 @@
-//! Read-only preview of a narrow, experimental QAH A/B GPT image profile.
+//! Narrow, experimental QAH A/B GPT image profile: read-only preview plus
+//! the region map the WP16.3 stage-ab writer is confined to.
 //! CRC32 and mirrored metadata only establish structural consistency.
 use abi::gpt_geometry::{self as gpt, CheckError, EntryView, ReadSectors512, Scratch};
 pub use abi::gpt_geometry::{Region, SECTOR};
@@ -12,10 +13,16 @@ const SYSTEM_B: [u8; 16] = [
 const USER_DATA: [u8; 16] = [
     0x95, 0x74, 0x69, 0xc1, 0x5b, 0xcb, 0x7d, 0x4d, 0x98, 0x94, 0xdd, 0xb5, 0x51, 0x7c, 0x25, 0x04,
 ];
-const ROLES: [([u8; 16], &[u8]); 3] = [
+// QAH-BOOTCTRL type GUID eab8b62f-534b-5bc7-a49f-94811b83375e
+// (uuid5 of "qah-os/bootctrl"); holds the two boot-control record copies.
+const BOOTCTRL: [u8; 16] = [
+    0x2f, 0xb6, 0xb8, 0xea, 0x4b, 0x53, 0xc7, 0x5b, 0xa4, 0x9f, 0x94, 0x81, 0x1b, 0x83, 0x37, 0x5e,
+];
+const ROLES: [([u8; 16], &[u8]); 4] = [
     (SYSTEM_A, b"QAH-SYSTEM-A"),
     (SYSTEM_B, b"QAH-SYSTEM-B"),
     (USER_DATA, b"QAH-DATA"),
+    (BOOTCTRL, b"QAH-BOOTCTRL"),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +70,12 @@ pub enum Slot {
     B,
 }
 impl Slot {
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::A => "A",
@@ -151,7 +164,7 @@ impl From<gpt::Reject> for Reject {
     }
 }
 
-fn preview_entry(record: EntryView<'_>, roles: &mut [Option<Region>; 3]) -> Result<(), Reject> {
+fn preview_entry(record: EntryView<'_>, roles: &mut [Option<Region>; 4]) -> Result<(), Reject> {
     for (i, (kind, name)) in ROLES.iter().enumerate() {
         let label_ok = utf16_matches(record.name_utf16le, name);
         if record.type_guid == *kind {
@@ -167,25 +180,52 @@ fn preview_entry(record: EntryView<'_>, roles: &mut [Option<Region>; 3]) -> Resu
     Ok(())
 }
 
+/// Every region of the profile. `bootctrl` is optional for previewing old
+/// images but required before anything may be staged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Layout {
+    pub a: Region,
+    pub b: Region,
+    pub data: Region,
+    pub bootctrl: Option<Region>,
+}
+impl Layout {
+    pub fn region(&self, slot: Slot) -> Region {
+        match slot {
+            Slot::A => self.a,
+            Slot::B => self.b,
+        }
+    }
+}
+
+pub fn capacity(region: Region) -> u64 {
+    // Structured regions have already been bounded by the fixed GPT profile.
+    (region.last_lba - region.first_lba + 1) * SECTOR as u64
+}
+
+pub fn inspect_layout(img: &mut impl Image) -> Result<Layout, Reject> {
+    let mut roles = [None; 4];
+    gpt::verify_preview(&mut FileView(img), &mut Scratch::new(), |entry| {
+        preview_entry(entry, &mut roles)
+    })
+    .map_err(|error| match error {
+        CheckError::Structure(why) => Reject::from(why),
+        CheckError::PreviewPolicy(why) => why,
+    })?;
+    let [Some(a), Some(b), Some(data), bootctrl] = roles else {
+        return Err(Reject::Roles);
+    };
+    Ok(Layout { a, b, data, bootctrl })
+}
+
 pub fn inspect(img: &mut impl Image, req: &Request) -> Result<Preview, Reject> {
     if req.required_bytes == 0 || req.candidate_sequence == 0 {
         return Err(Reject::Arguments);
     }
-    let mut roles = [None; 3];
-    gpt::verify_preview(&mut FileView(img), &mut Scratch::new(), |entry| preview_entry(entry, &mut roles))
-        .map_err(|error| match error {
-            CheckError::Structure(why) => Reject::from(why),
-            CheckError::PreviewPolicy(why) => why,
-        })?;
-    let [Some(a), Some(b), Some(_data)] = roles else {
-        return Err(Reject::Roles);
-    };
-    let (inactive, region) = match req.assumed_active {
-        Slot::A => (Slot::B, b),
-        Slot::B => (Slot::A, a),
-    };
-    // Structured regions have already been bounded by the fixed GPT profile.
-    let capacity = (region.last_lba - region.first_lba + 1) * SECTOR as u64;
+    let layout = inspect_layout(img)?;
+    let inactive = req.assumed_active.other();
+    let region = layout.region(inactive);
+    let capacity = capacity(region);
     Ok(Preview {
         inactive,
         region,

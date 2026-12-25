@@ -15,6 +15,18 @@ Notes сравнивается с кадром сфокусированного 
 от окна (строка Notes «...quits» при сдвиге журнала загрузки), ярче
 фона и тенью не является. Часы, панель и курсор полосы не задевают
 (курсор паркуется в одной точке на обоих кадрах).
+
+KVM-прогон 2026-12-24 (145075d, SMP=4 и SMP=8): diff ровно 49 px в
+обоих, на TCG — 0. Перерисовка GUI-консоли отстаёт от serial: строка
+Notes в кадре сфокусированного окна появляется позже serial-ack
+(видно и на TCG evidence), значит и `clear` может ещё не перерисоваться
+к базовому кадру — тогда в полосах остаются глифы доочистки, а в
+сфокусированном кадре их уже нет, и они считаются «потемневшими».
+Поэтому базовый кадр обязан доказать очистку: полосы целиком равны
+фону консоли (DEFAULT_BG), а оба сравниваемых кадра — быть стабильными
+в полосах между двумя снимками. Порог diff==0 не меняется. При diff!=0
+координаты потемневших пикселей пишутся в detail и в evidence
+(shadow-band-diff.txt), чтобы следующий прогон дал точную картину.
 """
 from pathlib import Path
 import tempfile
@@ -37,6 +49,7 @@ RESIZED_CLOSE = (634, 121)     # кнопка Close окна шириной 455
 BORDER = (0x2A, 0x30, 0x44)
 BORDER_STRONG = (0x67, 0x6F, 0x8A)
 SURFACE = (0x14, 0x17, 0x22)
+CONSOLE_BG = (0x0C, 0x0F, 0x16)  # kernel console DEFAULT_BG
 ACCENT = (0x4F, 0xD1, 0xB5)
 OLD_ACTIVE_BORDER = (0x3A, 0x77, 0x76)  # accent 45% поверх border (было)
 
@@ -69,21 +82,64 @@ def count_color(frame, rect, color):
                if pixel(frame, xx, yy) == color)
 
 
-def band_diff(baseline, frame):
-    """Число потемневших пикселей в полосах вокруг окна (тень).
+def band_diff_points(baseline, frame):
+    """Потемневшие пиксели полос: [(x, y, baseline_rgb, frame_rgb)].
 
     Яркие пиксели нового текста консоли тенью не считаются: тень
     только затемняет фон к чёрному.
     """
-    diff = 0
+    points = []
     for x, y, w, h in SHADOW_BANDS:
         for yy in range(y, y + h):
             row = 3 * (yy * WIDTH + x)
             for xx in range(w):
                 i = row + 3 * xx
                 if sum(frame[i:i + 3]) < sum(baseline[i:i + 3]):
-                    diff += 1
-    return diff
+                    points.append((x + xx, yy, tuple(baseline[i:i + 3]),
+                                   tuple(frame[i:i + 3])))
+    return points
+
+
+def band_diff(baseline, frame):
+    """Число потемневших пикселей в полосах вокруг окна (тень)."""
+    return len(band_diff_points(baseline, frame))
+
+
+def bands_identical(a, b):
+    """Полосы двух кадров попиксельно равны (кадр дорисовался/устоялся)."""
+    for x, y, w, h in SHADOW_BANDS:
+        for yy in range(y, y + h):
+            row = 3 * (yy * WIDTH + x)
+            if a[row:row + 3 * w] != b[row:row + 3 * w]:
+                return False
+    return True
+
+
+def band_non_bg(frame):
+    """Пиксели полос, не равные фону консоли: [(x, y, rgb)].
+
+    После `clear` полосы (внутри консоли, ниже строки приглашения)
+    обязаны быть чистым фоном; не-фон — ещё не перерисованный текст.
+    """
+    points = []
+    for x, y, w, h in SHADOW_BANDS:
+        for yy in range(y, y + h):
+            for xx in range(x, x + w):
+                rgb = pixel(frame, xx, yy)
+                if rgb != CONSOLE_BG:
+                    points.append((xx, yy, rgb))
+    return points
+
+
+def describe_points(points, limit=12):
+    """Краткая диагностика точек для detail: число, bbox, первые координаты."""
+    if not points:
+        return "none"
+    xs = [pt[0] for pt in points]
+    ys = [pt[1] for pt in points]
+    head = " ".join(f"({pt[0]},{pt[1]})" for pt in points[:limit])
+    return (f"{len(points)} px bbox x{min(xs)}..{max(xs)} "
+            f"y{min(ys)}..{max(ys)} first: {head}")
 
 
 def notes_frame(frame):
@@ -104,6 +160,26 @@ def wait_frame(machine, predicate, timeout=8.0):
             return frame, True, detail
         time.sleep(0.3)
     return frame, False, detail
+
+
+def wait_stable_frame(machine, predicate, timeout=10.0):
+    """Predicate выполнен и полосы не меняются между двумя снимками.
+
+    Один снимок может застать перерисовку GUI-консоли на полпути
+    (serial уже ответил, кадр ещё нет — KVM diff 49 px 2026-12-24);
+    стабильность в полосах доказывает, что сравнивается устоявшийся
+    кадр. Часы/курсор/мигание текстового курсора полос не задевают.
+    """
+    deadline = time.monotonic() + timeout
+    previous, frame, detail = None, None, "no frame"
+    while time.monotonic() < deadline:
+        frame = capture(machine, WIDTH, HEIGHT)
+        ok, detail = predicate(frame)
+        if ok and previous is not None and bands_identical(previous, frame):
+            return frame, True, detail
+        previous = frame if ok else None
+        time.sleep(0.3)
+    return frame, False, detail + "; bands not stable"
 
 
 def check_guest(machine, report):
@@ -135,10 +211,18 @@ def check_guest(machine, report):
         machine.mark()
         machine.type("clear\n")
         cleared = machine.wait_for(ROOT_PROMPT_EXPECT, 15)
-        baseline, base_ok, base_detail = wait_frame(
-            machine, lambda f: (console_frame(f) == BORDER_STRONG
-                                and notes_frame(f) != BORDER,
-                                f"console frame {console_frame(f)}"))
+        def baseline_ready(f):
+            # Полосы целиком фон консоли: `clear` реально перерисовался,
+            # а не только ответил по serial (иначе глифы доочистки в
+            # полосах позже посчитаются «потемневшими», KVM 49 px).
+            non_bg = band_non_bg(f)
+            return (console_frame(f) == BORDER_STRONG
+                    and notes_frame(f) != BORDER and not non_bg,
+                    f"console frame {console_frame(f)} "
+                    f"band non-bg {describe_points(non_bg)}")
+
+        baseline, base_ok, base_detail = wait_stable_frame(
+            machine, baseline_ready)
         save("baseline-console", baseline)
         if not (cleared and base_ok):
             raise ValueError(f"baseline not ready: cleared={cleared} {base_detail}")
@@ -159,7 +243,7 @@ def check_guest(machine, report):
 
         # Фокус кликом по заголовку второго окна.
         click(NOTES_TITLE)
-        frame, focused, detail = wait_frame(
+        frame, focused, detail = wait_stable_frame(
             machine, lambda f: (notes_frame(f) == BORDER_STRONG
                                 and console_frame(f) == BORDER,
                                 f"notes frame {notes_frame(f)} "
@@ -170,13 +254,19 @@ def check_guest(machine, report):
         # Кадр без тени и яркой рамки — на сфокусированном окне (прежде
         # у него была самая большая тень lg и акцентная рамка 45%).
         if focused:
-            diff = band_diff(baseline, frame)
+            points = band_diff_points(baseline, frame)
+            diff = len(points)
             accent = (count_color(frame, (200, 100, 400, 300), ACCENT)
                       + count_color(frame, (80, 40, 864, 40), ACCENT))
             old = count_color(frame, (200, 100, 400, 300), OLD_ACTIVE_BORDER)
             done[0] = diff == 0 and accent == 0 and old == 0
             details[0] = (f"shadow band diff {diff} px, accent px {accent}, "
                           f"old active-border px {old}")
+            if points:
+                details[0] += f"; darkened {describe_points(points)}"
+                (evidence / "shadow-band-diff.txt").write_text(
+                    "".join(f"{x} {y} baseline{base} frame{rgb}\n"
+                            for x, y, base, rgb in points))
         else:
             details[0] = "no focused frame to check"
 

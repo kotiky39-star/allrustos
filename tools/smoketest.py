@@ -564,7 +564,7 @@ def main():
     ap.add_argument("--keep-log", default="build/test-serial.log")
     ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
-    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb,liveram,acpi,desktopsize (набор boot всегда включается)")
+    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb,liveram,acpi,desktopsize,bootrecovery (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
     ap.add_argument("--wp163-root-observation", action="store_true",
@@ -675,6 +675,12 @@ def main():
         "release preflight rejects rollback": {"ring3"},
         "release preflight rejects wrong base": {"ring3"},
         "release preflight rejects short package": {"ring3"},
+        "release verify selftest": {"ring3"},
+        "release verify signed good": {"ring3"},
+        "release verify rejects wrong key": {"ring3"},
+        "release verify rejects revoked key": {"ring3"},
+        "release verify rejects rollback": {"ring3"},
+        "release verify rejects wrong base": {"ring3"},
         "sigtest signals": {"ring3"},
         "slot preview exact capacity B": {"ring3"},
         "slot preview exact geometry A": {"ring3"},
@@ -682,6 +688,15 @@ def main():
         "slot preview overlap rejected": {"ring3"},
         "slot preview missing data rejected": {"ring3"},
         "slot preview GPT mismatch rejected": {"ring3"},
+        "stage-ab check initial": {"ring3"},
+        "stage-ab stage trial B": {"ring3"},
+        "stage-ab check trial armed": {"ring3"},
+        "stage-ab insufficient space": {"ring3"},
+        "stage-ab check trial survives shortage": {"ring3"},
+        "stage-ab wrong digest disarms": {"ring3"},
+        "stage-ab check unfinished B not selected": {"ring3"},
+        "stage-ab restage trial B": {"ring3"},
+        "stage-ab check restaged trial": {"ring3"},
         "cert inspect exact DNS metadata": {"ring3"},
         "cert inspect one wildcard label": {"ring3"},
         "cert inspect deep wildcard mismatch": {"ring3"},
@@ -1190,6 +1205,13 @@ def main():
         ("release preflight rejects rollback", "release-preflight /relcheck/old.qrf /relcheck/old.chk\n", "release preflight: rejected: Rollback", 15),
         ("release preflight rejects wrong base", "release-preflight /relcheck/good.qrf /relcheck/base.chk\n", "release preflight: rejected: Base", 15),
         ("release preflight rejects short package", "release-preflight /relcheck/short.qrf /relcheck/good.chk\n", "release preflight: rejected: Short", 15),
+        # WP16.2 signed package: Ed25519 verify, rotation/revocation, anti-downgrade.
+        ("release verify selftest", "release-verify --selftest\n", "release: invalid packages rejected", 15),
+        ("release verify signed good", "release-verify /relcheck/signed-good.qrp /relcheck/signed-good.rtp\n", "release: accepted sequence 42 version 0.16.2 key 1; not installed", 15),
+        ("release verify rejects wrong key", "release-verify /relcheck/signed-wrongkey.qrp /relcheck/signed-good.rtp\n", "release: rejected: Signature", 15),
+        ("release verify rejects revoked key", "release-verify /relcheck/signed-good.qrp /relcheck/signed-revoked.rtp\n", "release: rejected: RevokedKey", 15),
+        ("release verify rejects rollback", "release-verify /relcheck/signed-old.qrp /relcheck/signed-good.rtp\n", "release: rejected: Rollback", 15),
+        ("release verify rejects wrong base", "release-verify /relcheck/signed-good.qrp /relcheck/signed-base.rtp\n", "release: rejected: Base", 15),
         # WP16.3 isolated capacity preview: regular GPT fixture file, never a target disk.
         ("slot preview exact capacity B", 'slot-preview /slotimg/layout.img A 42 30720\n', 'slot-preview: raw-fit surplus=0; not filesystem free space; read-only; no install', 15),
         ("slot preview exact geometry A", 'slot-preview /slotimg/layout.img B 42 27000\n', 'slot-preview: raw-fit surplus=1672; not filesystem free space; read-only; no install', 15),
@@ -1197,6 +1219,22 @@ def main():
         ("slot preview overlap rejected", 'slot-preview /slotimg/overlap.img A 42 1\n', 'slot-preview: refused partition-overlap; read-only; no install', 15),
         ("slot preview missing data rejected", 'slot-preview /slotimg/missing.img A 42 1\n', 'slot-preview: refused slot-roles; read-only; no install', 15),
         ("slot preview GPT mismatch rejected", 'slot-preview /slotimg/copybad.img A 42 1\n', 'slot-preview: refused gpt-copy-mismatch; read-only; no install', 15),
+        # WP16.3 stage-ab writer on a disposable GPT image file (fixtures/
+        # stageimg, regenerated by tools/stage_ab_fixtures.py; the payload
+        # digest below is asserted by tools/stage_ab_test.rs). Sequence:
+        # arm trial B, shortage refuses before any write, a wrong digest
+        # disarms the trial and leaves B unselected, restage re-arms it.
+        ("stage-ab check initial", 'stage-ab --check /stageimg/disk.img\n', 'stage-ab: boot-control generation=1 active=A active-sequence=41 trial=none trial-sequence=0 selected=A', 15),
+        ("stage-ab stage trial B", 'stage-ab /stageimg/disk.img A 42 /stageimg/payload.bin 1c64f512d33dc329d5630f2166ea02cec7f25db05837b87f662a31be13aa99a5\n', 'stage: active slot intact', 20),
+        ("stage-ab check trial armed", 'stage-ab --check /stageimg/disk.img\n', 'stage-ab: boot-control generation=2 active=A active-sequence=41 trial=B trial-sequence=42 selected=B', 15),
+        # big.bin (40000 bytes) exceeds slot B; a two-component command
+        # would overflow the shell line buffer, so shortage uses one file.
+        ("stage-ab insufficient space", 'stage-ab /stageimg/disk.img A 43 /stageimg/big.bin ab7d1eb85e7bff477d9f4230ea692d4f14d680eedf01ccbd547e8199c1e4108a\n', 'stage-ab: refused insufficient-space; no trial committed', 15),
+        ("stage-ab check trial survives shortage", 'stage-ab --check /stageimg/disk.img\n', 'stage-ab: boot-control generation=2 active=A active-sequence=41 trial=B trial-sequence=42 selected=B', 15),
+        ("stage-ab wrong digest disarms", 'stage-ab /stageimg/disk.img A 43 /stageimg/payload.bin 1111111111111111111111111111111111111111111111111111111111111111\n', 'stage-ab: refused source-digest component=1; no trial committed', 20),
+        ("stage-ab check unfinished B not selected", 'stage-ab --check /stageimg/disk.img\n', 'stage-ab: boot-control generation=3 active=A active-sequence=41 trial=none trial-sequence=0 selected=A', 15),
+        ("stage-ab restage trial B", 'stage-ab /stageimg/disk.img A 43 /stageimg/payload.bin 1c64f512d33dc329d5630f2166ea02cec7f25db05837b87f662a31be13aa99a5\n', 'stage: active slot intact', 20),
+        ("stage-ab check restaged trial", 'stage-ab --check /stageimg/disk.img\n', 'stage-ab: boot-control generation=4 active=A active-sequence=41 trial=B trial-sequence=43 selected=B', 15),
         # WP16.5 offline diagnostic; only real DER regular files, never TLS authority.
         ("cert inspect exact DNS metadata", 'cert-inspect api.example.test /certcheck/dns.der\n', 'cert-inspect: host=api.example.test DNS SAN matches; metadata only; not authenticated; no network', 15),
         ("cert inspect one wildcard label", 'cert-inspect p.wild.example.test /certcheck/dns.der\n', 'cert-inspect: host=p.wild.example.test DNS SAN matches; metadata only; not authenticated; no network', 15),
@@ -1830,6 +1868,12 @@ def main():
                                   [] if name in {"slot preview exact capacity B", "slot preview exact geometry A"}
                                   else ["2"])
                 ok = shown and exits == expected_exits
+            if name.startswith("stage-ab ") and ok:
+                shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+                exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
+                expected_exits = (["3"] if name == "stage-ab insufficient space" else
+                                  ["2"] if name == "stage-ab wrong digest disarms" else [])
+                ok = shown and exits == expected_exits
             if name.startswith("cert inspect ") and ok:
                 shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
                 exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
@@ -1888,13 +1932,17 @@ def main():
                 except ValueError as exc:
                     print(f"WP8.6 pinned work: {exc}")
                     ok = False
-            if ok and name.startswith("release preflight "):
+            if ok and name.startswith(("release preflight ", "release verify ")):
                 # Await program completion, not just its printed result; the
                 # input command echo cannot stand in for the exact result line.
                 ok = machine.wait_for(root_prompt_after("re:^" + re.escape(expect) + "$", at_line_start=True), 5)
                 output = machine.text()[machine.offset:]
                 exits = re.findall(r"^\[exit code (\d+)\]$", output, re.M)
-                ok = ok and exits == ([] if name == "release preflight matching pin" else ["1"])
+                ok = ok and exits == ([] if name in {
+                    "release preflight matching pin",
+                    "release verify selftest",
+                    "release verify signed good",
+                } else ["1"])
             if ok and name in {"shell pipeline", "shell nested pipeline", "shell pipeline no match"}:
                 # Ignore a preceding shell prompt (the previous test may have just finished).
                 ok = machine.wait_for(root_prompt_after(expect), 5)
@@ -3255,6 +3303,126 @@ def main():
             record_init_ready(m, label, "desktopsize")
             shutil.rmtree(workdir, ignore_errors=True)
 
+    def bootrecovery_phase():
+        """WP16.4: подтверждение загрузки и откат на одноразовой копии.
+
+        Семь загрузок одного образа: stage B -> пробная загрузка B,
+        файл, boot-confirm -> известная B -> ручной откат в A, файл цел
+        -> stage B с одной попыткой -> пробная загрузка без
+        подтверждения -> автоматический откат в A с причиной -> ещё
+        загрузка A без цикла. Выбор слота загрузчиком этим не доказан
+        (WP16.3 writer/loader), доказан автомат состояния через реальные
+        перезагрузки и персистентный том.
+        """
+        workdir = tempfile.mkdtemp(prefix="cos-bootrecovery-")
+        img = os.path.join(workdir, "boot.img")
+        shutil.copyfile(args.image, img)
+        boots = [
+            ("stage", [
+                ("bootrecovery stage: uninitialized at first",
+                 "boot-status\n",
+                 "boot-status: uninitialized (no boot control state)", 15),
+                ("bootrecovery stage: arm candidate B",
+                 "boot-stage B 2\n",
+                 "boot-stage: pending=B tries=2 confirmed=A (trial on next boot)", 15),
+            ]),
+            ("trial-confirm", [
+                ("bootrecovery trial: candidate B boot consumes a try",
+                 None,
+                 "boot-control: trial boot slot B tries-left=1 confirmed=A", 10),
+                ("bootrecovery trial: save file under B",
+                 "write /wp164-data.txt saved-in-b\n",
+                 "write: 11 bytes -> /wp164-data.txt", 15),
+                ("bootrecovery confirm: health checks pass, B known-good",
+                 "boot-confirm\n",
+                 "boot-confirm: slot B confirmed known-good previous=A", 20),
+                ("bootrecovery confirm: checks reported",
+                 None,
+                 "boot-confirm: checks volumes=ok input=ok shell=ok application=ok", 5),
+            ]),
+            ("known-good-b", [
+                ("bootrecovery: confirmed B boots as known-good",
+                 None, "boot-control: known-good slot B reason=none", 10),
+                ("bootrecovery: file readable in B",
+                 "cat /wp164-data.txt\n", "saved-in-b", 15),
+                ("bootrecovery: manual rollback to A",
+                 "boot-rollback\n",
+                 "boot-rollback: known-good slot A restored reason=manual", 15),
+            ]),
+            ("back-in-a", [
+                ("bootrecovery: A boots after manual rollback",
+                 None, "boot-control: known-good slot A reason=manual", 10),
+                ("bootrecovery: data intact in A after rollback",
+                 "cat /wp164-data.txt\n", "saved-in-b", 15),
+                ("bootrecovery: status shows previous B and manual reason",
+                 "boot-status\n",
+                 r"re:boot-status: confirmed=A pending=none tries-left=0 previous=B reason=manual generation=\d+", 15),
+                ("bootrecovery: stage B with a single try",
+                 "boot-stage B 1\n",
+                 "boot-stage: pending=B tries=1 confirmed=A (trial on next boot)", 15),
+            ]),
+            ("trial-abort", [
+                ("bootrecovery abort: last trial boot of B, no confirm",
+                 None,
+                 "boot-control: trial boot slot B tries-left=0 confirmed=A", 10),
+            ]),
+            ("auto-rollback", [
+                ("bootrecovery auto: known good restored without network",
+                 None, "recovery: known good restored", 10),
+                ("bootrecovery auto: rollback line with reason",
+                 None,
+                 "boot-control: rolled back B -> A reason=trial-exhausted", 5),
+                ("bootrecovery auto: status pending cleared, reason kept",
+                 "boot-status\n",
+                 r"re:boot-status: confirmed=A pending=none tries-left=0 previous=B reason=trial-exhausted generation=\d+", 15),
+                ("bootrecovery auto: data still intact",
+                 "cat /wp164-data.txt\n", "saved-in-b", 15),
+            ]),
+            ("no-loop", [
+                ("bootrecovery: next boot is plain known-good A, no loop",
+                 None, "boot-control: known-good slot A reason=trial-exhausted", 10),
+            ]),
+        ]
+        try:
+            for label, script in boots:
+                m = Machine(args, tempfile.mkdtemp(
+                    prefix=f"cos-bootrecovery-{label}-"), image=img)
+                try:
+                    ok = m.wait_for(ROOT_PROMPT_EXPECT, 90)
+                    record(f"bootrecovery {label}: boot to shell prompt", ok,
+                           "bootrecovery", ROOT_PROMPT_EXPECT)
+                    if ok:
+                        for name, keys, expect, timeout in script:
+                            if keys is not None:
+                                m.mark()
+                                m.type(keys)
+                            record(name, m.wait_for(expect, timeout),
+                                   "bootrecovery", expect)
+                    m.mark()
+                    m.type("shutdown\n")
+                    record(f"bootrecovery {label}: shutdown",
+                           m.wait_for("Powering off...", 15),
+                           "bootrecovery", "Powering off...")
+                finally:
+                    m.stop()
+                    log_keep = args.keep_log.replace(
+                        ".log", f"-bootrecovery-{label}.log")
+                    try:
+                        with open(m.log_path, "rb") as src, \
+                                open(log_keep, "wb") as dst:
+                            dst.write(src.read())
+                        print(f"serial log: {log_keep}")
+                    except OSError:
+                        pass
+                if fatal.search(m.text()):
+                    record(f"bootrecovery {label}: unexpected kernel panic",
+                           False, "bootrecovery")
+                record_init_ready(m, f"bootrecovery-{label}", "bootrecovery")
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    if should_run("bootrecovery"):
+        bootrecovery_phase()
     if should_run("desktopsize"):
         desktopsize_phase()
     if should_run("liveram"):

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""WP16.3 PARTIAL focused guest check: GPT/A-B observation only, no installer.
+"""WP16.3 PARTIAL focused guest check: GPT/A-B observation + stage-ab writer.
 
-There is no WP16.2 signed package and no stage-ab writer in this tree, so
-this tool deliberately proves only what exists, on disposable image copies
-(never a backing block device):
+There is no WP16.2 signed package yet, so component hashes reach stage-ab
+from the command line (the manifest integration point), and the writer
+binds to a GPT image file, not the real boot disk. This tool proves what
+exists, on disposable image copies (never a backing block device):
 
   VOLUME_INVENTORY=1 KERNEL_FEATURES="wp163-boot-origin wp163-root-observation wp163-gpt-metadata" make image
   make unit   # builds build/gpt-geometry-test
@@ -14,8 +15,10 @@ this tool deliberately proves only what exists, on disposable image copies
 Boots:
   1. root/AHCI whole-disk FAT copy: boot-source line (active-slot=unknown),
      QAHROOT/1 in /proc/volumes, no QAHGPTMETA (mount succeeded), guest
-     slot-preview accept/refuse cases, write+sync, clean shutdown, reboot
-     of the same copy and byte read-back (user file intact).
+     slot-preview accept/refuse cases, stage-ab arm trial B on the
+     disposable /stageimg/disk.img, write+sync, clean shutdown, reboot of
+     the same copy: boot-control generation 2 still selects trial B, a
+     wrong-digest restage disarms it back to A, user file intact.
   2. GPT/NVMe: the same FAT filesystem as ESP partition 1 plus SYSTEM-A,
      SYSTEM-B and DATA entries. EFI boots the ESP; the kernel cannot mount
      the whole disk as FAT, so QAHGPTMETA/1 observed + boot-source
@@ -25,9 +28,11 @@ Boots:
      the exact reason, the ESP still boots (active system intact), shell
      reached. Alternate-table corruption is repaired by OVMF before the
      kernel runs (observed in TCG), so gpt-copy-mismatch is covered by the
-     host tests and guest slot-preview instead. This is an
-     observation-boundary interruption, NOT an install interruption:
-     interrupting a slot writer remains unproven until WP16.2 + stage-ab.
+     host tests and guest slot-preview instead. Interrupting the writer
+     itself at every commit boundary is modeled by the host fault-
+     injection matrix (tools/stage_ab_test.rs, in make unit); a guest
+     power cut mid-write on a real GPT disk remains unproven until the
+     kernel/stub select slots from boot control (WP16.4).
   4. Host: generated 135168-block single-ESP GPT image fed to
      build/gpt-geometry-test via QAH_GPT_FROM_MOUNT_BOUNDARY (the case
      `make unit` skips without that env var).
@@ -210,11 +215,38 @@ def root_boot(args, work):
             command(m, "slot-preview /slotimg/missing.img A 42 1",
                     "slot-preview: refused slot-roles; read-only; no install",
                     f"root{round_no} slot-preview missing data")
+            payload_sha = ("1c64f512d33dc329d5630f2166ea02cec7f25db05837b"
+                           "87f662a31be13aa99a5")
             if round_no == 1:
+                command(m, "stage-ab --check /stageimg/disk.img",
+                        "stage-ab: boot-control generation=1 active=A "
+                        "active-sequence=41 trial=none trial-sequence=0 "
+                        "selected=A", "root1 stage-ab initial")
+                command(m, f"stage-ab /stageimg/disk.img A 42 "
+                        f"/stageimg/payload.bin {payload_sha}",
+                        "stage: active slot intact", "root1 stage-ab arm B")
+                command(m, "stage-ab --check /stageimg/disk.img",
+                        "stage-ab: boot-control generation=2 active=A "
+                        "active-sequence=41 trial=B trial-sequence=42 "
+                        "selected=B", "root1 stage-ab trial armed")
                 command(m, "write /wp163.txt wp163-user-bytes",
                         ROOT_PROMPT_EXPECT, "root1 write user file")
                 command(m, "sync", "sync: done (device flush)", "root1 sync")
             else:
+                command(m, "stage-ab --check /stageimg/disk.img",
+                        "stage-ab: boot-control generation=2 active=A "
+                        "active-sequence=41 trial=B trial-sequence=42 "
+                        "selected=B",
+                        "root2 stage-ab trial survives reboot")
+                command(m, "stage-ab /stageimg/disk.img A 43 "
+                        "/stageimg/payload.bin " + "11" * 32,
+                        "stage-ab: refused source-digest component=1; "
+                        "no trial committed", "root2 stage-ab wrong digest")
+                command(m, "stage-ab --check /stageimg/disk.img",
+                        "stage-ab: boot-control generation=3 active=A "
+                        "active-sequence=41 trial=none trial-sequence=0 "
+                        "selected=A",
+                        "root2 stage-ab unfinished B not selected")
                 command(m, "cat /wp163.txt", "re:^wp163-user-bytes$",
                         "root2 user file intact after reboot")
             no_panic(m, f"root{round_no}")
@@ -351,8 +383,9 @@ def main():
                                 os.path.join(args.keep_dir, name))
         print(f"serial logs: {args.keep_dir}")
         shutil.rmtree(work, ignore_errors=True)
-    print("WP163-FOCUSED PASS (observation only; install interruption "
-          "NOT proven: no WP16.2 package, no stage-ab writer)")
+    print("WP163-FOCUSED PASS (observation + stage-ab on image files; "
+          "writer interruption modeled host-side, real-disk boot "
+          "selection and WP16.2 package NOT proven)")
     return 0
 
 

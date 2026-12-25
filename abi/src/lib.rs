@@ -10,9 +10,16 @@
 
 // WP10.2: окна случайных баз userland (ASLR) и чистая арифметика выбора.
 pub mod aslr;
+// WP16.5.1: крипто-примитивы будущего TLS (SHA-256/HMAC/HKDF/ChaCha20-Poly1305/X25519).
+pub mod crypto;
+// WP16.5.3: разбор и валидация цепочки X.509 (подписи 16.5.2, хранилище
+// корней и доверенное время — параметры вызывающего, WP16.5.4).
+pub mod x509;
 pub mod boot;
 // WP16.3: opt-in observation of the GPT volume EFI read kernel.elf from.
 pub mod boot_source;
+// WP16.4: boot-confirmation/rollback state machine (pure policy, two copies).
+pub mod boot_control;
 pub mod elf;
 // 15.5 строка 10: явный ABI модулей ядра (набор символов; docs/module-abi.md).
 pub mod module_abi;
@@ -50,3 +57,10 @@ pub mod pm_sleep_plan;
 
 // WP16.3: narrow read-only GPT structure verification (slot-preview + kernel).
 pub mod gpt_geometry;
+// WP16.2: signed release package verification (Ed25519, key rotation /
+// revocation, anti-downgrade) for release-verify and WP16.3 stage-ab.
+pub mod release;
+// WP16.3: stage-control record (two CRC/generation copies in QAH-BOOTCTRL
+// partition) written by stage-ab; WP16.4 boot_control is the trial/confirm
+// state machine. Unifying the two records is the WP16.3/16.4 integration step.
+pub mod stage_control;

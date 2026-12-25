@@ -5,3 +5,5 @@ backups/
 __pycache__/
 *.pyc
 *.zip
+disk/relcheck/signed-*
+tools/fixtures/stageimg/

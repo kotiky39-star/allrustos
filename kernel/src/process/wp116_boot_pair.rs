@@ -16,14 +16,14 @@ use crate::{
 // SAFETY: the linker keeps this section inside read-only, non-executable .rodata.
 #[unsafe(link_section = ".rodata.wp116_boot_init_elf")]
 #[used]
-static WP116_BOOT_INIT_ELF: [u8; 25760] = *include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
+static WP116_BOOT_INIT_ELF: [u8; 25816] = *include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
 
 // SAFETY: this unique ELF-inspection symbol names only the pending statusd data.
 #[unsafe(no_mangle)]
 // SAFETY: no entry points or mutable data are placed in this read-only section.
 #[unsafe(link_section = ".rodata.wp116_boot_statusd_elf")]
 #[used]
-static WP116_BOOT_STATUSD_ELF: [u8; 33808] =
+static WP116_BOOT_STATUSD_ELF: [u8; 33864] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/statusd.elf"));
 
 pub(crate) fn start_gui_init() -> Result<Pid, i64> {

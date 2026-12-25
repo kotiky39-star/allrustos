@@ -2,9 +2,13 @@
 
 Эталоны — настоящие кадры гостя 1024x768 (консоль свёрнута): рабочий
 стол и открытый Пульт, тёмная и светлая темы. Лежат в
-tools/reference-frames/*.ppm.gz (PPM под gzip, mtime=0: сырой кадр
-2,3 МБ, сжатый — на порядок меньше, а читается стандартной библиотекой
-без PNG-декодера). Сравнение попиксельное с допуском 1 на канал, как
+tools/reference-frames/*.ppm.gz.b64 — base64-текст (перенос 76) от
+PPM под gzip (mtime=0: сырой кадр 2,3 МБ, сжатый — на порядок меньше,
+а читается стандартной библиотекой без PNG-декодера). Только текст:
+бинарные .ppm.gz не проходят через GitHub-коннектор (UTF-8 only), и
+клон без них падал FileNotFound на всех шагах WP15.12 (KVM-прогон
+2026-12-24); .b64 — единственный источник истины, .ppm.gz в репозитории
+нет. Сравнение попиксельное с допуском 1 на канал, как
 WP12.4, но с масками областей, которые законно меняются между
 прогонами:
 
@@ -34,7 +38,9 @@ WP12.1: перед кадрами в консоль печатается `echo �
 битмапам глифов из kernel/src/fonts/cyrillic_8x16.rs — рамка
 UNKNOWN_GLYPH такой рисунок не даст.
 """
+import base64
 import gzip
+import io
 import os
 import re
 import tempfile
@@ -66,13 +72,13 @@ STEPS = {
     "wp121 gui: cyrillic echo glyphs, not unknown boxes":
         "echo Privet found on screen by exact 8x16 glyph bitmaps",
     "wp1512 gui: desktop reference frame dark":
-        "masked pixel compare vs tools/reference-frames/desktop-dark.ppm.gz",
+        "masked pixel compare vs tools/reference-frames/desktop-dark.ppm.gz.b64",
     "wp1512 gui: pulser reference frame dark":
-        "masked pixel compare vs tools/reference-frames/pulser-dark.ppm.gz",
+        "masked pixel compare vs tools/reference-frames/pulser-dark.ppm.gz.b64",
     "wp1512 gui: desktop reference frame light":
-        "masked pixel compare vs tools/reference-frames/desktop-light.ppm.gz",
+        "masked pixel compare vs tools/reference-frames/desktop-light.ppm.gz.b64",
     "wp1512 gui: pulser reference frame light":
-        "masked pixel compare vs tools/reference-frames/pulser-light.ppm.gz",
+        "masked pixel compare vs tools/reference-frames/pulser-light.ppm.gz.b64",
     "wp1512 gui: negative controls reject shifted and cross-theme frames":
         "shifted/cross-theme/pulser-vs-desktop frames must not match",
 }
@@ -164,21 +170,24 @@ def compare(reference, frame, masks, width=WIDTH, height=HEIGHT):
 
 
 def reference_path(name):
-    return REF_DIR / f"{name}.ppm.gz"
+    return REF_DIR / f"{name}.ppm.gz.b64"
 
 
 def write_reference(name, frame):
     REF_DIR.mkdir(exist_ok=True)
     ppm = f"P6\n{WIDTH} {HEIGHT}\n255\n".encode() + frame
-    with open(reference_path(name), "wb") as raw:
-        with gzip.GzipFile(filename="", mode="wb", compresslevel=9,
-                           fileobj=raw, mtime=0) as gz:
-            gz.write(ppm)
+    packed = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", compresslevel=9,
+                       fileobj=packed, mtime=0) as gz:
+        gz.write(ppm)
+    text = base64.encodebytes(packed.getvalue()).decode("ascii")
+    reference_path(name).write_text(text, encoding="ascii")
 
 
 def read_reference(name):
-    with gzip.open(reference_path(name), "rb") as gz:
-        data = gz.read()
+    text = "".join(reference_path(name).read_text(encoding="ascii").split())
+    packed = base64.b64decode(text, validate=True)
+    data = gzip.decompress(packed)
     header, _, pixels = data.partition(b"255\n")
     if header != f"P6\n{WIDTH} {HEIGHT}\n".encode() or len(pixels) != WIDTH * HEIGHT * 3:
         raise ValueError(f"{name}: bad reference frame")
@@ -363,7 +372,7 @@ def check_guest(machine, report, record, selected):
             if UPDATE:
                 write_reference(name, frame)
                 size = reference_path(name).stat().st_size
-                return True, f"reference updated, {size} bytes gz; {detail}"
+                return True, f"reference updated, {size} bytes b64; {detail}"
             diff, checked, peak = compare(read_reference(name), frame,
                                           masks_for(kind))
             return diff == 0, (f"diff {diff}/{checked} px outside masks, "

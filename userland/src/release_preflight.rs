@@ -4,9 +4,7 @@
 // A policy file contains a caller-supplied manifest digest and compatibility
 // context. It is not read from the package and is not a trusted key store.
 
-#[path = "release_sha256.rs"]
-mod release_sha256;
-pub use release_sha256::{Digest, Sha256};
+pub use abi::release::sha256::{Digest, Sha256};
 
 const CONTAINER: [u8; 8] = *b"QAHPT001";
 const MANIFEST: [u8; 8] = *b"QAHMF001";

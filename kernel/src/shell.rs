@@ -90,6 +90,10 @@ const COMMANDS: &[(&str, &str)] = &[
     ("irq", "irq [set <ahci|e1000|xhci|irqN> <cpu>|balance]: IRQ routing, retarget, balance"),
     ("usb", "usb [ls [path]|cat <path>]: xHCI status; read-only FAT on USB mass storage (WP13.2)"),
     ("liveram", "liveram: Live/RAM zero-write barrier status (WP13.1)"),
+    ("boot-status", "boot-status: A/B boot control state (WP16.4)"),
+    ("boot-stage", "boot-stage <A|B> [tries]: arm candidate for trial boots (WP16.4)"),
+    ("boot-confirm", "boot-confirm: confirm pending slot after health checks (WP16.4)"),
+    ("boot-rollback", "boot-rollback: return to last known-good slot (WP16.4)"),
     ("acpi", "acpi: AML namespace, _S5/_PTS, SCI and power button (WP13.3)"),
     ("nslookup", "nslookup [-6] <name> [server [port]]: resolve A/AAAA via DNS (default: DHCP servers, fallback+cache)"),
     ("insmod", "insmod <file.ko>: load a kernel module"),
@@ -650,6 +654,7 @@ impl Shell {
             "insmod", "rmmod", "modcall", "livepatch", "kexec", "ktest",
             "wp86check", "demo", "lockbench", "pmsleepcheck",
             "idleirqcheck", "reboot", "shutdown", "poweroff", "halt",
+            "boot-stage", "boot-confirm", "boot-rollback",
         ];
         if ROOT_ONLY.contains(&cmd) && !self.require_root(cmd) {
             return true;
@@ -755,6 +760,16 @@ impl Shell {
             "irq" => self.cmd_irq(args),
             "usb" => self.cmd_usb(args),
             "liveram" => self.cmd_liveram(),
+            "boot-status" => outln!(self, "{}", crate::boot_control::status_line()),
+            "boot-stage" => self.cmd_boot_stage(args),
+            "boot-confirm" => match crate::boot_control::confirm() {
+                Ok(msg) => outln!(self, "{}", msg),
+                Err(e) => errln!("boot-confirm: {}", e),
+            },
+            "boot-rollback" => match crate::boot_control::rollback() {
+                Ok(msg) => outln!(self, "{}", msg),
+                Err(e) => errln!("boot-rollback: {}", e),
+            },
             "acpi" => self.cmd_acpi(args),
             "nslookup" => self.cmd_nslookup(args),
             "history" => {
@@ -2172,6 +2187,24 @@ impl Shell {
         outln!(self, "net: IPv6 {} link-local {}",
             crate::net::ipv6::addr_str(crate::net::ipv6::our_addr()),
             crate::net::ipv6::addr_str(crate::net::ipv6::link_local()));
+    }
+
+    fn cmd_boot_stage(&mut self, args: &[&str]) {
+        use abi::boot_control::{Slot, DEFAULT_TRIES};
+        let parsed = match args {
+            ["A"] => Some((Slot::A, DEFAULT_TRIES)),
+            ["B"] => Some((Slot::B, DEFAULT_TRIES)),
+            ["A", tries] => tries.parse::<u8>().ok().map(|t| (Slot::A, t)),
+            ["B", tries] => tries.parse::<u8>().ok().map(|t| (Slot::B, t)),
+            _ => None,
+        };
+        match parsed {
+            Some((slot, tries)) => match crate::boot_control::stage(slot, tries) {
+                Ok(msg) => outln!(self, "{}", msg),
+                Err(e) => errln!("boot-stage: {}", e),
+            },
+            None => errln!("usage: boot-stage <A|B> [tries 1..=3]"),
+        }
     }
 
     fn cmd_liveram(&mut self) {

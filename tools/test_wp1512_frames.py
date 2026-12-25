@@ -65,6 +65,8 @@ def main():
     assert frames.compare(base, bytes(one), masks)[0] == 1
 
     # Эталон пишется и читается обратно байт в байт, gzip детерминирован.
+    # В репозитории только base64-текст: бинарный .ppm.gz не проходит
+    # через GitHub-коннектор (UTF-8 only) и в клоне отсутствовал.
     with tempfile.TemporaryDirectory() as root:
         frames.REF_DIR = Path(root)
         frames.write_reference("probe", base)
@@ -72,6 +74,10 @@ def main():
         frames.write_reference("probe", base)
         assert frames.reference_path("probe").read_bytes() == first
         assert frames.read_reference("probe") == base
+        assert frames.reference_path("probe").name == "probe.ppm.gz.b64"
+        assert not (Path(root) / "probe.ppm.gz").exists()
+        lines = first.decode("ascii").splitlines()
+        assert lines and all(0 < len(line) <= 76 for line in lines)
 
     # WP12.1: слово находится по глифам, рамки UNKNOWN — нет.
     glyphs = frames.cyrillic_glyphs()

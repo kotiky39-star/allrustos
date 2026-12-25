@@ -11,6 +11,7 @@ mod kaslr;
 mod arch;
 mod ata;
 mod ahci;
+mod boot_control;
 mod clipboard;
 mod compositor;
 mod console;
@@ -478,6 +479,9 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         }
         Err(e) => log_warn!("File system unavailable: {}", e),
     }
+    // WP16.4: решение пробной загрузки/автоотката до старта shell;
+    // потребление попытки фиксируется на томе до запуска кандидата.
+    boot_control::on_boot();
     // WP3.3: резерв файла дампа и LBA его секторов (до любой возможной паники задач).
     // WP13.1: в Live/RAM резерв не создаётся и дамп не пишется.
     if vfs::live_ram() {

@@ -60,7 +60,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv stdlibtest uidtest permtest texttest irqtest copytest
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview ls grep getenv stdlibtest uidtest permtest texttest irqtest copytest
 WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
 WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
 ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
@@ -514,6 +514,11 @@ $(IMG): build/.volume-inventory-mode build/.wp94-heap-mode build/.wp163-mode $(K
 	# lpstale намеренно НЕ штампуется: негативный модуль чужой сборки.
 	python3 tools/stamp_patch.py build/kernel.elf build/root/lib/modules/lpfix.ko build/root/lib/modules/lpbad.ko build/root/lib/modules/lpunknown.ko build/root/lib/modules/lpsleep.ko
 	cp -r disk/. build/root/
+	# WP16.2: подписанные фикстуры генерируются при сборке (бинарники в репозиторий не кладём: GitHub-коннектор UTF-8 only)
+	mkdir -p build/root/relcheck
+	python3 tools/release_sign.py --write build/root/relcheck
+	# WP16.3: фикстуры stage-ab генерируются при сборке (бинарники не в репозитории)
+	python3 tools/stage_ab_fixtures.py build/root/stageimg
 	rm -f build/disk.img.tmp
 	mkfs.fat -F $(FAT) -n COSDISK $(MKFS_FAT_INVARIANT) -i 51414831 -C build/disk.img.tmp $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
 	$(MKIMAGE) put build/disk.img.tmp build/root
@@ -545,6 +550,7 @@ gdb:
 
 # WP4.3: хост-тесты abi (ELF, sysv_hash против таблицы rust-lld) и fat (mkfs.fat-образ).
 unit: $(SO_LIBS) $(PIE_ELFS)
+	python3 tools/release_sign.py --write disk/relcheck
 	$(CARGO) test -p abi -p fat --target $(HOST)
 	@mkdir -p build
 	rustc --edition=2024 --test tools/crashdump_test.rs -o build/crashdump-test
@@ -562,6 +568,9 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	rustc --edition=2024 --crate-type=rlib --crate-name fat fat/src/lib.rs -o build/libfat.rlib
 	rustc --edition=2024 --test -D warnings tools/slot_preview_test.rs --extern abi=build/boot-health-test/libabi.rlib -o build/slot-preview-test
 	build/slot-preview-test
+	python3 tools/stage_ab_fixtures.py tools/fixtures/stageimg
+	rustc --edition=2024 --test -D warnings tools/stage_ab_test.rs --extern abi=build/boot-health-test/libabi.rlib -o build/stage-ab-test
+	build/stage-ab-test
 	rustc --edition=2024 --test -D warnings tools/gpt_geometry_test.rs --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib -o build/gpt-geometry-test
 	build/gpt-geometry-test
 	rustc --edition=2024 --test -D warnings tools/wp163_gpt_metadata_test.rs --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib -o build/wp163-gpt-metadata-test
@@ -574,7 +583,7 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	build/wp142-icons-test
 	rustc --edition=2024 --test -D warnings userland/src/text.rs -o build/text-geometry-test
 	build/text-geometry-test
-	rustc --edition=2024 --test tools/wp165_cert_test.rs -o build/wp165-cert-test
+	rustc --edition=2024 --test -D warnings --extern abi=build/boot-health-test/libabi.rlib tools/wp165_cert_test.rs -o build/wp165-cert-test
 	build/wp165-cert-test
 	python3 -B tools/wp166_preview_fixtures.py
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
@@ -594,6 +603,7 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	python3 -B tools/test_elf_abi_break.py
 	python3 -B tools/test_check_kernel_relocs.py
 	python3 -B tools/test_wp1512_frames.py
+	python3 -B tools/test_wp154_windows.py
 	python3 -B tools/test_smoketest_regressions.py
 	cd tools && python3 -B -m unittest test_wp87_trace test_wp87_archive test_wp87_observer test_wp87_regression
 	python3 -B tools/test_inventory.py

@@ -85,6 +85,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "stage-ab"
+test = false
+bench = false
+
+[[bin]]
 name = "boot-health"
 test = false
 bench = false
