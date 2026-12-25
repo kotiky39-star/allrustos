@@ -57,6 +57,17 @@ pub extern "C" fn hello_answer() -> u64 {
     u64::from(buf[0])
 }
 
+/// Стенд 15.5 строки 10: намеренный #PF внутри модуля. Бэктрейс
+/// исключения и dumpcat после перезагрузки обязаны показать кадр как
+/// `hello:hello_crash+0x...`, а не сырой адрес области модулей.
+/// Вызывать только из краш-фазы смоука: система останавливается.
+#[unsafe(no_mangle)]
+pub extern "C" fn hello_crash() -> u64 {
+    log("hello.ko: crashing on purpose (module symbolization bench)");
+    // SAFETY: намеренно неотображённый адрес — #PF в коде модуля.
+    unsafe { core::ptr::read_volatile(0xFFFF_9000_DEAD_0000 as *const u64) }
+}
+
 /// Для `modcall hello hello_calls`: число вызовов `hello_answer`.
 #[unsafe(no_mangle)]
 pub extern "C" fn hello_calls() -> u64 {

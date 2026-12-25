@@ -254,6 +254,74 @@ pub unsafe extern "C" fn probe_read(addr: u64) -> u64 {
 unsafe extern "C" {
     static cos_probe_insn: u8;
     static cos_probe_fault: u8;
+    static cos_copy_user_insn: u8;
+    static cos_copy_user_fault: u8;
+}
+
+/// 15.5 строка 18: копирование между ядром и памятью пользователя одной
+/// инструкцией `rep movsb` с перехватом #PF (extable-стиль, как проба выше).
+/// Возвращает число НЕ скопированных байт: 0 — всё скопировано, иначе
+/// остаток на момент #PF (страницу снял/защитил соседний поток, либо она
+/// demand/COW и обработчик не смог её поднять). До этого среза
+/// `copy_*_user` проверяли диапазон заранее и копировали без перехвата:
+/// при живых потоках (строка 3) гонка munmap/mprotect между проверкой и
+/// копией давала #PF ядра и остановку системы вместо `-EFAULT`.
+///
+/// # Safety
+/// Ровно одна из сторон — память пользователя текущего пространства,
+/// другая — буфер ядра; диапазоны не перекрываются. Вызывать только
+/// внутри [`with_user_access`]. Невалидный пользовательский адрес не UB:
+/// #PF перехватывается [`fixup_copy_user`], но вызывающий обязан заранее
+/// ограничить диапазон пользовательским окном (иначе ядро скопировало бы
+/// свои же страницы).
+#[unsafe(naked)]
+pub unsafe extern "C" fn copy_user_bytes(dst: *mut u8, src: *const u8, len: usize) -> usize {
+    core::arch::naked_asm!(
+        "cld",
+        "mov rcx, rdx",
+        ".globl cos_copy_user_insn",
+        "cos_copy_user_insn:",
+        "rep movsb",
+        "xor eax, eax",
+        "ret",
+        ".globl cos_copy_user_fault",
+        "cos_copy_user_fault:",
+        "mov rax, rcx",
+        "ret",
+    )
+}
+
+/// 15.5 строка 18: #PF ядра на инструкции копирования пользователя.
+pub fn is_copy_user_insn(frame: &crate::arch::idt::TrapFrame) -> bool {
+    frame.rip == &raw const cos_copy_user_insn as u64
+}
+
+/// 15.5 строка 18: переносит RIP с инструкции копирования на метку отказа;
+/// `rcx` кадра (остаток `rep movsb`) становится возвращаемым значением.
+pub fn fixup_copy_user(frame: &mut crate::arch::idt::TrapFrame) -> bool {
+    if is_copy_user_insn(frame) {
+        frame.rip = &raw const cos_copy_user_fault as u64;
+        return true;
+    }
+    false
+}
+
+/// 15.5 строка 18: биты защиты ЭТОГО CPU фактически стоят (CR0.WP и, при
+/// поддержке CPUID, CR4.SMEP/SMAP). AP вызывает после `init_features`:
+/// раньше включение на AP тем же кодом принималось на веру, проверялся
+/// только BSP (ограничение WP10.1).
+pub fn protect_bits_ok() -> bool {
+    if read_cr0() & CR0_WP == 0 {
+        return false;
+    }
+    let cr4 = read_cr4();
+    if has(Feature::Smep) && cr4 & CR4_SMEP == 0 {
+        return false;
+    }
+    if has(Feature::Smap) && cr4 & CR4_SMAP == 0 {
+        return false;
+    }
+    true
 }
 
 /// WP10.1: #PF ядра на инструкции пробы — переносит RIP на метку отказа.

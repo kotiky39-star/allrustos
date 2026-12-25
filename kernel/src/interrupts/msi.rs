@@ -43,7 +43,9 @@ pub struct Route {
 pub static AHCI: Route = Route::new("ahci", super::VECTOR_AHCI);
 pub static E1000: Route = Route::new("e1000", super::VECTOR_E1000);
 pub static XHCI: Route = Route::new("xhci", super::VECTOR_XHCI);
-pub const ROUTES: [&Route; 3] = [&AHCI, &E1000, &XHCI];
+pub static NVME: Route = Route::new("nvme", super::VECTOR_NVME);
+pub static VIRTIO_BLK: Route = Route::new("virtio-blk", super::VECTOR_VIRTIO_BLK);
+pub const ROUTES: [&Route; 5] = [&AHCI, &E1000, &XHCI, &NVME, &VIRTIO_BLK];
 
 impl Route {
     const fn new(name: &'static str, vector: u8) -> Self {
@@ -105,6 +107,46 @@ impl Route {
         let dest = self.dest.load(Ordering::Acquire);
         (dest != u32::MAX).then_some(dest)
     }
+
+    /// Вид маршрута для `irq`/`/proc/interrupts`: MSI-X не маскируем под MSI.
+    pub fn kind(&self) -> &'static str {
+        if self.msix_entry.load(Ordering::Acquire) != 0 { "msi-x" } else { "msi" }
+    }
+
+    /// Включён ли маршрут (устройство запрограммировано).
+    pub fn is_enabled(&self) -> bool {
+        self.dev.get().is_some() && self.destination().is_some()
+    }
+
+    /// 15.5 строка 16: переносит маршрут на APIC `dest` с проверкой
+    /// чтением обратно (MSI — регистр устройства, MSI-X — запись таблицы).
+    /// false — маршрут не включён, dest вне 8-битного поля MSI или
+    /// устройство не приняло адрес; прежнее назначение тогда сохраняется
+    /// в учёте (устройство могло принять частично — честно возвращаем
+    /// отказ, вызывающий показывает фактический `destination`).
+    pub fn retarget(&self, dest: u32) -> bool {
+        if dest >= 255 {
+            return false;
+        }
+        let Some(dev) = self.dev.get() else { return false };
+        let msg = MsiMessage::xapic(MsiTarget { dest, vector: self.vector });
+        let entry = self.msix_entry.load(Ordering::Acquire);
+        let moved = if entry != 0 {
+            // SAFETY: см. enable_msix; запись адреса одним обращением,
+            // страница таблицы отображена при включении маршрута.
+            unsafe {
+                let p = (abi::boot::HHDM_BASE + entry) as *mut u32;
+                core::ptr::write_volatile(p, msg.address as u32);
+                core::ptr::read_volatile(p) == msg.address as u32
+            }
+        } else {
+            pci::retarget_msi(dev, msg)
+        };
+        if moved {
+            self.dest.store(dest, Ordering::Release);
+        }
+        moved
+    }
 }
 
 /// Ранние обращения к диску обслуживает BSP. После запуска AP назначаем
@@ -114,27 +156,14 @@ pub fn distribute(aps: &[u32]) {
         return;
     }
     for (i, route) in ROUTES.iter().enumerate() {
-        let Some(dev) = route.dev.get() else { continue };
+        if !route.is_enabled() {
+            continue;
+        }
         let dest = aps[i % aps.len()];
-        let msg = MsiMessage::xapic(MsiTarget { dest, vector: route.vector });
-        // MSI-X: перенос — перезапись младшего слова адреса записи
-        // таблицы (страница отображена при enable_msix) с проверкой.
-        let entry = route.msix_entry.load(Ordering::Acquire);
-        let moved = if entry != 0 {
-            // SAFETY: см. enable_msix; запись адреса одним обращением.
-            unsafe {
-                let p = (abi::boot::HHDM_BASE + entry) as *mut u32;
-                core::ptr::write_volatile(p, msg.address as u32);
-                core::ptr::read_volatile(p) == msg.address as u32
-            }
+        if route.retarget(dest) {
+            crate::log_ok!("{}: {} vector {:#x} -> APIC {}", route.kind(), route.name, route.vector, dest);
         } else {
-            pci::retarget_msi(dev, msg)
-        };
-        if dest < 255 && moved {
-            route.dest.store(dest, Ordering::Release);
-            crate::log_ok!("msi: {} vector {:#x} -> APIC {}", route.name, route.vector, dest);
-        } else {
-            crate::log_warn!("msi: {} cannot route to APIC {}", route.name, dest);
+            crate::log_warn!("{}: {} cannot route to APIC {}", route.kind(), route.name, dest);
         }
     }
 }

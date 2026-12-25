@@ -29,6 +29,8 @@ fn fixture(build_id: u64, address: u64) -> DumpHeader {
         mem_data_off: 0, mem_data_len: 0, index_off: 0, index_len: 0,
         chunk_count: 0, zero_pages: 0, ram_total: 0, ram_saved: 0,
         first_unsaved: u64::MAX, stream_checksum: 0, reserved: 0, kaslr_slide: 0,
+        diag_off: 0, diag_len: 0, diag_flags: 0, cpu_count: 0, task_count: 0, module_count: 0,
+        modsym_off: 0, modsym_len: 0,
     };
     header.msg[..12].copy_from_slice(b"host fixture");
     header.regs[16] = address;
@@ -38,7 +40,7 @@ fn fixture(build_id: u64, address: u64) -> DumpHeader {
 
 #[cfg(test)]
 fn no_lookup(data: &[u8], current: u64) -> String {
-    render(data, current, 0, |_| panic!("unexpected symbol lookup"), &[""; 32]).unwrap().join("\n")
+    render(data, current, 0, |_| panic!("unexpected symbol lookup"), &[], |_, _| panic!("unexpected module lookup"), &[""; 32]).unwrap().join("\n")
 }
 
 #[test]
@@ -75,7 +77,7 @@ fn corrupt_header() {
     header.log_off = u32::MAX;
     encode(&mut data, header);
     assert!(no_lookup(&data, 7).contains("invalid section"));
-    header.version = 4;
+    header.version = 6;
     encode(&mut data, header);
     assert!(no_lookup(&data, 7).contains("unsupported version"));
 }
@@ -91,6 +93,11 @@ fn fixture_v3(truncated: bool) -> Vec<u8> {
 
 #[cfg(test)]
 fn fixture_v3_slide(truncated: bool, slide: u64, address: u64) -> Vec<u8> {
+    fixture_v3_slide_modsym(truncated, slide, address, b"")
+}
+
+#[cfg(test)]
+fn fixture_v3_slide_modsym(truncated: bool, slide: u64, address: u64, modsym: &[u8]) -> Vec<u8> {
     let mut page0 = [0u8; CHUNK_PAGE as usize];
     page0[..15].copy_from_slice(b"QAH-WP98-MARKER");
     page0[2048..2063].copy_from_slice(b"QAH-WP98-MARKER");
@@ -102,9 +109,13 @@ fn fixture_v3_slide(truncated: bool, slide: u64, address: u64) -> Vec<u8> {
     let stored = if truncated { 1 } else { 2 };
 
     let mut header = fixture(7, address);
-    header.version = VERSION;
+    // Секция символов модулей — v5 (слияние строк 10+11); без неё v3.
+    header.version = if modsym.is_empty() { 3 } else { VERSION };
     header.kaslr_slide = slide;
-    header.regions_off = HEADER_SIZE as u32;
+    header.modsym_off = if modsym.is_empty() { 0 } else { HEADER_SIZE as u32 };
+    header.modsym_len = modsym.len() as u32;
+    header.diag_off = if modsym.is_empty() { 0 } else { (HEADER_SIZE + modsym.len()) as u32 };
+    header.regions_off = (HEADER_SIZE + modsym.len()) as u32;
     header.region_count = 1;
     header.regions_len = REGION_BYTES as u32;
     header.mem_data_off = header.regions_off + header.regions_len;
@@ -119,6 +130,7 @@ fn fixture_v3_slide(truncated: bool, slide: u64, address: u64) -> Vec<u8> {
     }
 
     let mut data = vec![0u8; HEADER_SIZE];
+    data.extend_from_slice(modsym);
     let mut region = [0u8; REGION_BYTES];
     MemRegion { start: 0x100000, len: 4 * CHUNK_PAGE, ty: 7, pad: 0 }.encode(&mut region);
     data.extend_from_slice(&region);
@@ -164,7 +176,7 @@ fn v3_mem_image() {
     assert_eq!((h.version, h.chunk_count, h.zero_pages), (3, 2, 2));
     // Префикс (только заголовок) тоже валиден: dumpcat/init не читают весь резерв.
     assert!(header_of(&data[..HEADER_SIZE]).unwrap().is_some());
-    let text = render(&data, 7, 0, |_| None, &[""; 32]).unwrap().join("\n");
+    let text = render(&data, 7, 0, |_| None, &[], |_, _| None, &[""; 32]).unwrap().join("\n");
     assert!(text.contains("WARNING: crash dump contains raw RAM"));
     assert!(text.contains("mem: 1 regions, 2 chunks (2 zero pages skipped)"));
     assert!(text.contains("build-id: 0000000000000007 (match)"));
@@ -182,7 +194,7 @@ fn v3_mem_image() {
 #[test]
 fn v3_truncated_and_corrupt() {
     let data = fixture_v3(true);
-    let text = render(&data, 7, 0, |_| None, &[""; 32]).unwrap().join("\n");
+    let text = render(&data, 7, 0, |_| None, &[], |_, _| None, &[""; 32]).unwrap().join("\n");
     assert!(text.contains("TRUNCATED at phys 0x102000"));
     assert_eq!(&mem_read(&data, 0x100000, 15).unwrap(), b"QAH-WP98-MARKER");
     assert!(mem_read(&data, 0x102000, 16).unwrap_err().contains("was not saved"));
@@ -210,7 +222,7 @@ fn v3_kaslr_slide_translates_backtrace() {
     let text = render(&data, 7, 0, |probe| {
         probes.borrow_mut().push(probe);
         Some(("kernel::demo", 0x10))
-    }, &[""; 32]).unwrap().join("\n");
+    }, &[], |_, _| None, &[""; 32]).unwrap().join("\n");
     assert!(text.contains("kaslr slide: 0x10000 (dump boot)"), "{text}");
     assert!(text.contains("kernel::demo+0x10"), "{text}");
     // Кадр #0 — RIP как есть минус slide дампа; #1 — адрес возврата - 1 - slide.
@@ -220,11 +232,208 @@ fn v3_kaslr_slide_translates_backtrace() {
     render(&data, 7, slide, |probe| {
         probes2.borrow_mut().push(probe);
         Some(("kernel::demo", 0x10))
-    }, &[""; 32]).unwrap();
+    }, &[], |_, _| None, &[""; 32]).unwrap();
     assert_eq!(*probes2.borrow(), vec![address, address]);
     // Невыровненный slide — битый заголовок, а не чужие имена.
     let bad = fixture_v3_slide(false, 0x1000, address);
     assert!(matches!(header_of(&bad), Err(e) if e.contains("invalid kaslr slide")));
+}
+
+/// Собирает валидный v4-дамп: 3 CPU (инициатор, stop-ipi, nmi), 2 задачи,
+/// 1 модуль; RAM — одна нулевая страница без чанков.
+#[cfg(test)]
+fn fixture_v4() -> Vec<u8> {
+    const KERNEL: u64 = 0xFFFF_FFFF_8000_1000;
+    const MODULE: u64 = 0xFFFF_D000_0000_0000;
+    let mut header = fixture(7, KERNEL);
+    header.version = DIAG_VERSION;
+    header.halted = 2;
+    header.halt_targets = 2;
+    header.diag_off = HEADER_SIZE as u32;
+    header.cpu_count = 3;
+    header.task_count = 2;
+    header.module_count = 1;
+    header.diag_len = (3 * CPU_RECORD_BYTES + 2 * TASK_RECORD_BYTES + MODULE_RECORD_BYTES) as u32;
+    header.regions_off = header.diag_off + header.diag_len;
+    header.region_count = 1;
+    header.regions_len = REGION_BYTES as u32;
+    header.mem_data_off = header.regions_off + header.regions_len;
+    header.mem_data_len = 0;
+    header.index_off = header.mem_data_off;
+    header.index_len = 0;
+    header.chunk_count = 0;
+    header.zero_pages = 1;
+    header.ram_total = CHUNK_PAGE;
+    header.ram_saved = CHUNK_PAGE;
+
+    let cpus = [
+        CpuRecord { slot: 0, pid: 5, method: CPU_INITIATOR, frames: 2,
+            rip: KERNEL, rsp: 0x1000, rbp: 0x2000, rflags: 0x202,
+            backtrace: { let mut b = [0; CPU_FRAMES]; b[0] = KERNEL; b[1] = KERNEL + 0x100; b } },
+        CpuRecord { slot: 1, pid: 0, method: CPU_VIA_IPI, frames: 2,
+            rip: KERNEL + 0x2000, rsp: 0x3000, rbp: 0x4000, rflags: 0x202,
+            backtrace: { let mut b = [0; CPU_FRAMES]; b[0] = KERNEL + 0x2000; b[1] = MODULE + 0x40; b } },
+        CpuRecord { slot: 2, pid: PID_UNKNOWN, method: CPU_VIA_NMI, frames: 1,
+            rip: MODULE + 0x80, rsp: 0x5000, rbp: 0, rflags: 0x2,
+            backtrace: { let mut b = [0; CPU_FRAMES]; b[0] = MODULE + 0x80; b } },
+    ];
+    let tasks = [
+        TaskRecord { pid: 5, parent: 1, uid: 0, gid: 0, state: 1, home_cpu: 0, name: name_field("shell") },
+        TaskRecord { pid: 9, parent: 5, uid: 1000, gid: 1000, state: 2 | 0x100, home_cpu: 1, name: name_field("actor") },
+    ];
+    let modules = [ModuleRecord {
+        name: name_field("hello"), base: MODULE, start: MODULE, end: MODULE + 0x20_0000,
+        image_hash: 0xABC, slot: 0, pad: 0,
+    }];
+
+    let mut data = vec![0u8; HEADER_SIZE];
+    for rec in &cpus {
+        let mut bytes = [0u8; CPU_RECORD_BYTES];
+        rec.encode(&mut bytes);
+        data.extend_from_slice(&bytes);
+    }
+    for rec in &tasks {
+        let mut bytes = [0u8; TASK_RECORD_BYTES];
+        rec.encode(&mut bytes);
+        data.extend_from_slice(&bytes);
+    }
+    for rec in &modules {
+        let mut bytes = [0u8; MODULE_RECORD_BYTES];
+        rec.encode(&mut bytes);
+        data.extend_from_slice(&bytes);
+    }
+    let mut region = [0u8; REGION_BYTES];
+    MemRegion { start: 0x100000, len: CHUNK_PAGE, ty: 7, pad: 0 }.encode(&mut region);
+    data.extend_from_slice(&region);
+    header.size = data.len() as u32;
+    finalize_v4(&mut data, header);
+    data
+}
+
+#[cfg(test)]
+fn finalize_v4(data: &mut [u8], mut header: DumpHeader) {
+    let mut stream = Fnv::new();
+    stream.update(&data[HEADER_SIZE..header.size as usize]);
+    header.stream_checksum = stream.get();
+    header.checksum = header_checksum(&header);
+    // SAFETY: заголовок помещается в первые HEADER_SIZE байт.
+    unsafe { core::ptr::write_unaligned(data.as_mut_ptr() as *mut DumpHeader, header) };
+}
+
+#[test]
+fn v4_diag_identity() {
+    let data = fixture_v4();
+    let h = header_of(&data).unwrap().unwrap();
+    assert_eq!((h.version, h.cpu_count, h.task_count, h.module_count), (4, 3, 2, 1));
+    let exact = [CurrentModule { name: "hello".into(), image_hash: 0xABC }];
+    let module_symbol = |rec: &ModuleRecord, offset: u64| {
+        assert_eq!(rec.name_str(), "hello");
+        Some(format!("hello!cos_module_init+{:#x}", offset))
+    };
+    // Точная идентичность ядра и модуля: имена везде, стеки всех CPU.
+    let text = render(&data, 7, 0, |_| Some(("kernel::demo", 0)), &exact, module_symbol, &[""; 32])
+        .unwrap().join("\n");
+    assert!(text.contains("cpus: 3 captured (2 other halted)"), "{text}");
+    assert!(text.contains("cpu 1: pid 0 via stop-ipi"), "{text}");
+    assert!(text.contains("cpu 2: pid ? via nmi"), "{text}");
+    assert!(text.contains("cpu1 #1"), "{text}");
+    assert!(text.contains("hello!cos_module_init+0x3f"), "{text}"); // возврат: addr-1
+    assert!(text.contains("hello!cos_module_init+0x80"), "{text}");
+    assert!(text.contains("tasks: 2 captured"), "{text}");
+    assert!(text.contains("task pid 9 ppid 5 uid 1000 gid 1000 cpu 1 sleep/stopped actor"), "{text}");
+    assert!(text.contains("module hello:"), "{text}");
+    assert!(text.contains("identity match (loaded)"), "{text}");
+    // Другая сборка ядра: ядерных имён нет, точный модуль символизируется.
+    let text = render(&data, 8, 0, |_| panic!("kernel lookup on mismatch"), &exact, module_symbol, &[""; 32])
+        .unwrap().join("\n");
+    assert!(text.contains("build-id mismatch"), "{text}");
+    assert!(!text.contains("kernel::demo"), "{text}");
+    assert!(text.contains("hello!cos_module_init+0x80"), "{text}");
+    // Другая сборка модуля: имя модуля не подставляется, замыкание не зовётся.
+    let other = [CurrentModule { name: "hello".into(), image_hash: 0xDEF }];
+    let text = render(&data, 7, 0, |_| Some(("kernel::demo", 0)), &other,
+        |_, _| panic!("module lookup on mismatch"), &[""; 32]).unwrap().join("\n");
+    assert!(text.contains("identity MISMATCH"), "{text}");
+    assert!(!text.contains("cos_module_init"), "{text}");
+    // Модуль не загружен в читающей сборке.
+    let text = render(&data, 7, 0, |_| None, &[], |_, _| panic!("module lookup when absent"), &[""; 32])
+        .unwrap().join("\n");
+    assert!(text.contains("not loaded (symbols not substituted)"), "{text}");
+    // Недоступность снимков честно показывается, а не пустым списком.
+    let mut header = h;
+    header.diag_flags = DIAG_TASKS_UNAVAILABLE | DIAG_MODULES_UNAVAILABLE;
+    header.task_count = 0;
+    header.module_count = 0;
+    header.diag_len = 3 * CPU_RECORD_BYTES as u32;
+    header.regions_off = header.diag_off + header.diag_len;
+    header.mem_data_off = header.regions_off + header.regions_len;
+    header.index_off = header.mem_data_off;
+    let mut short = data[..header.regions_off as usize].to_vec();
+    let mut region = [0u8; REGION_BYTES];
+    MemRegion { start: 0x100000, len: CHUNK_PAGE, ty: 7, pad: 0 }.encode(&mut region);
+    short.extend_from_slice(&region);
+    header.size = short.len() as u32;
+    finalize_v4(&mut short, header);
+    let text = render(&short, 7, 0, |_| None, &[], |_, _| None, &[""; 32]).unwrap().join("\n");
+    assert!(text.contains("tasks: unavailable"), "{text}");
+    assert!(text.contains("modules: unavailable"), "{text}");
+}
+
+#[test]
+fn v4_diag_corrupt() {
+    // Дублирующийся слот CPU и битый метод — секция отвергается целиком.
+    for mutate in [
+        |d: &mut [u8]| d[HEADER_SIZE + CPU_RECORD_BYTES..HEADER_SIZE + CPU_RECORD_BYTES + 4]
+            .copy_from_slice(&0u32.to_le_bytes()),
+        |d: &mut [u8]| d[HEADER_SIZE + 8..HEADER_SIZE + 12].copy_from_slice(&9u32.to_le_bytes()),
+    ] {
+        let mut data = fixture_v4();
+        let header = header_of(&data).unwrap().unwrap();
+        mutate(&mut data);
+        finalize_v4(&mut data, header);
+        assert!(matches!(header_of(&data), Err(e) if e.contains("invalid diagnostics")), "{:?}", header_of(&data).err());
+    }
+    // Счётчик, не сходящийся с длиной секции.
+    let mut data = fixture_v4();
+    let mut header = header_of(&data).unwrap().unwrap();
+    header.task_count = 3;
+    finalize_v4(&mut data, header);
+    assert!(matches!(header_of(&data), Err(e) if e.contains("invalid diagnostics")));
+}
+
+#[test]
+fn v3_modsym_symbolizes_module_frames() {
+    // 15.5 строка 10: кадр внутри модуля символизируется секцией дампа
+    // (модуля в памяти читателя уже нет), slide ядра адрес не трогает,
+    // а build-id mismatch имена модулей не прячет — это точная таблица
+    // той загрузки, а не чужие символы.
+    let base = 0xFFFF_D000_0000_0000u64;
+    let crash = base + 0x1520;
+    let modsym = format!(
+        "M hello {:x} {:x}\nS {:x} 3c hello:cos_module_init\nS {:x} 40 hello:hello_crash\n",
+        base,
+        base + 0x4000,
+        base + 0x14e0,
+        crash
+    );
+    let data = fixture_v3_slide_modsym(false, 0x1_0000, crash + 0x10, modsym.as_bytes());
+    let h = header_of(&data).unwrap().unwrap();
+    assert_eq!(h.modsym_len as usize, modsym.len());
+    // current build-id чужой (8): ядерные имена спрятаны, модульные — нет.
+    let text = render(&data, 8, 0, |_| Some(("kernel::wrong", 0)), &[], |_, _| None, &[""; 32]).unwrap().join("\n");
+    assert!(text.contains("modules at crash: hello 0xffffd00000000000-0xffffd00000004000"), "{text}");
+    assert!(text.contains("hello:hello_crash+0x10"), "{text}");
+    assert!(!text.contains("kernel::wrong"), "{text}");
+    // Старый v3 без секции (off=len=0) валиден и имён модулей не выдумывает.
+    let mut old = fixture_v3(false);
+    let text = render(&old, 7, 0, |_| None, &[], |_, _| None, &[""; 32]).unwrap().join("\n");
+    assert!(!text.contains("modules at crash"), "{text}");
+    // Хвост v3 читатель не доверяет: modsym-поля обнуляются до checksum,
+    // секция из мусора не выдумывается (v5 — единственный носитель modsym).
+    let at = core::mem::offset_of!(DumpHeader, modsym_off);
+    old[at..at + 4].copy_from_slice(&12345u32.to_le_bytes());
+    let h = header_of(&old).unwrap().unwrap();
+    assert_eq!((h.modsym_off, h.modsym_len), (0, 0));
 }
 
 #[test]
@@ -303,7 +512,7 @@ fn main() {
         std::fs::write(&dump, data).unwrap();
     }
     let data = std::fs::read(dump).unwrap();
-    let lines = render(&data, current, 0, |probe| kallsyms::lookup_in(table, kallsyms::LINK_BASE, probe), &[""; 32]).unwrap();
+    let lines = render(&data, current, 0, |probe| kallsyms::lookup_in(table, kallsyms::LINK_BASE, probe), &[], |_, _| None, &[""; 32]).unwrap();
     println!("{}", lines.join("\n"));
     let frames: Vec<_> = lines.iter().filter(|line| line.starts_with("    #")).collect();
     assert_eq!(frames.len(), 2);

@@ -9,10 +9,24 @@
 //!   с правами сегментов (W^X: код R+X, данные R+W+NX);
 //! * из PT_DYNAMIC берутся `.dynsym`, `.dynstr`, хэш-таблица (DT_GNU_HASH
 //!   и/или SysV DT_HASH) и таблицы релокаций;
-//! * релокации `.rela.dyn` (DT_RELA) и `.rela.plt` (DT_JMPREL) применяются сразу
-//!   (немедленное связывание, как `LD_BIND_NOW`): R_X86_64_RELATIVE, R_X86_64_64,
-//!   R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT (и R_X86_64_COPY у главного
-//!   PIE-образа, WP11.2.2);
+//! * релокации `.rela.dyn` (DT_RELA) применяются сразу: R_X86_64_RELATIVE,
+//!   R_X86_64_64, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT (и R_X86_64_COPY у
+//!   главного PIE-образа, WP11.2.2), TLS-релокации WP11.1.3 и IRELATIVE
+//!   (15.5 строка 7, очередь резолверов IFUNC для ring 3);
+//! * 15.5 строка 7: режимы связывания PLT честные. Немедленное
+//!   (`DT_BIND_NOW`/`DF_BIND_NOW`/`DF_1_NOW`, `-z now`): `.rela.plt`
+//!   разрешается при загрузке, отсутствующий сильный символ — отказ
+//!   загрузки. Ленивое (без этих признаков, `-z lazy`): JUMP_SLOT не
+//!   трогается (GOT-слот указывает на push в PLT, GOT[1] — база библиотеки,
+//!   GOT[2] — страница-резолвер ядра в ring 3), первый вызов через PLT
+//!   идёт в резолвер, тот через `SYS_SO_RESOLVE_PLT` получает адрес и слот
+//!   и заполняет слот сам (COW/RELRO — правами страниц); отсутствующий
+//!   сильный символ при первом вызове завершает процесс (ud2), как abort
+//!   glibc, а загрузка при этом успешна. Неподдерживаемые биты
+//!   DT_FLAGS/DT_FLAGS_1 и теги .dynamic (RPATH/RUNPATH, версии символов,
+//!   RELR, TEXTREL, preinit, фильтры) — ENOEXEC, а не молчаливый пропуск;
+//!   слабый определённый символ уступает сильному определению зависимости,
+//!   слабый неопределённый — 0, hidden/internal не экспортируются;
 //! * затем PT_GNU_RELRO становится только для чтения (GOT, `.data.rel.ro`);
 //! * `dlsym` ищет экспорт по хэш-таблице: DT_GNU_HASH — основной путь
 //!   (bloom + bucket/chain, WP11.1.2), SysV DT_HASH — запасной; библиотека
@@ -100,11 +114,17 @@
 //! ядро код ring 3 при разборе процесса не исполняет (реестр карточки).
 //!
 //! Известные ограничения: неопределённый сильный символ, не найденный
-//! резолвером, даёт ENOEXEC, слабый резолвится в 0 (но сначала резолвер:
+//! резолвером, даёт ENOEXEC при немедленном связывании и при первом
+//! вызове при ленивом; слабый резолвится в 0 (но сначала резолвер:
 //! слабый символ зависимости находится, а не превращается в 0);
-//! битая хэш-таблица (SysV или
-//! GNU) и битый `PT_TLS` — ENOEXEC при загрузке; связывание немедленное,
-//! ленивого PLT нет. TLS: слабый неопределённый символ в `TPOFF` —
+//! битая хэш-таблица (SysV или GNU) и битый `PT_TLS` — ENOEXEC при
+//! загрузке. 15.5 строка 7: интерпозиция — порядок загрузки
+//! (зависимости раньше зависимых), собственное сильное определение
+//! побеждает экспорт зависимости, слабое — уступает ему; версионных
+//! символов, RPATH/RUNPATH и RELR нет — такие образы отклоняются
+//! (ENOEXEC), а не компонуются молча неверно; `dlsym` IFUNC-экспорта
+//! возвращает адрес резолвера, а не реализации (ядро не вызывает ring 3
+//! из dlsym), вызовы через PLT/GOT идут через IRELATIVE-очередь. TLS: слабый неопределённый символ в `TPOFF` —
 //! ENOEXEC (адрес NULL смещением от TP не выразить; в `DTPMOD`/`DTPOFF`
 //! слабый даёт модуль 0 и `__tls_get_addr` возвращает addend);
 //! `TLSGD`/`TLSLD`/`TLSDESC` в динамических релокациях — ENOEXEC;
@@ -118,7 +138,7 @@ use alloc::vec::Vec;
 use core::mem::size_of;
 
 use abi::elf::*;
-use abi::sys::{SYS_SO_NEXT_INIT, errno, mman};
+use abi::sys::{SYS_SO_NEXT_INIT, SYS_SO_NEXT_IRELATIVE, errno, mman};
 use abi::tls::{Layout as TlsLayout, Segment as TlsSegment};
 
 use crate::memory::paging::{self, AddressSpace, MapError, flags};
@@ -190,6 +210,23 @@ pub struct LoadedSo {
     /// WP11.1.3: назначенный TLS-модуль образа (`None` — без `PT_TLS`
     /// с данными). Шаблон хранит состояние процесса ([`TlsState`]).
     pub tls: Option<TlsModuleInfo>,
+    /// 15.5 строка 7: немедленное связывание PLT образа (DT_BIND_NOW /
+    /// DF_BIND_NOW / DF_1_NOW; у модулей ядра всегда немедленное).
+    pub bind_now: bool,
+    /// 15.5 строка 7: таблица .rela.plt внутри образа (абсолютный адрес и
+    /// число записей) — резолвер ленивого связывания читает запись по
+    /// индексу из PLT. 0 — таблицы нет.
+    jmprel: u64,
+    jmprel_count: u64,
+    /// 15.5 строка 7: ожидающие IFUNC-слоты (slot, resolver): резолвер
+    /// вызывает ring 3 через `SYS_SO_NEXT_IRELATIVE` до конструкторов
+    /// (обёртка load_so / трамплин PIE), ядро код ring 3 не исполняет.
+    pub irelatives: Vec<(u64, u64)>,
+    /// 15.5 строка 7: слоты, выданные ring 3 через
+    /// `SYS_SO_NEXT_IRELATIVE` и ждущие записи результата резолвера
+    /// через `SYS_SO_STORE_IRELATIVE` (ядро пишет: слот может лежать в
+    /// уже read-only RELRO при `-z now`).
+    irelative_stores: Vec<u64>,
     /// Абсолютные адреса таблиц (внутри образа).
     symtab: u64,
     strtab: u64,
@@ -298,6 +335,10 @@ pub struct TlsState {
     free: Vec<(u64, u64)>,
     /// Адрес страницы `__tls_get_addr` (0 — ещё не отображена).
     helper: u64,
+    /// 15.5 строка 7: адрес страницы-резолвера ленивого PLT (0 — ещё не
+    /// отображена). Живёт в том же окне, что TLS: fork копирует страницу
+    /// COW по тому же адресу, состояние клонируется вместе с адресом.
+    plt_helper: u64,
 }
 
 /// WP11.1.3: разделяемое состояние TLS процесса (см. [`TlsState`]).
@@ -326,12 +367,18 @@ impl TlsState {
             next_va: abi::aslr::TLS_WINDOW.0,
             free: Vec::new(),
             helper: 0,
+            plt_helper: 0,
         }
     }
 
     /// Число назначенных модулей.
     pub fn module_count(&self) -> u64 {
         self.layout.module_count()
+    }
+
+    /// Адрес страницы `__tls_get_addr` (0 — не отображена).
+    pub fn helper_addr(&self) -> u64 {
+        self.helper
     }
 
     /// Есть ли хоть один TLS-модуль.
@@ -437,6 +484,12 @@ struct DynInfo {
     fini: u64,
     fini_array: u64,
     fini_arraysz: u64,
+    /// 15.5 строка 7: DT_PLTGOT (.got.plt), DT_FLAGS/DT_FLAGS_1 и признак
+    /// DT_BIND_NOW — режим связывания и валидация флагов.
+    pltgot: u64,
+    flags: u64,
+    flags_1: u64,
+    bind_now_tag: bool,
 }
 
 fn map_err(e: MapError) -> i64 {
@@ -452,6 +505,9 @@ pub trait LinkTarget {
     fn page_flags(&self, writable: bool, executable: bool) -> u64;
     /// Физический адрес отображённой страницы.
     fn phys(&self, virt: u64) -> Option<u64>;
+    /// Эффективные флаги отображённой страницы (15.5 строка 18, W^X
+    /// общей страницы двух сегментов).
+    fn flags_at(&self, virt: u64) -> Option<u64>;
     /// Выделяет обнулённый фрейм и отображает его по `virt`.
     fn map_new(&mut self, virt: u64, flags: u64) -> Result<(), i64>;
     /// Меняет флаги отображённой страницы.
@@ -474,6 +530,10 @@ impl LinkTarget for AddressSpace {
 
     fn phys(&self, virt: u64) -> Option<u64> {
         self.translate(virt).map(|(phys, _)| phys)
+    }
+
+    fn flags_at(&self, virt: u64) -> Option<u64> {
+        self.translate(virt).map(|(_, f)| f)
     }
 
     fn map_new(&mut self, virt: u64, flags: u64) -> Result<(), i64> {
@@ -667,6 +727,13 @@ pub fn load_batch(
     } else {
         0
     };
+    // 15.5 строка 7: страница-резолвер ленивого PLT нужна до компоновки
+    // пакета (GOT[2] ленивых библиотек пишется при линковке). Отображается
+    // один раз на процесс и остаётся ему, как страница __tls_get_addr.
+    if let Err(e) = ensure_plt_helper(space, tls) {
+        tls.rollback(tls_snapshot);
+        return Err(e);
+    }
     let mut loaded: Vec<LoadedSo> = Vec::new();
     for (path, data) in batch {
         if libs.iter().any(|lib| &lib.path == path) {
@@ -694,7 +761,9 @@ pub fn load_batch(
         vmas.insert(Vma {
             start: lib.start,
             end: lib.end,
-            prot: mman::PROT_READ | mman::PROT_WRITE | mman::PROT_EXEC,
+            // 15.5 строка 18: VMA .so не заявляет W+X; страницы резидентны,
+            // точные права — в PTE сегментов, VMA грубая (данные).
+            prot: mman::PROT_READ | mman::PROT_WRITE,
             ..Default::default()
         });
         loaded.push(lib.clone());
@@ -799,7 +868,8 @@ fn collect_exports(space: &AddressSpace, libs: &[LoadedSo]) -> Result<Vec<(Vec<u
     for lib in libs {
         for idx in 1..lib.nchain {
             let s: Elf64Sym = read_pod(space, lib.symtab + u64::from(idx) * SYM_SIZE)?;
-            if !s.is_defined() || s.bind() == STB_LOCAL {
+            // 15.5 строка 7: hidden/internal наружу не экспортируются.
+            if !s.is_exported() {
                 continue;
             }
             let Some(name) = read_name(space, lib, s.st_name, &mut buf) else {
@@ -840,6 +910,103 @@ pub fn next_init(libs: &mut [LoadedSo]) -> u64 {
         }
     }
     0
+}
+
+/// 15.5 строка 7: следующий ожидающий IFUNC-слот в порядке загрузки
+/// библиотек (зависимости раньше зависимых): (slot, resolver). Пара
+/// удаляется из очереди до вызова резолвера в ring 3, как конструкторы;
+/// слот запоминается для записи результата через [`store_irelative`].
+pub fn next_irelative(libs: &mut [LoadedSo]) -> Option<(u64, u64)> {
+    for lib in libs {
+        if !lib.irelatives.is_empty() {
+            let (slot, resolver) = lib.irelatives.remove(0);
+            lib.irelative_stores.push(slot);
+            return Some((slot, resolver));
+        }
+    }
+    None
+}
+
+/// 15.5 строка 7: запись результата IFUNC-резолвера в выданный слот
+/// (`SYS_SO_STORE_IRELATIVE`). Пишет ядро через HHDM: при `-z now`
+/// слот в PT_GNU_RELRO, страница уже read-only. Слот обязан быть
+/// выданным [`next_irelative`] и ещё не записанным (повтор — EINVAL),
+/// значение — внутри того же образа. Разделяемый COW-фрейм сначала
+/// копируется (права страницы не меняются: RELRO остаётся read-only),
+/// чтобы запись не ушла в чужой процесс после fork.
+pub fn store_irelative(
+    libs: &mut [LoadedSo],
+    space: &AddressSpace,
+    slot: u64,
+    value: u64,
+) -> Result<(), i64> {
+    let lib = libs
+        .iter_mut()
+        .find(|lib| lib.irelative_stores.contains(&slot))
+        .ok_or(errno::EINVAL)?;
+    if value < lib.start || value >= lib.end {
+        return Err(errno::EINVAL);
+    }
+    lib.irelative_stores.retain(|&s| s != slot);
+    let _cow = space.cow.lock();
+    if let Some((phys, page_flags)) = space.translate(slot) {
+        let phys = phys & !(PAGE_SIZE - 1);
+        if page_flags & flags::COW != 0 || crate::memory::frame::ref_count(phys) > 1 {
+            let new_phys = crate::memory::frame::alloc().ok_or(errno::ENOMEM)?;
+            // SAFETY: оба фрейма отображены в HHDM (phys_to_virt покрывает RAM).
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(phys) as *const u8,
+                    phys_to_virt(new_phys) as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+            if space.remap(slot, new_phys, page_flags & !flags::COW).is_err() {
+                crate::memory::frame::free(new_phys);
+                return Err(errno::ENOMEM);
+            }
+            crate::memory::frame::ref_dec(phys);
+        }
+    }
+    write_to(space, slot, &value.to_le_bytes())
+}
+
+/// 15.5 строка 7: разрешение ленивого JUMP_SLOT по запросу
+/// страницы-резолвера (`SYS_SO_RESOLVE_PLT`): библиотека по базе (GOT[1]),
+/// запись .rela.plt по индексу из PLT. Возвращает (resolved, slot); слот
+/// заполняет страница-резолвер в ring 3, ядро GOT не пишет (COW после
+/// fork и RELRO честно работают правами страниц). Собственное определение
+/// побеждает, слабое определённое уступает экспорту зависимости (как при
+/// немедленном связывании), слабый неопределённый — 0, сильный
+/// отсутствующий — ENOEXEC (резолвер завершит процесс, как glibc).
+/// Чужая база, индекс вне таблицы и не-JUMP_SLOT запись — EINVAL: PLT
+/// честной библиотеки такого не попросит.
+pub fn resolve_plt(
+    libs: &[LoadedSo],
+    space: &AddressSpace,
+    base: u64,
+    index: u64,
+    tls_helper: u64,
+) -> Result<(u64, u64), i64> {
+    let lib = libs.iter().find(|lib| lib.base == base).ok_or(errno::EINVAL)?;
+    if index >= lib.jmprel_count {
+        return Err(errno::EINVAL);
+    }
+    let r: Elf64Rela = read_pod(space, lib.jmprel + index * RELA_SIZE)?;
+    if r.typ() != R_X86_64_JUMP_SLOT {
+        return Err(errno::EINVAL);
+    }
+    let slot = lib.base.wrapping_add(r.r_offset);
+    if slot < lib.start || slot + 8 > lib.end {
+        return Err(errno::EINVAL);
+    }
+    // Экспорты всех библиотек в порядке загрузки — тот же снимок, что у
+    // немедленного связывания пакета; собственное слабое определение в
+    // нём не первое, если зависимость определила символ раньше.
+    let exports = collect_exports(space, libs)?;
+    let resolve = |name: &[u8]| resolve_export(&exports, tls_helper, name);
+    let value = symbol_value(space, lib, &resolve, r.sym())?;
+    Ok((value, slot))
 }
 
 /// WP11.1.4: идёт ли каскад выгрузки (пока идёт, `load_so`/`unload_so`
@@ -1049,6 +1216,9 @@ pub fn load_pie(
     let main_tls = reserve_tls(&elf, data, &mut tls)?;
     let mut libs: Vec<LoadedSo> = Vec::new();
     let mut vmas = VmaList::new();
+    // 15.5 строка 7: резолвер ленивого PLT — до зависимостей и главного
+    // образа (ленивый PIE пишет его в GOT[2] при линковке).
+    ensure_plt_helper(space, &mut tls)?;
     load_batch(dep_batch, &mut libs, space, &mut vmas, &mut tls)?;
     // Снимок экспортов зависимостей: резолвер главного образа (как в пакете).
     let exports = collect_exports(space, &libs)?;
@@ -1091,7 +1261,9 @@ pub fn load_pie(
     }
     let trampoline = main.start - PAGE_SIZE;
     libs.push(main);
-    let entry = if libs.iter().any(|lib| !lib.inits.is_empty()) {
+    // 15.5 строка 7: трамплин нужен и без конструкторов, если есть
+    // IFUNC-слоты: резолверы вызываются до entry, раньше конструкторов.
+    let entry = if libs.iter().any(|lib| !lib.inits.is_empty() || !lib.irelatives.is_empty()) {
         install_ctor_trampoline(space, trampoline, entry)?;
         trampoline
     } else {
@@ -1115,20 +1287,52 @@ fn install_ctor_trampoline(space: &mut AddressSpace, at: u64, entry: u64) -> Res
         return Err(errno::ENOMEM);
     }
     space.map_new(at, space.page_flags(false, true))?;
-    // push rbx; push r12; sub rsp,8; mov rbx,rdi; mov r12,rsi;
-    // movabs r13,entry; loop: mov eax,SYS_SO_NEXT_INIT; int 0x80;
-    // test rax,rax; jle done; call rax; jmp loop;
-    // done: mov rdi,rbx; mov rsi,r12; add rsp,8; pop r12; pop rbx; jmp r13
+    // push rbx; push r12; sub rsp,24; mov rbx,rdi; mov r12,rsi;
+    // movabs r13,entry;
+    // irel: mov eax,SYS_SO_NEXT_IRELATIVE; lea rdi,[rsp]; int 0x80;
+    //       test rax,rax; jle ctors; mov rax,[rsp+8]; call rax;
+    //       mov rsi,rax; mov rdi,[rsp]; mov eax,SYS_SO_STORE_IRELATIVE;
+    //       int 0x80; jmp irel; (пишет ядро: слот может быть в RELRO)
+    // ctors: mov eax,SYS_SO_NEXT_INIT; int 0x80; test rax,rax; jle done;
+    //       call rax; jmp ctors;
+    // done: mov rdi,rbx; mov rsi,r12; add rsp,24; pop r12; pop rbx; jmp r13
+    // 15.5 строка 7: IFUNC-резолверы дренируются раньше конструкторов:
+    // конструктор вправе вызывать ifunc-функцию через уже заполненный слот.
     let mut code: Vec<u8> = Vec::new();
-    code.extend_from_slice(&[0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x08]);
+    code.extend_from_slice(&[0x53, 0x41, 0x54, 0x48, 0x83, 0xEC, 0x18]);
     code.extend_from_slice(&[0x48, 0x89, 0xFB, 0x49, 0x89, 0xF4]);
     code.extend_from_slice(&[0x49, 0xBD]);
     code.extend_from_slice(&entry.to_le_bytes());
+    let irel = code.len();
+    code.push(0xB8);
+    code.extend_from_slice(&(SYS_SO_NEXT_IRELATIVE as u32).to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x8D, 0x3C, 0x24, 0xCD, 0x80, 0x48, 0x85, 0xC0]);
+    let jle_irel = code.len();
+    code.extend_from_slice(&[0x7E, 0x00]); // jle ctors (смещение ниже)
+    code.extend_from_slice(&[0x48, 0x8B, 0x44, 0x24, 0x08, 0xFF, 0xD0]);
+    code.extend_from_slice(&[0x48, 0x89, 0xC6, 0x48, 0x8B, 0x3C, 0x24]);
+    code.push(0xB8);
+    code.extend_from_slice(&(abi::sys::SYS_SO_STORE_IRELATIVE as u32).to_le_bytes());
+    code.extend_from_slice(&[0xCD, 0x80]);
+    let jmp_irel = code.len();
+    code.extend_from_slice(&[0xEB, 0x00]); // jmp irel
+    code[jmp_irel + 1] = (irel as i64 - (jmp_irel as i64 + 2)) as i8 as u8;
+    let ctors = code.len();
+    code[jle_irel + 1] = (ctors as i64 - (jle_irel as i64 + 2)) as i8 as u8;
+    let ctor_loop = code.len();
     code.push(0xB8);
     code.extend_from_slice(&(SYS_SO_NEXT_INIT as u32).to_le_bytes());
-    code.extend_from_slice(&[0xCD, 0x80, 0x48, 0x85, 0xC0, 0x7E, 0x04, 0xFF, 0xD0, 0xEB, 0xF0]);
+    code.extend_from_slice(&[0xCD, 0x80, 0x48, 0x85, 0xC0]);
+    let jle_ctor = code.len();
+    code.extend_from_slice(&[0x7E, 0x00]); // jle done
+    code.extend_from_slice(&[0xFF, 0xD0]);
+    let jmp_ctor = code.len();
+    code.extend_from_slice(&[0xEB, 0x00]); // jmp ctor_loop
+    code[jmp_ctor + 1] = (ctor_loop as i64 - (jmp_ctor as i64 + 2)) as i8 as u8;
+    let done = code.len();
+    code[jle_ctor + 1] = (done as i64 - (jle_ctor as i64 + 2)) as i8 as u8;
     code.extend_from_slice(&[
-        0x48, 0x89, 0xDF, 0x4C, 0x89, 0xE6, 0x48, 0x83, 0xC4, 0x08, 0x41, 0x5C, 0x5B, 0x41, 0xFF, 0xE5,
+        0x48, 0x89, 0xDF, 0x4C, 0x89, 0xE6, 0x48, 0x83, 0xC4, 0x18, 0x41, 0x5C, 0x5B, 0x41, 0xFF, 0xE5,
     ]);
     write_to(space, at, &code).inspect_err(|_| space.unmap_free(at))
 }
@@ -1239,6 +1443,64 @@ fn ensure_tls_helper(space: &AddressSpace, tls: &mut TlsState) -> Result<u64, i6
         return Err(e);
     }
     tls.helper = at;
+    Ok(at)
+}
+
+/// 15.5 строка 7: отображает страницу-резолвер ленивого PLT в окне TLS
+/// процесса (один раз; адрес хранит состояние, fork наследует страницу
+/// COW и адрес). Код в ring 3 входит из PLT0: на стеке
+/// `[base][index][адрес возврата]`, аргументы вызова — в rdi/rsi/rdx/rcx/
+/// r8/r9/r10/rax(al), ядро (soft-float, int 0x80) xmm не трогает. Резолвер
+/// сохраняет аргументные регистры, спрашивает ядро
+/// (`SYS_SO_RESOLVE_PLT`: [resolved, slot]), сам пишет слот GOT (COW после
+/// fork и RELRO — правами страниц), восстанавливает регистры и прыгает на
+/// разрешённую функцию с исходным адресом возврата. Отсутствующий сильный
+/// символ (ошибка ядра) и слабый нулевой — ud2: процесс завершается
+/// диагностируемым фолтом, как abort glibc при ленивом связывании.
+fn ensure_plt_helper(space: &AddressSpace, tls: &mut TlsState) -> Result<u64, i64> {
+    if tls.plt_helper != 0 {
+        return Ok(tls.plt_helper);
+    }
+    let at = tls.alloc_range(PAGE_SIZE).ok_or(errno::ENOMEM)?;
+    // R+X, без записи: страница помощника — код ядра для ring 3.
+    let flags = flags::PRESENT | flags::USER;
+    if let Err(e) = space.alloc_and_map_shared(at, flags) {
+        tls.free_range(at, at + PAGE_SIZE);
+        return Err(map_err(e));
+    }
+    // push rdi/rsi/rdx/rcx/r8/r9/r10/rax; sub rsp,24;
+    // mov rdi,[rsp+88] (base); mov rsi,[rsp+96] (index); lea rdx,[rsp];
+    // mov eax,SYS_SO_RESOLVE_PLT; int 0x80; test rax,rax; jl fail;
+    // mov r11,[rsp]; test r11,r11; jz fail; mov rcx,[rsp+8]; mov [rcx],r11;
+    // add rsp,24; pop rax/r10/r9/r8/rcx/rdx/rsi/rdi; add rsp,16; jmp r11;
+    // fail: ud2
+    let mut code: Vec<u8> = Vec::new();
+    code.extend_from_slice(&[0x57, 0x56, 0x52, 0x51, 0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x50]);
+    code.extend_from_slice(&[0x48, 0x83, 0xEC, 0x18]);
+    code.extend_from_slice(&[0x48, 0x8B, 0x7C, 0x24, 0x58, 0x48, 0x8B, 0x74, 0x24, 0x60]);
+    code.extend_from_slice(&[0x48, 0x8D, 0x14, 0x24]);
+    code.push(0xB8);
+    code.extend_from_slice(&(abi::sys::SYS_SO_RESOLVE_PLT as u32).to_le_bytes());
+    code.extend_from_slice(&[0xCD, 0x80, 0x48, 0x85, 0xC0]);
+    let jle_fail = code.len();
+    code.extend_from_slice(&[0x7C, 0x00]); // jl fail (успех — rax=0)
+    code.extend_from_slice(&[0x4C, 0x8B, 0x1C, 0x24, 0x4D, 0x85, 0xDB]);
+    let jz_fail = code.len();
+    code.extend_from_slice(&[0x74, 0x00]); // jz fail
+    code.extend_from_slice(&[0x48, 0x8B, 0x4C, 0x24, 0x08, 0x4C, 0x89, 0x19]); // mov [rcx],r11
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x18]);
+    code.extend_from_slice(&[0x58, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58, 0x59, 0x5A, 0x5E, 0x5F]);
+    code.extend_from_slice(&[0x48, 0x83, 0xC4, 0x10, 0x41, 0xFF, 0xE3]);
+    let fail = code.len();
+    code[jle_fail + 1] = (fail as i64 - (jle_fail as i64 + 2)) as i8 as u8;
+    code[jz_fail + 1] = (fail as i64 - (jz_fail as i64 + 2)) as i8 as u8;
+    code.extend_from_slice(&[0x0F, 0x0B]); // ud2
+    if let Err(e) = write_to(space, at, &code) {
+        space.unmap_shared(at);
+        tls.free_range(at, at + PAGE_SIZE);
+        return Err(e);
+    }
+    tls.plt_helper = at;
     Ok(at)
 }
 
@@ -1392,6 +1654,18 @@ fn link<T: LinkTarget>(
     preassigned: Option<TlsModuleInfo>,
 ) -> Result<LoadedSo, i64> {
     let base = img.base;
+    // 15.5 строка 7: исполняемый стек (PT_GNU_STACK с PF_X) против W^X —
+    // честный отказ, а не молчаливое игнорирование запроса образа.
+    if elf
+        .program_headers()
+        .any(|ph| ph.p_type == PT_GNU_STACK && ph.p_flags & PF_X != 0)
+    {
+        return Err(errno::ENOEXEC);
+    }
+    // Страница-резолвер ленивого PLT процесса (0 — модули ядра: у них
+    // связывание всегда немедленное, резолвера в ядре нет и не нужно).
+    let plt_helper = tls.as_ref().map_or(0, |state| state.plt_helper);
+    let user_image = tls.is_some();
     // WP11.1.3: PT_TLS валидируется до отображения сегментов; модуль
     // назначается здесь (или сверяется с preassigned главного образа),
     // чтобы релокации TPOFF/DTPMOD знали смещение. Без состояния TLS
@@ -1422,10 +1696,21 @@ fn link<T: LinkTarget>(
         let end = vaddr + ph.p_memsz;
         let writable = ph.p_flags & PF_W != 0;
         let executable = ph.p_flags & PF_X != 0;
+        // 15.5 строка 18 (W^X): записываемый+исполняемый сегмент (.so и
+        // модуль ядра) не компонуется.
+        if writable && executable {
+            return Err(errno::ENOEXEC);
+        }
         let page_flags = space.page_flags(writable, executable);
         let mut page = align_down(vaddr, PAGE_SIZE);
         while page < align_up(end, PAGE_SIZE) {
-            if space.phys(page).is_some() {
+            if let Some(existing) = space.flags_at(page) {
+                // 15.5 строка 18 (W^X): общая страница не становится W+X.
+                if (writable && existing & flags::NO_EXECUTE == 0)
+                    || (executable && existing & flags::WRITABLE != 0)
+                {
+                    return Err(errno::ENOEXEC);
+                }
                 // Страница общая с предыдущим сегментом этого же объекта: объединяем права.
                 let set = if writable { flags::WRITABLE } else { 0 };
                 let clear = if executable { flags::NO_EXECUTE } else { 0 };
@@ -1474,9 +1759,27 @@ fn link<T: LinkTarget>(
             DT_FINI => info.fini = d.d_val,
             DT_FINI_ARRAY => info.fini_array = d.d_val,
             DT_FINI_ARRAYSZ => info.fini_arraysz = d.d_val,
+            // 15.5 строка 7: режим связывания и флаги.
+            DT_PLTGOT => info.pltgot = d.d_val,
+            DT_FLAGS => info.flags = d.d_val,
+            DT_FLAGS_1 => info.flags_1 = d.d_val,
+            DT_BIND_NOW => info.bind_now_tag = true,
+            // 15.5 строка 7: неподдерживаемая семантика .dynamic (RPATH/
+            // RUNPATH, версии символов, RELR, TEXTREL, preinit, фильтры)
+            // — честный ENOEXEC, а не молчаливый пропуск тега. Понимаемые
+            // и безвредные теги (SONAME, DEBUG, RELACOUNT) пропускаются.
+            tag if !dynamic_tag_supported(tag) => return Err(errno::ENOEXEC),
             _ => {}
         }
     }
+    // 15.5 строка 7: биты DT_FLAGS/DT_FLAGS_1 вне поддерживаемых
+    // (SYMBOLIC, TEXTREL, NODELETE, NOOPEN, DIRECT...) — ENOEXEC.
+    if !dynamic_flags_supported(info.flags, info.flags_1) {
+        return Err(errno::ENOEXEC);
+    }
+    // Режим связывания: модули ядра всегда немедленные; пользовательский
+    // образ — по DT_BIND_NOW/DF_BIND_NOW/DF_1_NOW, иначе ленивый PLT.
+    let bind_now = !user_image || bind_now(info.flags, info.flags_1, info.bind_now_tag);
     // x86_64 использует только RELA; нужна хотя бы одна хэш-таблица:
     // DT_GNU_HASH (--hash-style=gnu, WP11.1.2) и/или SysV DT_HASH (sysv/both).
     let bad_rela = info.relaent != 0 && info.relaent != RELA_SIZE;
@@ -1529,6 +1832,11 @@ fn link<T: LinkTarget>(
         unloading: false,
         fini_queue: Vec::new(),
         tls: tls_info,
+        bind_now,
+        jmprel: 0,
+        jmprel_count: 0,
+        irelatives: Vec::new(),
+        irelative_stores: Vec::new(),
         symtab: img.addr(info.symtab, u64::from(nchain) * SYM_SIZE)?,
         strtab: img.addr(info.strtab, info.strsz)?,
         strsz: info.strsz,
@@ -1554,12 +1862,51 @@ fn link<T: LinkTarget>(
         push_needed(&mut lib.needed, name)?;
     }
 
-    // ─── Релокации: .rela.dyn, затем .rela.plt (немедленное связывание) ───
+    // ─── Релокации: .rela.dyn сразу; .rela.plt — по режиму связывания ───
+    // 15.5 строка 7: немедленное (bind_now) разрешает JUMP_SLOT при
+    // загрузке; ленивое оставляет слоты на push в PLT и ставит GOT[1]/[2]
+    // для страницы-резолвера. IRELATIVE в обеих таблицах — очередь для
+    // ring 3 (резолвер IFUNC ядро не вызывает).
     if info.relasz != 0 {
-        lib.relocs += relocate(space, img, &lib, resolve, info.rela, info.relasz)?;
+        let (applied, mut queued) =
+            relocate(space, img, &lib, resolve, info.rela, info.relasz, false)?;
+        lib.relocs += applied;
+        lib.irelatives.append(&mut queued);
     }
     if info.pltrelsz != 0 {
-        lib.relocs += relocate(space, img, &lib, resolve, info.jmprel, info.pltrelsz)?;
+        if info.jmprel == 0 || info.pltrelsz % RELA_SIZE != 0 {
+            return Err(errno::ENOEXEC);
+        }
+        lib.jmprel = img.addr(info.jmprel, info.pltrelsz)?;
+        lib.jmprel_count = info.pltrelsz / RELA_SIZE;
+        if !bind_now {
+            // Ленивый PLT обязан иметь .got.plt и страницу-резолвер
+            // процесса; без них первый вызов ушёл бы в никуда — ENOEXEC.
+            if info.pltgot == 0 || plt_helper == 0 {
+                return Err(errno::ENOEXEC);
+            }
+            let got = img.addr(info.pltgot, 24)?;
+            // GOT[0] — адрес .dynamic (линковщик уже записал виртуальный
+            // адрес файла; приводим к абсолютному), GOT[1] — база
+            // библиотеки (дескриптор для SYS_SO_RESOLVE_PLT), GOT[2] —
+            // страница-резолвер ядра в ring 3.
+            write_to(space, got, &dyn_addr.to_le_bytes())?;
+            write_to(space, got + 8, &base.to_le_bytes())?;
+            write_to(space, got + 16, &plt_helper.to_le_bytes())?;
+        }
+        let (applied, mut queued) =
+            relocate(space, img, &lib, resolve, info.jmprel, info.pltrelsz, !bind_now)?;
+        lib.relocs += applied;
+        lib.irelatives.append(&mut queued);
+    }
+    // Резолверы IFUNC обязаны лежать в исполняемом PT_LOAD своего образа
+    // (как конструкторы): подделанная .so не заставит ring 3 вызвать
+    // чужой код. Слоты уже проверены по образу в relocate.
+    for &(_, resolver) in &lib.irelatives {
+        check_ctor(elf, img, resolver.wrapping_sub(base))?;
+    }
+    if lib.irelatives.len() > 1024 {
+        return Err(errno::ENOEXEC);
     }
 
     // ─── WP11.1.1: конструкторы DT_INIT, затем DT_INIT_ARRAY по порядку ───
@@ -1642,7 +1989,13 @@ fn check_ctor(elf: &ElfFile, img: Image, vaddr: u64) -> Result<u64, i64> {
     if executable { Ok(addr) } else { Err(errno::ENOEXEC) }
 }
 
-/// Применяет таблицу Elf64_Rela; возвращает число применённых записей.
+/// Применяет таблицу Elf64_Rela; возвращает число применённых записей и
+/// очередь IFUNC-слотов (slot, resolver) для ring 3. `lazy_plt` — таблица
+/// .rela.plt ленивого образа (15.5 строка 7): JUMP_SLOT не разрешается
+/// при загрузке, слот приводится к абсолютному адресу push в PLT
+/// (значение из файла — виртуальный адрес), разрешение — при первом
+/// вызове страницей-резолвером. Остальные типы в .rela.plt (IRELATIVE)
+/// обрабатываются как обычно.
 fn relocate<T: LinkTarget>(
     space: &mut T,
     img: Image,
@@ -1650,10 +2003,15 @@ fn relocate<T: LinkTarget>(
     resolve: Resolver,
     table: u64,
     size: u64,
-) -> Result<u64, i64> {
+    lazy_plt: bool,
+) -> Result<(u64, Vec<(u64, u64)>), i64> {
+    if size % RELA_SIZE != 0 {
+        return Err(errno::ENOEXEC);
+    }
     let count = size / RELA_SIZE;
     let table = img.addr(table, count * RELA_SIZE)?;
     let mut applied = 0;
+    let mut irelatives: Vec<(u64, u64)> = Vec::new();
     for i in 0..count {
         let r: Elf64Rela = read_pod(space, table + i * RELA_SIZE)?;
         if r.typ() == R_X86_64_COPY {
@@ -1664,6 +2022,20 @@ fn relocate<T: LinkTarget>(
             // зависимости на копию главного образа) нет, реестр ограничений
             // карточки WP11.2. Слабый неопределённый символ — нули.
             copy_reloc(space, img, lib, resolve, &r)?;
+            applied += 1;
+            continue;
+        }
+        // 15.5 строка 7: IRELATIVE — слот заполнит ring 3 результатом
+        // резолвера (addend — его виртуальный адрес в образе, символ 0).
+        // Ядро код ring 3 не вызывает: очередь дренирует обёртка load_so
+        // или трамплин PIE до конструкторов.
+        if r.typ() == R_X86_64_IRELATIVE {
+            if r.sym() != 0 {
+                return Err(errno::ENOEXEC);
+            }
+            let slot = img.addr(r.r_offset, 8)?;
+            let resolver = img.addr(r.r_addend as u64, 1)?;
+            irelatives.push((slot, resolver));
             applied += 1;
             continue;
         }
@@ -1683,6 +2055,44 @@ fn relocate<T: LinkTarget>(
             }
             _ => {}
         }
+        // 15.5 строка 7: ленивый JUMP_SLOT при загрузке не разрешается —
+        // даже отсутствующий сильный символ не мешает загрузке (ошибка
+        // будет при первом вызове, как в glibc). Слот в файле хранит
+        // виртуальный адрес push-инструкции PLT; приводим к абсолютному
+        // и проверяем, что он внутри образа.
+        if lazy_plt && r.typ() == R_X86_64_JUMP_SLOT {
+            let slot = img.addr(r.r_offset, 8)?;
+            let mut raw = [0u8; 8];
+            read_from(space, slot, &mut raw)?;
+            let push_vaddr = u64::from_le_bytes(raw);
+            let push = img.addr(push_vaddr, 1)?;
+            write_to(space, slot, &push.to_le_bytes())?;
+            applied += 1;
+            continue;
+        }
+        // 15.5 строка 7: релокация на IFUNC-символ (rust-lld эмитит
+        // JUMP_SLOT/R_X86_64_64 вместо IRELATIVE): st_value определённого
+        // символа — адрес резолвера, а не реализации, поэтому слот идёт
+        // в ту же очередь, что IRELATIVE. Неопределённый IFUNC из
+        // зависимости — резолвер по экспорту; слабый отсутствующий — 0.
+        if matches!(r.typ(), R_X86_64_64 | R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT)
+            && r.sym() != 0
+            && r.sym() < lib.nchain
+        {
+            let sym: Elf64Sym = read_pod(space, lib.symtab + u64::from(r.sym()) * SYM_SIZE)?;
+            if sym.typ() == STT_GNU_IFUNC {
+                if r.typ() == R_X86_64_64 && r.r_addend != 0 {
+                    return Err(errno::ENOEXEC);
+                }
+                let slot = img.addr(r.r_offset, 8)?;
+                match symbol_value(space, lib, resolve, r.sym())? {
+                    0 => write_to(space, slot, &0u64.to_le_bytes())?,
+                    resolver => irelatives.push((slot, resolver)),
+                }
+                applied += 1;
+                continue;
+            }
+        }
         let value = match r.typ() {
             R_X86_64_NONE => continue,
             // B + A
@@ -1697,7 +2107,7 @@ fn relocate<T: LinkTarget>(
         write_to(space, slot, &value.to_le_bytes())?;
         applied += 1;
     }
-    Ok(applied)
+    Ok((applied, irelatives))
 }
 
 
@@ -1793,6 +2203,21 @@ fn symbol_value<T: LinkTarget>(space: &T, lib: &LoadedSo, resolve: Resolver, idx
         // релокация на неё не существует, честный отказ.
         if s.typ() == STT_TLS {
             return Err(errno::ENOEXEC);
+        }
+        // 15.5 строка 7: слабое определение уступает определению из
+        // зависимости/ранее загруженной библиотеки (семантика weak:
+        // собственное значение — только запасное). Hidden/internal и
+        // protected не перехватываются: их собственное определение
+        // побеждает всегда, как и сильное.
+        if s.bind() == STB_WEAK && s.visibility() == STV_DEFAULT {
+            let mut buf = [0u8; 128];
+            if let Some(name) = read_name(space, lib, s.st_name, &mut buf) {
+                match resolve(name) {
+                    Some(Resolved::Addr(addr)) => return Ok(addr),
+                    Some(Resolved::Tls { .. }) => return Err(errno::ENOEXEC),
+                    None => {}
+                }
+            }
         }
         return Ok(if s.st_shndx == SHN_ABS { s.st_value } else { lib.base.wrapping_add(s.st_value) });
     }
@@ -2020,8 +2445,7 @@ fn find_symbol_gnu<T: LinkTarget + ?Sized>(
         let entry = read_u32(space, gnu.chain + u64::from(idx - gnu.symoffset) * 4).ok()?;
         if entry & !1 == h & !1 {
             let sym: Elf64Sym = read_pod(space, lib.symtab + u64::from(idx) * SYM_SIZE).ok()?;
-            if sym.is_defined()
-                && sym.bind() != STB_LOCAL
+            if sym.is_exported()
                 && read_name(space, lib, sym.st_name, &mut buf) == Some(name)
             {
                 return Some((export_resolved(lib, &sym)?, sym.st_size));
@@ -2088,12 +2512,47 @@ pub fn find_symbol_sized<T: LinkTarget + ?Sized>(
             return None;
         }
         let s: Elf64Sym = read_pod(space, lib.symtab + u64::from(idx) * SYM_SIZE).ok()?;
-        if s.is_defined() && s.bind() != STB_LOCAL && read_name(space, lib, s.st_name, &mut buf) == Some(name) {
+        if s.is_exported() && read_name(space, lib, s.st_name, &mut buf) == Some(name) {
             return Some((export_resolved(lib, &s)?, s.st_size));
         }
         idx = read_u32(space, chains + u64::from(idx) * 4).ok()?;
     }
     None
+}
+
+/// 15.5 строка 10: снимок определённых экспортов образа для символизации
+/// адресов модуля (паника/дамп): `(имя, адрес, размер)`, сортировка по
+/// адресу. Только `.dynsym`: локальные функции в образ не попадают и
+/// честно покажутся смещением от ближайшего экспорта. Битые записи
+/// (имя за `.dynstr`, адрес вне образа, TLS/ABS) пропускаются, а не
+/// роняют загрузку: символизация — диагностика, не условие работы.
+/// Потолок — 256 экспортов и 128 байт на имя: снимок живёт в ядре до
+/// выгрузки модуля и не должен быть неограниченным.
+pub fn defined_symbols<T: LinkTarget + ?Sized>(space: &T, lib: &LoadedSo) -> Vec<(String, u64, u64)> {
+    let mut out: Vec<(String, u64, u64)> = Vec::new();
+    let mut buf = [0u8; 128];
+    for idx in 1..lib.nchain {
+        if out.len() >= 256 {
+            break;
+        }
+        let Ok(sym) = read_pod::<Elf64Sym, T>(space, lib.symtab + u64::from(idx) * SYM_SIZE) else {
+            continue;
+        };
+        if !sym.is_defined() || sym.bind() == STB_LOCAL || sym.st_name == 0 || sym.typ() == STT_TLS {
+            continue;
+        }
+        let Some(name) = read_name(space, lib, sym.st_name, &mut buf) else {
+            continue;
+        };
+        let Ok(name) = core::str::from_utf8(name) else { continue };
+        let addr = lib.base.wrapping_add(sym.st_value);
+        if addr < lib.start || addr >= lib.end || out.iter().any(|(n, a, _)| n == name && *a == addr) {
+            continue;
+        }
+        out.push((String::from(name), addr, sym.st_size));
+    }
+    out.sort_by_key(|(_, addr, _)| *addr);
+    out
 }
 
 /// Уникальные объявления в уже скомпонованном образе. При выборе
@@ -2115,6 +2574,39 @@ pub(crate) fn declared_symbols<T: LinkTarget, const N: usize>(
         }
     }
     Ok(matched)
+}
+
+/// 15.5 строка 11: обратный поиск символа по адресу внутри образа
+/// (символизация кадров модуля в дампе). Только определённые нелокальные
+/// символы с именем; адрес обязан лежать внутри `[value, value+size)`
+/// при известном размере — ближайший предшествующий символ вне своего
+/// размера именем не подставляется. Возвращает (имя, смещение).
+pub fn reverse_symbol<T: LinkTarget + ?Sized>(
+    space: &T, lib: &LoadedSo, addr: u64,
+) -> Option<(alloc::string::String, u64)> {
+    let mut best: Option<(u64, [u8; 128], usize)> = None;
+    let mut buf = [0u8; 128];
+    for idx in 1..lib.nchain {
+        let sym: Elf64Sym = read_pod(space, lib.symtab + u64::from(idx) * SYM_SIZE).ok()?;
+        if !sym.is_defined() || sym.bind() == STB_LOCAL || sym.st_name == 0
+            || sym.typ() == STT_TLS || sym.st_shndx == SHN_ABS
+        {
+            continue;
+        }
+        let value = lib.base.wrapping_add(sym.st_value);
+        if value > addr || (sym.st_size > 0 && addr - value >= sym.st_size) {
+            continue;
+        }
+        if best.as_ref().is_some_and(|(at, _, _)| value <= *at) {
+            continue;
+        }
+        let name = read_name(space, lib, sym.st_name, &mut buf)?;
+        let mut stored = [0u8; 128];
+        stored[..name.len()].copy_from_slice(name);
+        best = Some((value, stored, name.len()));
+    }
+    let (value, stored, len) = best?;
+    Some((alloc::string::String::from_utf8_lossy(&stored[..len]).into_owned(), addr - value))
 }
 
 /// `dlsym`: адрес экспорта `name` в библиотеке с базой `handle` (0 — во

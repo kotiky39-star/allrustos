@@ -1,5 +1,5 @@
 //! WP16.1: copy both complete inputs into kernel memory before creating a name.
-use super::{SysResult, check_user, cpu, scheduler};
+use super::{SysResult, check_user_present, cpu, scheduler};
 use abi::sys::{create_new_file as abi_create, errno};
 use alloc::sync::Arc;
 use crate::vfs::create_new::{KernelCreateNewError, create_new_kernel_file};
@@ -46,20 +46,32 @@ pub(super) fn create(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64)
         if Arc::get_mut(address_space).is_none() {
             return Err(errno::EBUSY);
         }
-        check_user(path_ptr, pn as u64, false)?;
-        check_user(data_ptr, dn as u64, false)?;
-        cpu::with_user_access(|| {
-            // SAFETY: both full ranges are present with effective USER rights,
-            // current CR3 cannot change while SCHED is held and the task
-            // exclusively owns its address space. Stack dst and ring 3 src
-            // do not alias; in the empty case we do not access the data ptr.
-            unsafe {
-                core::ptr::copy_nonoverlapping(path_ptr as *const u8, path.as_mut_ptr(), pn);
-                if dn != 0 {
-                    core::ptr::copy_nonoverlapping(data_ptr as *const u8, data.as_mut_ptr(), dn);
-                }
-            }
+        check_user_present(path_ptr, pn as u64, false)?;
+        check_user_present(data_ptr, dn as u64, false)?;
+        // 15.5 строка 18: та же fixup-копия, что у copy_from_user, но
+        // fault-in запрещён маркером per-CPU: SCHED уже взят, обработчики
+        // demand/COW взяли бы его повторно. Страницы резидентны и
+        // пространство эксклюзивно, #PF здесь не ожидается; если случится
+        // — остаток > 0 и -EFAULT вместо остановки ядра.
+        let pc = crate::arch::percpu::current();
+        pc.copy_no_faultin.store(true, core::sync::atomic::Ordering::Relaxed);
+        // SAFETY: both full ranges are present with effective USER rights,
+        // current CR3 cannot change while SCHED is held and the task
+        // exclusively owns its address space. Stack dst and ring 3 src
+        // do not alias; in the empty case we do not access the data ptr.
+        let remaining = cpu::with_user_access(|| unsafe {
+            let a = cpu::copy_user_bytes(path.as_mut_ptr(), path_ptr as *const u8, pn);
+            let b = if dn != 0 {
+                cpu::copy_user_bytes(data.as_mut_ptr(), data_ptr as *const u8, dn)
+            } else {
+                0
+            };
+            a + b
         });
+        pc.copy_no_faultin.store(false, core::sync::atomic::Ordering::Relaxed);
+        if remaining != 0 {
+            return Err(errno::EFAULT);
+        }
         Ok::<(), i64>(())
     })?;
     submit(&path[..pn], &data[..dn])

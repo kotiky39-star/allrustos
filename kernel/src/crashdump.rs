@@ -105,6 +105,17 @@ static REGIONS_TRUNCATED: AtomicBool = AtomicBool::new(false);
 /// Индекс чанков собирается здесь и пишется в конце потока.
 static INDEX: StaticCell<[ChunkEntry; MAX_CHUNKS]> =
     StaticCell::new([ChunkEntry { page: 0, off: 0, len: 0, kind: 0, pad: 0, fnv: 0 }; MAX_CHUNKS]);
+/// Буферы секции диагностики v4 (15.5 строка 11): кучи на пути паники нет.
+const EMPTY_CPU: CpuRecord = CpuRecord {
+    slot: 0, pid: PID_UNKNOWN, method: CPU_INITIATOR, frames: 0,
+    rip: 0, rsp: 0, rbp: 0, rflags: 0, backtrace: [0; CPU_FRAMES],
+};
+static DIAG_CPUS: StaticCell<[CpuRecord; MAX_DIAG_CPUS]> = StaticCell::new([EMPTY_CPU; MAX_DIAG_CPUS]);
+static DIAG_TASKS: StaticCell<[TaskRecord; MAX_DIAG_TASKS]> =
+    StaticCell::new([TaskRecord { pid: 0, parent: 0, uid: 0, gid: 0, state: 0, home_cpu: 0, name: [0; 32] }; MAX_DIAG_TASKS]);
+static DIAG_MODULES: StaticCell<[ModuleRecord; MAX_DIAG_MODULES]> =
+    StaticCell::new([ModuleRecord { name: [0; 32], base: 0, start: 0, end: 0, image_hash: 0, slot: 0, pad: 0 }; MAX_DIAG_MODULES]);
+
 /// Служебный маркер WP9.8a: страница кучи с магией (leak, живёт до паники).
 static MARKER_PHYS: AtomicU64 = AtomicU64::new(0);
 pub const MARKER_MAGIC: &str = "QAH-WP98-MARKER";
@@ -557,6 +568,14 @@ fn save(
         // WP10.3.3: slide этой загрузки — dumpcat после перезагрузки
         // с другим slide переведёт адреса к именам текущей базы.
         kaslr_slide: crate::kaslr::report().slide,
+        diag_off: 0,
+        diag_len: 0,
+        diag_flags: 0,
+        cpu_count: 0,
+        task_count: 0,
+        module_count: 0,
+        modsym_off: 0,
+        modsym_len: 0,
     };
     let (m, l) = text(&mut h.msg, &mut h.loc);
     h.msg_len = m;
@@ -576,6 +595,13 @@ fn save(
     h.log_off = off as u32;
     h.log_len = klog_tail(&mut buf[off..off + LOG_BYTES]) as u32;
     off += h.log_len as usize;
+    // 15.5 строка 10: таблица символов загруженных модулей — dumpcat
+    // после перезагрузки символизирует кадры модулей по ней, а не по
+    // памяти, которой уже нет. try_lock внутри: при удержанном замке
+    // слотов секция пуста, дамп всё равно пишется.
+    h.modsym_off = off as u32;
+    h.modsym_len = crate::lkm::dump_symbol_table(&mut buf[off..off + MODSYM_BYTES]) as u32;
+    off += h.modsym_len as usize;
 
     // Оборванная запись не должна выглядеть валидным дампом: заголовок
     // затираем первым, настоящий пишем последним.
@@ -594,6 +620,114 @@ fn save(
         failed: false,
     };
     w.feed(&buf[HEADER_SIZE..off]);
+
+    // Секция диагностики v4 (15.5 строка 11): кадры всех CPU, задачи,
+    // модули. Остальные CPU остановлены и подтвердили кадры до перехода
+    // в терминальное состояние; снимки задач/модулей — только try_lock.
+    h.diag_off = w.file_pos() as u32;
+    // SAFETY: DUMPING гарантирует единственного писателя статики дампа.
+    let diag_cpus = unsafe { &mut *DIAG_CPUS.get() };
+    let mut cpu_n = 0usize;
+    {
+        let mut frames = [crate::smp::CrashFrame {
+            slot: 0, pid: PID_UNKNOWN, method: 0, rip: 0, rsp: 0, rbp: 0, rflags: 0,
+        }; MAX_DIAG_CPUS];
+        let others = crate::smp::crash_frames(&mut frames);
+        if (others as u32) < halted {
+            h.diag_flags |= DIAG_CPUS_INCOMPLETE;
+        }
+        for f in &frames[..others] {
+            let mut rec = CpuRecord {
+                slot: f.slot, pid: f.pid, method: f.method, frames: 1,
+                rip: f.rip, rsp: f.rsp, rbp: f.rbp, rflags: f.rflags,
+                backtrace: [0; CPU_FRAMES],
+            };
+            rec.backtrace[0] = f.rip;
+            // Цепочку RBP идём только по ядерному стеку: прерванный ring-3
+            // кадр честно остаётся одним RIP, чужие страницы не читаем.
+            if f.rbp >= 0xFFFF_8000_0000_0000 {
+                let mut chain = [0u64; CPU_FRAMES - 1];
+                let got = exceptions::collect_backtrace(f.rbp, &mut chain);
+                for ret in &chain[..got] {
+                    if *ret < 0xFFFF_8000_0000_0000 {
+                        break;
+                    }
+                    rec.backtrace[rec.frames as usize] = *ret;
+                    rec.frames += 1;
+                }
+            }
+            diag_cpus[cpu_n] = rec;
+            cpu_n += 1;
+        }
+        // Инициатор — из регистров дампа; слот, а не APIC ID заголовка.
+        let mut me = CpuRecord {
+            slot: crate::arch::percpu::current().cpu_id,
+            pid: h.pid, method: CPU_INITIATOR,
+            frames: (h.frames as usize).min(CPU_FRAMES) as u32,
+            rip: regs[16], rsp: regs[7], rbp: regs[6], rflags: regs[17],
+            backtrace: [0; CPU_FRAMES],
+        };
+        me.backtrace[..me.frames as usize].copy_from_slice(&h.backtrace[..me.frames as usize]);
+        diag_cpus[cpu_n] = me;
+        cpu_n += 1;
+        // По возрастанию слота (читатель требует уникальности и порядка).
+        // sort_unstable: стабильная сортировка аллоцирует, а кучи на пути паники нет.
+        diag_cpus[..cpu_n].sort_unstable_by_key(|c| c.slot);
+    }
+    h.cpu_count = cpu_n as u32;
+    for rec in &diag_cpus[..cpu_n] {
+        let mut bytes = [0u8; CPU_RECORD_BYTES];
+        rec.encode(&mut bytes);
+        w.feed(&bytes);
+    }
+    // SAFETY: см. выше.
+    let diag_tasks = unsafe { &mut *DIAG_TASKS.get() };
+    {
+        let mut raw = [crate::scheduler::CrashTask::default(); MAX_DIAG_TASKS];
+        match crate::scheduler::crash_tasks(&mut raw) {
+            Some((written, total)) => {
+                if total > written {
+                    h.diag_flags |= DIAG_TASKS_TRUNCATED;
+                }
+                h.task_count = written as u32;
+                for (dst, src) in diag_tasks[..written].iter_mut().zip(&raw[..written]) {
+                    *dst = TaskRecord {
+                        pid: src.pid, parent: src.parent, uid: src.uid, gid: src.gid,
+                        state: src.state, home_cpu: src.home_cpu, name: src.name,
+                    };
+                }
+            }
+            None => h.diag_flags |= DIAG_TASKS_UNAVAILABLE,
+        }
+    }
+    for rec in &diag_tasks[..h.task_count as usize] {
+        let mut bytes = [0u8; TASK_RECORD_BYTES];
+        rec.encode(&mut bytes);
+        w.feed(&bytes);
+    }
+    // SAFETY: см. выше.
+    let diag_modules = unsafe { &mut *DIAG_MODULES.get() };
+    {
+        let mut raw = [crate::lkm::CrashModule::default(); MAX_DIAG_MODULES];
+        match crate::lkm::crash_modules(&mut raw) {
+            Some(written) => {
+                h.module_count = written as u32;
+                for (dst, src) in diag_modules[..written].iter_mut().zip(&raw[..written]) {
+                    *dst = ModuleRecord {
+                        name: src.name, base: src.base, start: src.start, end: src.end,
+                        image_hash: src.image_hash, slot: src.slot, pad: 0,
+                    };
+                }
+            }
+            None => h.diag_flags |= DIAG_MODULES_UNAVAILABLE,
+        }
+    }
+    for rec in &diag_modules[..h.module_count as usize] {
+        let mut bytes = [0u8; MODULE_RECORD_BYTES];
+        rec.encode(&mut bytes);
+        w.feed(&bytes);
+    }
+    h.diag_len = (w.file_pos() - u64::from(h.diag_off)) as u32;
 
     // Таблица регионов из снимка init.
     h.regions_off = w.file_pos() as u32;
@@ -739,15 +873,30 @@ const BUF_BATCH: usize = 1024;
 // ─── Чтение (dumpcat) ───────────────────────────────────────────────────────
 
 pub fn describe() -> Result<Option<Vec<String>>, i64> {
+    // Модули читающей сборки: символизация кадров модуля — только при
+    // точном совпадении имени и хэша образа (15.5 строка 11).
+    let current_modules: Vec<CurrentModule> = crate::lkm::list()
+        .into_iter()
+        .map(|m| CurrentModule { name: m.name, image_hash: m.image_hash })
+        .collect();
+    let module_symbol = |rec: &ModuleRecord, offset: u64| {
+        crate::lkm::symbol_at(&rec.name_str(), rec.image_hash, offset)
+    };
     let head = read_range(0, HEADER_SIZE)?;
     let Some(h) = header_of(&head).ok().flatten() else {
         // Нет дампа или заголовок битый: render сам скажет, что не так.
-        return Ok(render(&head, crate::kallsyms::build_id(), crate::kaslr::report().slide, crate::kallsyms::lookup, &EXCEPTION_NAMES));
+        return Ok(render(
+            &head, crate::kallsyms::build_id(), crate::kaslr::report().slide,
+            crate::kallsyms::lookup, &current_modules, module_symbol, &EXCEPTION_NAMES,
+        ));
     };
-    // Секции и регионы нужны рендеру; данные чанков и индекс — нет.
-    let want = if h.version == VERSION { h.mem_data_off as usize } else { h.size as usize };
+    // Секции, диагностика и регионы нужны рендеру; чанки и индекс — нет.
+    let want = if h.version >= 3 { h.mem_data_off as usize } else { h.size as usize };
     let data = read_range(0, want)?;
-    Ok(render(&data, crate::kallsyms::build_id(), crate::kaslr::report().slide, crate::kallsyms::lookup, &EXCEPTION_NAMES))
+    Ok(render(
+        &data, crate::kallsyms::build_id(), crate::kaslr::report().slide,
+        crate::kallsyms::lookup, &current_modules, module_symbol, &EXCEPTION_NAMES,
+    ))
 }
 
 /// `dumpcat mem <phys> [len]`: страницы RAM из дампа по индексу чанков.
@@ -758,7 +907,7 @@ pub fn mem(phys: u64, len: usize) -> Result<Vec<String>, String> {
         Ok(None) => return Err(format!("crash dump: none recorded in {}", DUMP_PATH)),
         Err(reason) => return Err(format!("crash dump: {}", reason)),
     };
-    if h.version != VERSION {
+    if h.version < 3 {
         return Err(String::from("crash dump: no memory image (format v2 or older)"));
     }
     let io = |e: i64| format!("dumpcat: {}", abi::sys::errno::describe(e));

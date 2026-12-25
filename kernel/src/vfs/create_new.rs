@@ -3,7 +3,7 @@
 use abi::sys::errno;
 use fat::{CREATE_NEW_FILE_MAX_BYTES, CREATE_NEW_FILE_MAX_PATH_BYTES, CreateNewFileError};
 
-use super::{errno_of, with_volume};
+use super::{errno_of, mounts, with_volume};
 
 /// Ошибка помощника VFS. Снимок состояния FAT сохраняется отдельно от errno.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,7 +23,8 @@ fn is_component(part: &str) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."
-        && part.len() <= 255
+        // Предел LFN — 255 единиц UTF-16, не байт UTF-8 (15.5 строка 5).
+        && part.encode_utf16().count() <= 255
         && !part.ends_with(['.', ' '])
         && !part.bytes().any(|b| b < 0x20 || matches!(b, b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
 }
@@ -68,7 +69,11 @@ pub(super) fn project_fat_error(cause: CreateNewFileError) -> KernelCreateNewErr
 /// Успех означает логически принятые байты, не барьер и не транзакцию.
 pub(crate) fn create_new_kernel_file(path: &str, data: &[u8]) -> Result<usize, KernelCreateNewError> {
     check_request(path, data).map_err(KernelCreateNewError::Rejected)?;
-    let result = with_volume(|fs| Ok(fs.create_and_write_new_file(path, data)))
-        .map_err(KernelCreateNewError::VolumeUnavailable)?;
+    // Путь под точкой монтирования создаётся на том томе, а не в тени корня.
+    let result = match mounts::route(path) {
+        Some((id, inner)) => mounts::with_mount(id, |fs| Ok(fs.create_and_write_new_file(&inner, data))),
+        None => with_volume(|fs| Ok(fs.create_and_write_new_file(path, data))),
+    }
+    .map_err(KernelCreateNewError::VolumeUnavailable)?;
     result.map_err(project_fat_error)
 }

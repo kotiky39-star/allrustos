@@ -66,6 +66,9 @@ pub struct KernelExport {
 unsafe impl Sync for KernelExport {}
 
 /// Таблица экспортов ядра (ABI модулей: только `extern "C"`).
+/// Набор и порядок обязаны совпадать с `abi::module_abi::KERNEL_EXPORT_NAMES`
+/// (15.5 строка 10, `docs/module-abi.md`): расхождение — ошибка компиляции,
+/// а не молча другой ABI.
 pub static KERNEL_EXPORTS: [KernelExport; 4] = [
     KernelExport { name: "cos_log", addr: export_log as *const () },
     KernelExport { name: "cos_log_u64", addr: export_log_u64 as *const () },
@@ -73,6 +76,22 @@ pub static KERNEL_EXPORTS: [KernelExport; 4] = [
     // WP9.3.2: стенд live patch — спящий внутри замены (реестр §7.6).
     KernelExport { name: "cos_lp_sleeper_wait", addr: crate::livepatch::cos_lp_sleeper_wait as *const () },
 ];
+
+const _: () = {
+    assert!(KERNEL_EXPORTS.len() == abi::module_abi::KERNEL_EXPORT_NAMES.len());
+    let mut i = 0;
+    while i < KERNEL_EXPORTS.len() {
+        assert!(KERNEL_EXPORTS[i].name.as_bytes().len() == abi::module_abi::KERNEL_EXPORT_NAMES[i].len());
+        let mut j = 0;
+        while j < KERNEL_EXPORTS[i].name.len() {
+            assert!(
+                KERNEL_EXPORTS[i].name.as_bytes()[j] == abi::module_abi::KERNEL_EXPORT_NAMES[i].as_bytes()[j]
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 /// Строка из памяти модуля (модуль — доверенный код ядра; длина ограничена).
 fn module_str<'a>(ptr: *const u8, len: usize) -> &'a str {
@@ -127,6 +146,10 @@ impl LinkTarget for KernelSpace {
         paging::translate_in(paging::kernel_pml4(), virt).map(|(phys, _)| phys)
     }
 
+    fn flags_at(&self, virt: u64) -> Option<u64> {
+        paging::translate_in(paging::kernel_pml4(), virt).map(|(_, f)| f)
+    }
+
     fn map_new(&mut self, virt: u64, flags: u64) -> Result<(), i64> {
         let phys = frame::alloc_zeroed().ok_or(errno::ENOMEM)?;
         if paging::kernel_map(virt, phys, flags).is_err() {
@@ -153,6 +176,9 @@ impl LinkTarget for KernelSpace {
 struct Module {
     name: String,
     so: LoadedSo,
+    /// 15.5 строка 11: FNV-1a64 файла образа при загрузке — точная
+    /// идентичность для секции диагностики дампа и символизации.
+    image_hash: u64,
     /// Фреймов во владении: страницы образа + таблица PT слота.
     frames: u64,
     /// Ядерных символов разрешено при компоновке.
@@ -166,6 +192,19 @@ struct Module {
     /// Активные вызовы из ядра (`modcall`), live-патчи и живые зависимые
     /// модули (WP9.5): пока > 0, выгрузка запрещена (EBUSY).
     users: u32,
+    /// 15.5 строка 10: снимок экспортов `.dynsym` (имя, адрес, размер)
+    /// для символизации адресов модуля в панике/дампе; сортировка по адресу.
+    symbols: Vec<(String, u64, u64)>,
+}
+
+/// Снимок образа для символизации, пока модуль ещё не Live (идёт
+/// `cos_module_init`) или уже не Live (идёт `cos_module_exit`): паника
+/// внутри init/exit обязана символизироваться так же, как в обычном коде.
+struct ImageSymbols {
+    name: String,
+    start: u64,
+    end: u64,
+    symbols: Vec<(String, u64, u64)>,
 }
 
 /// Heap-модуль WP9.4 (его закрепление запрещено контрактом).
@@ -181,29 +220,22 @@ fn is_heap(_m: &Module) -> bool {
 
 enum Slot {
     Free,
-    /// Идёт загрузка или выгрузка (слот занят, модуль не виден).
-    Busy {
-        #[cfg(feature = "wp94-module-heap")]
-        name: String,
-    },
+    /// Идёт загрузка или выгрузка (слот занят, модуль не виден для
+    /// insmod/rmmod/modcall, но снимок символов уже/ещё доступен
+    /// символизации паники).
+    Busy { name: String, image: Option<ImageSymbols> },
     Live(Module),
 }
 
 fn busy(name: &str) -> Slot {
-    #[cfg(not(feature = "wp94-module-heap"))]
-    let _ = name;
-    Slot::Busy {
-        #[cfg(feature = "wp94-module-heap")]
-        name: String::from(name),
-    }
+    Slot::Busy { name: String::from(name), image: None }
 }
 
 fn reserved_name(slot: &Slot, name: &str) -> bool {
     match slot {
         Slot::Live(m) => m.name == name,
-        #[cfg(feature = "wp94-module-heap")]
-        Slot::Busy { name: reserved } => reserved == name,
-        _ => false,
+        Slot::Busy { name: reserved, .. } => reserved == name,
+        Slot::Free => false,
     }
 }
 
@@ -254,8 +286,14 @@ pub struct ModInfo {
     pub relro_pages: u64,
     pub imports: u32,
     pub users: u32,
+    /// FNV-1a64 файла образа (идентичность для дампа, 15.5 строка 11).
+    pub image_hash: u64,
     /// WP9.5: имена зависимостей модуля (DT_NEEDED без `.ko`).
     pub deps: Vec<String>,
+    /// 15.5 строка 10: экспортов в снимке символизации.
+    pub symbols: usize,
+    /// Номер события загрузки в журнале модулей (0 для lsmod-снимка).
+    pub journal_seq: u64,
     #[cfg(feature = "wp94-module-heap")]
     pub heap_bytes: Option<usize>,
 }
@@ -272,7 +310,10 @@ impl ModInfo {
             relro_pages: m.so.relro_pages,
             imports: m.imports,
             users: m.users,
+            image_hash: m.image_hash,
             deps: m.deps.clone(),
+            symbols: m.symbols.len(),
+            journal_seq: 0,
             #[cfg(feature = "wp94-module-heap")]
             heap_bytes: None,
         }
@@ -288,6 +329,10 @@ pub struct UnloadInfo {
     pub reclaimed_heap_bytes: Option<usize>,
     /// В слоте не осталось ни отображений, ни таблицы PT.
     pub slot_clear: bool,
+    /// WP9.5: зависимости, чьё закрепление снято этой выгрузкой.
+    pub released_deps: Vec<String>,
+    /// Номер события выгрузки в журнале модулей.
+    pub journal_seq: u64,
 }
 
 /// Готовит область модулей: PD создаётся один раз и общая для всех слотов.
@@ -300,6 +345,156 @@ pub fn init() -> Result<(u64, usize, usize), &'static str> {
 /// Фреймов во владении модулей сейчас.
 pub fn frames_in_use() -> u64 {
     MODULE_FRAMES.load(Ordering::Relaxed)
+}
+
+/// 15.5 строка 10: монотонный номер события журнала модулей. Журнал —
+/// строки консоли `lkm journal #N: load|unload <имя> deps=[...]`:
+/// порядок загрузки/выгрузки зависимых модулей читается из журнала
+/// напрямую (базовый загружается раньше зависимого и выгружается позже),
+/// а не восстанавливается по косвенным строкам оболочки.
+static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn journal(action: &str, name: &str, deps: &[String]) -> u64 {
+    let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::println!("lkm journal #{}: {} {} deps=[{}]", seq, action, name, deps.join(","));
+    seq
+}
+
+/// Результат символизации адреса модуля: фиксированный буфер без
+/// аллокаций — путь паники не вправе зависеть от кучи.
+pub struct Symbolized {
+    buf: [u8; 192],
+    len: usize,
+}
+
+impl Symbolized {
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("<bad symbol>")
+    }
+}
+
+struct FixedWriter<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl core::fmt::Write for FixedWriter<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let n = s.len().min(self.buf.len() - self.len);
+        self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+fn format_symbolized(name: &str, start: u64, symbols: &[(String, u64, u64)], probe: u64, addr: u64) -> Symbolized {
+    use core::fmt::Write as _;
+    let mut out = Symbolized { buf: [0; 192], len: 0 };
+    let mut w = FixedWriter { buf: &mut out.buf, len: 0 };
+    // Ближайший предшествующий экспорт; локальные функции в .dynsym не
+    // попадают и покажутся смещением от него (честная граница снимка).
+    match symbols.iter().rev().find(|(_, sym_addr, _)| *sym_addr <= probe) {
+        Some((sym, sym_addr, _)) => {
+            let _ = write!(w, "{}:{}+{:#x}", name, sym, addr - sym_addr);
+        }
+        None => {
+            let _ = write!(w, "{}+{:#x}", name, addr - start);
+        }
+    }
+    out.len = w.len;
+    out
+}
+
+/// 15.5 строка 10: символизация адреса внутри образа загруженного (или
+/// загружающегося/выгружающегося) модуля: `<модуль>:<экспорт>+<смещение>`.
+/// `try_lock`: паника могла случиться при удержанном замке слотов —
+/// тогда честно `None` (адрес напечатается сырым), а не дедлок в панике.
+pub fn symbolize(addr: u64) -> Option<Symbolized> {
+    symbolize_frame(addr, false)
+}
+
+/// Как [`symbolize`], но для кадра бэктрейса: ближайший экспорт ищется
+/// по `addr - 1` для адреса возврата (после `call` в конце функции он
+/// может указывать уже на следующую), а смещение печатается от
+/// настоящего `addr` — та же конвенция, что у kallsyms в print_frame.
+pub fn symbolize_frame(addr: u64, is_return: bool) -> Option<Symbolized> {
+    let probe = if is_return { addr.wrapping_sub(1) } else { addr };
+    let slots = SLOTS.try_lock()?;
+    for slot in slots.iter() {
+        let (name, start, end, symbols) = match slot {
+            Slot::Live(m) => (&m.name, m.so.start, m.so.end, &m.symbols),
+            Slot::Busy { image: Some(img), .. } => (&img.name, img.start, img.end, &img.symbols),
+            _ => continue,
+        };
+        if probe >= start && probe < end {
+            return Some(format_symbolized(name, start, symbols, probe, addr));
+        }
+    }
+    None
+}
+
+/// Адрес экспорта загруженного модуля (для `modsym`; без закрепления —
+/// только показ, модуль вправе выгрузиться сразу после).
+pub fn symbol_addr(name: &str, symbol: &str) -> Result<u64, LkmError> {
+    let slots = SLOTS.lock();
+    let m = slots
+        .iter()
+        .find_map(|s| match s {
+            Slot::Live(m) if m.name == name => Some(m),
+            _ => None,
+        })
+        .ok_or_else(|| LkmError::with_detail(errno::ENOENT, format!("module '{}' is not loaded", name)))?;
+    ld::find_symbol(&KernelSpace, &m.so, symbol.as_bytes())
+        .ok_or_else(|| LkmError::with_detail(errno::ESRCH, format!("no symbol '{}' in {}", symbol, name)))
+}
+
+/// 15.5 строка 10: таблица символов модулей для секции дампа краша.
+/// Формат — текст, по строке на запись, только целые строки:
+/// `M <имя> <start:x> <end:x>` и `S <адрес:x> <размер:x> <модуль>:<символ>`.
+/// Имена вне `[A-Za-z0-9_.:-]` заменяются на `_` (имя файла модуля могло
+/// содержать пробел; для диагностики это приемлемо и оговорено).
+/// `try_lock`, как в [`symbolize`]: при удержанном замке секция пуста.
+pub fn dump_symbol_table(out: &mut [u8]) -> usize {
+    use core::fmt::Write as _;
+    let Some(slots) = SLOTS.try_lock() else { return 0 };
+    let mut written = 0usize;
+    let mut line = [0u8; 256];
+    for slot in slots.iter() {
+        let (name, start, end, symbols) = match slot {
+            Slot::Live(m) => (&m.name, m.so.start, m.so.end, &m.symbols),
+            Slot::Busy { image: Some(img), .. } => (&img.name, img.start, img.end, &img.symbols),
+            _ => continue,
+        };
+        let clean = |s: &str| {
+            let mut buf = [0u8; 128];
+            let n = s.len().min(buf.len());
+            for (i, b) in s.as_bytes()[..n].iter().enumerate() {
+                buf[i] = if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') { *b } else { b'_' };
+            }
+            (buf, n)
+        };
+        let (name_buf, name_len) = clean(name);
+        let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("module");
+        let mut emit = |written: &mut usize, text: &[u8]| {
+            if *written + text.len() <= out.len() {
+                out[*written..*written + text.len()].copy_from_slice(text);
+                *written += text.len();
+            }
+        };
+        let mut w = FixedWriter { buf: &mut line, len: 0 };
+        let _ = write!(w, "M {} {:x} {:x}\n", name, start, end);
+        let n = w.len;
+        emit(&mut written, &line[..n]);
+        for (sym, addr, size) in symbols {
+            let (sym_buf, sym_len) = clean(sym);
+            let sym = core::str::from_utf8(&sym_buf[..sym_len]).unwrap_or("sym");
+            let mut w = FixedWriter { buf: &mut line, len: 0 };
+            let _ = write!(w, "S {:x} {:x} {}:{}\n", addr, size, name, sym);
+            let n = w.len;
+            emit(&mut written, &line[..n]);
+        }
+    }
+    written
 }
 
 /// Имя модуля: последний компонент пути без расширения `.ko`.
@@ -436,7 +631,9 @@ pub fn load(cwd: &str, path: &str) -> Result<ModInfo, LkmError> {
             let info = ModInfo::of(&module, slot);
             #[cfg(feature = "wp94-module-heap")]
             let info = with_heap_usage(info, module.owned);
+            let mut info = info;
             SLOTS.lock()[slot] = Slot::Live(module);
+            info.journal_seq = journal("load", &info.name, &info.deps);
             Ok(info)
         }
         Err(e) => {
@@ -458,6 +655,17 @@ pub fn load(cwd: &str, path: &str) -> Result<ModInfo, LkmError> {
 /// Компоновка в слот и вызов `cos_module_init`; при ошибке слот очищается.
 /// `deps`/`dep_images` — уже проверенные и закреплённые зависимости (WP9.5);
 /// при ошибке закрепления снимает вызывающий [`load`].
+/// FNV-1a64 образа модуля: идентичность для дампа (не криптография —
+/// та же роль, что у build-id ядра: отличить другую сборку).
+pub fn image_hash(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in data {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn link_and_init(
     data: &[u8],
     slot: usize,
@@ -554,10 +762,28 @@ fn link_and_init(
     };
     // WP9.5: DT_NEEDED скомпонованного образа обязан совпасть с тем, что
     // проверяли и закрепляли до линковки (тот же файл, но не доверяем молча).
+    // 15.5 строка 7: IFUNC/IRELATIVE в модуле ядра не поддерживается:
+    // резолвер вызывал бы ring 3, которого у модуля нет, а ядро чужой код
+    // при загрузке не исполняет. Честный отказ вместо незаполненных слотов.
+    if !so.irelatives.is_empty() {
+        return fail(errno::ENOEXEC, String::from("IFUNC/IRELATIVE not supported in kernel modules"));
+    }
     if so.needed.len() != deps.len()
         || so.needed.iter().zip(&deps).any(|(soname, dep)| soname.strip_suffix(".ko") != Some(dep.as_str()))
     {
         return fail(errno::ENOEXEC, String::from("DT_NEEDED mismatch after linking"));
+    }
+    // 15.5 строка 10: снимок экспортов для символизации — до init, и в
+    // Busy-слот тоже: паника внутри cos_module_init/heap-init обязана
+    // показать имя модуля, а не сырой адрес области модулей.
+    let symbols = ld::defined_symbols(&KernelSpace, &so);
+    if let Slot::Busy { image, .. } = &mut SLOTS.lock()[slot] {
+        *image = Some(ImageSymbols {
+            name: name.clone(),
+            start: so.start,
+            end: so.end,
+            symbols: symbols.clone(),
+        });
     }
     // WP9.5/WP9.4: heap-модуль не может быть зависимым — его жизненный цикл
     // (поколение владельца, reclaim при rmmod) не рассчитан на закрепление
@@ -585,7 +811,8 @@ fn link_and_init(
             };
             let frames = so.pages + 1;
             return Ok(Module {
-                name, so, frames, imports: imports.get(), exit: None, users: 0, owned: Some(owned), deps,
+                name, so, image_hash: image_hash(data), frames, imports: imports.get(),
+                exit: None, users: 0, owned: Some(owned), deps, symbols,
             });
         }
         Ok(None) => {}
@@ -604,7 +831,7 @@ fn link_and_init(
     }
     let frames = so.pages + 1;
     Ok(Module {
-        name, so, frames, imports: imports.get(), exit, users: 0, deps,
+        name, so, image_hash: image_hash(data), frames, imports: imports.get(), exit, users: 0, deps, symbols,
         #[cfg(feature = "wp94-module-heap")]
         owned: None,
     })
@@ -628,7 +855,18 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
                 format!("{} user(s): active calls, live patches or dependent modules", m.users),
             ));
         }
-        match core::mem::replace(&mut slots[i], busy(name)) {
+        // Снимок символов остаётся в Busy-слоте на время exit: паника
+        // внутри cos_module_exit символизируется именем модуля.
+        let image = match &slots[i] {
+            Slot::Live(m) => Some(ImageSymbols {
+                name: m.name.clone(),
+                start: m.so.start,
+                end: m.so.end,
+                symbols: m.symbols.clone(),
+            }),
+            _ => None,
+        };
+        match core::mem::replace(&mut slots[i], Slot::Busy { name: String::from(name), image }) {
             Slot::Live(m) => (i, m),
             _ => unreachable!("slot state checked under the lock"),
         }
@@ -668,8 +906,11 @@ pub fn unload(name: &str) -> Result<UnloadInfo, LkmError> {
     // Heap-модуль зависимостей не имеет (отказ при insmod), его путь выше
     // при ошибке exit возвращает модуль в Live и сюда не доходит.
     unpin_deps(&module.deps);
+    let journal_seq = journal("unload", &module.name, &module.deps);
     Ok(UnloadInfo {
         pages, tables, leaked: module.frames.saturating_sub(pages + tables), slot_clear,
+        released_deps: module.deps.clone(),
+        journal_seq,
         #[cfg(feature = "wp94-module-heap")]
         reclaimed_heap_bytes,
     })
@@ -855,4 +1096,53 @@ pub fn list() -> Vec<ModInfo> {
             _ => None,
         })
         .collect()
+}
+
+/// Модуль в снимке секции диагностики дампа (15.5 строка 11).
+#[derive(Clone, Copy, Default)]
+pub struct CrashModule {
+    pub name: [u8; 32],
+    pub base: u64,
+    pub start: u64,
+    pub end: u64,
+    pub image_hash: u64,
+    pub slot: u32,
+}
+
+/// Снимок модулей для дампа после остановки остальных CPU: только
+/// try_lock, без кучи. `None` — замок держал остановленный CPU, дамп
+/// честно отметит недоступность вместо рваных данных.
+pub fn crash_modules(out: &mut [CrashModule]) -> Option<usize> {
+    let slots = SLOTS.try_lock()?;
+    let mut n = 0;
+    for (slot, s) in slots.iter().enumerate() {
+        if let Slot::Live(m) = s {
+            if n >= out.len() {
+                break;
+            }
+            let mut name = [0u8; 32];
+            let take = m.name.len().min(31);
+            name[..take].copy_from_slice(&m.name.as_bytes()[..take]);
+            out[n] = CrashModule {
+                name, base: m.so.base, start: m.so.start, end: m.so.end,
+                image_hash: m.image_hash, slot: slot as u32,
+            };
+            n += 1;
+        }
+    }
+    Some(n)
+}
+
+/// Символ загруженного модуля по смещению от базы — только при точном
+/// совпадении имени И хэша образа с записью дампа (15.5 строка 11):
+/// другая сборка того же модуля имён не даёт.
+pub fn symbol_at(name: &str, image_hash: u64, offset: u64) -> Option<String> {
+    let slots = SLOTS.lock();
+    let m = slots.iter().find_map(|s| match s {
+        Slot::Live(m) if m.name == name && m.image_hash == image_hash => Some(m),
+        _ => None,
+    })?;
+    let addr = m.so.base.wrapping_add(offset);
+    let (sym, off) = ld::reverse_symbol(&KernelSpace, &m.so, addr)?;
+    Some(format!("{}!{}+{:#x}", name, sym, off))
 }

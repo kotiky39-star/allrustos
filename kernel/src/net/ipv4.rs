@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 // его же фаззерят хост-тесты (`make fuzz`), а не отдельная копия в ядре.
 use abi::net::{PROTO_ICMP, PROTO_TCP, PROTO_UDP, ipv4_checksum, parse_ipv4};
 
-use super::{Ipv4, Mac, icmp, tcp, udp};
+use super::{IpAddr, Ipv4, Mac, icmp, tcp, udp};
 
 static IP_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -56,13 +56,13 @@ pub fn handle(packet: &[u8], src_mac: Mac) {
         && payload.len() >= 4
         && u16::from_be_bytes([payload[2], payload[3]]) == super::dhcp::CLIENT_PORT;
     let ours = super::ip();
-    if dst != ours && dst != [255; 4] && dst != [0; 4] && !dhcp {
+    if dst != ours && dst[0] != 127 && dst != [255; 4] && dst != [0; 4] && !dhcp {
         return;
     }
     match pkt.proto {
         PROTO_ICMP => icmp::handle(src, src_mac, payload),
         PROTO_UDP => udp::handle(src, payload),
-        PROTO_TCP => tcp::handle(src, payload),
+        PROTO_TCP => tcp::handle(IpAddr::V4(src), IpAddr::V4(dst), payload),
         _ => {}
     }
 }

@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use abi::elf::{ElfFile, PF_W, PF_X};
-use abi::sys::{EXIT_FAULT, EXIT_INTERRUPTED, EXIT_KILLED, USER_MIN_ADDR, errno};
+use abi::sys::{EXIT_FAULT, EXIT_KILLED, USER_MIN_ADDR, errno};
 
 use crate::arch::exceptions::{EXCEPTION_NAMES, describe_page_fault};
 use crate::arch::idt::TrapFrame;
@@ -42,6 +42,10 @@ pub fn shell_pid() -> Pid {
 }
 /// Размер пользовательского стека в страницах (64 КиБ).
 const USER_STACK_PAGES: u64 = 16;
+/// 15.5/2: резерв роста главного стека (8 МиБ): VMA [top-8MiB, top),
+/// верхние USER_STACK_PAGES отображены при exec, остальные страницы
+/// выделяются demand-фолтом рядом с RSP. Ниже резерва — защитная дыра.
+const USER_STACK_MAX_PAGES: u64 = 2048;
 /// Предел суммарной длины аргументов.
 const MAX_ARGS_BYTES: usize = 4096;
 
@@ -109,7 +113,15 @@ pub fn load_image(data: &[u8], path: &str, space: &mut AddressSpace) -> Result<L
             });
         }
     };
-    let stack_bottom = abi::aslr::STACK_TOP_MIN - (USER_STACK_PAGES + 1) * PAGE_SIZE;
+    // 15.5 строка 7: динамический ET_EXEC (PT_DYNAMIC/PT_INTERP) не
+    // поддерживается: релокации и зависимости компонует только путь PIE
+    // (ET_DYN). Честный ENOEXEC вместо запуска с незаполненным GOT.
+    if elf.dynamic_segment().is_some()
+        || elf.program_headers().any(|ph| ph.p_type == abi::elf::PT_INTERP)
+    {
+        return Err(errno::ENOEXEC);
+    }
+    let stack_bottom = abi::aslr::STACK_TOP_MIN - (USER_STACK_MAX_PAGES + 1) * PAGE_SIZE;
     let mut loaded = false;
     for ph in elf.load_segments() {
         if ph.p_memsz == 0 {
@@ -121,6 +133,11 @@ pub fn load_image(data: &[u8], path: &str, space: &mut AddressSpace) -> Result<L
         }
         let writable = ph.p_flags & PF_W != 0;
         let executable = ph.p_flags & PF_X != 0;
+        // 15.5 строка 18 (W^X): сегмент одновременно записываемый и
+        // исполняемый не загружается.
+        if writable && executable {
+            return Err(errno::ENOEXEC);
+        }
         let mut page_flags = flags::PRESENT | flags::USER;
         if writable {
             page_flags |= flags::WRITABLE;
@@ -130,7 +147,14 @@ pub fn load_image(data: &[u8], path: &str, space: &mut AddressSpace) -> Result<L
         }
         let mut page = align_down(ph.p_vaddr, PAGE_SIZE);
         while page < align_up(end, PAGE_SIZE) {
-            if space.translate(page).is_some() {
+            if let Some((_, existing)) = space.translate(page) {
+                // 15.5 строка 18 (W^X): общая страница двух сегментов не
+                // должна стать записываемой и исполняемой одновременно.
+                if (writable && existing & flags::NO_EXECUTE == 0)
+                    || (executable && existing & flags::WRITABLE != 0)
+                {
+                    return Err(errno::ENOEXEC);
+                }
                 // Страница общая с предыдущим сегментом: объединяем права.
                 let set = if writable { flags::WRITABLE } else { 0 };
                 let clear = if executable { flags::NO_EXECUTE } else { 0 };
@@ -216,8 +240,8 @@ fn collect_pie_dep(
 }
 
 /// Отображает стек и раскладывает argv по соглашению SysV.
-/// Возвращает (RSP, argc, адрес argv).
-fn setup_stack(space: &mut AddressSpace, args: &[String]) -> Result<(u64, u64, u64), i64> {
+/// Возвращает (RSP, argc, адрес argv, VMA резерва роста стека, guard-VMA).
+fn setup_stack(space: &mut AddressSpace, args: &[String]) -> Result<(u64, u64, u64, crate::vma::Vma, crate::vma::Vma), i64> {
     let total: usize = args.iter().map(|a| a.len() + 1).sum();
     if total > MAX_ARGS_BYTES {
         return Err(errno::EINVAL);
@@ -248,7 +272,26 @@ fn setup_stack(space: &mut AddressSpace, args: &[String]) -> Result<(u64, u64, u
     // Фиктивный адрес возврата: на входе в _start RSP ≡ 8 (mod 16), как после call.
     sp -= 8;
     write_to_space(space, sp, &0u64.to_le_bytes())?;
-    Ok((sp, args.len() as u64, argv))
+    // 15.5/2: резерв роста — lazy VMA; find_free/mmap его не выдадут,
+    // fork унаследует описание, страницы ниже отображённых demand-ятся
+    // только при фолте рядом с RSP.
+    let stack_vma = crate::vma::Vma {
+        start: stack_top - USER_STACK_MAX_PAGES * PAGE_SIZE,
+        end: stack_top,
+        prot: abi::sys::mman::PROT_READ | abi::sys::mman::PROT_WRITE,
+        lazy: true,
+        stack: true,
+        ..Default::default()
+    };
+    // 15.5 строка 18: guard-страница сразу под резервом стека.
+    let guard_vma = crate::vma::Vma {
+        start: stack_vma.start - PAGE_SIZE,
+        end: stack_vma.start,
+        prot: 0,
+        guard: true,
+        ..Default::default()
+    };
+    Ok((sp, args.len() as u64, argv, stack_vma, guard_vma))
 }
 
 /// Кадр для входа в ring 3.
@@ -287,10 +330,12 @@ struct PreparedImage {
 fn prepare_image(path: &str, args: &[String]) -> Result<PreparedImage, i64> {
     let data = vfs::read_all("/", path)?;
     let mut space = AddressSpace::new_user().map_err(map_err)?;
-    let image = load_image(&data, path, &mut space)?;
-    let (rsp, argc, argv) = setup_stack(&mut space, args)?;
+    let mut image = load_image(&data, path, Arc::get_mut(&mut space).expect("fresh space is unique"))?;
+    let (rsp, argc, argv, stack_vma, guard_vma) = setup_stack(Arc::get_mut(&mut space).expect("fresh space is unique"), args)?;
+    image.vmas.insert(stack_vma);
+    image.vmas.insert(guard_vma);
     Ok(PreparedImage {
-        space: Arc::new(space),
+        space,
         frame: user_frame(image.entry, rsp, argc, argv),
         libs: image.libs,
         vmas: image.vmas,
@@ -303,10 +348,17 @@ fn prepare_image(path: &str, args: &[String]) -> Result<PreparedImage, i64> {
 /// Загружает ELF `path` (абсолютный путь) и создаёт процесс в ring 3.
 /// `args[0]` — имя программы.
 pub fn spawn(path: &str, args: &[String], cwd: &str) -> Result<Pid, i64> {
-    spawn_with_files(path, args, cwd, FileTable::new_std(), false)
+    spawn_with_files(path, args, cwd, FileTable::new_std(), false, None)
 }
 
 fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Result<UserTaskSpec, i64> {
+    prepare_task_pgid(path, args, cwd, files, None)
+}
+
+/// 15.5 строка 6: `pgid` — группа процессов задания shell (см.
+/// `scheduler::UserTaskSpec::pgid`); `None` — наследовать группу родителя.
+fn prepare_task_pgid(path: &str, args: &[String], cwd: &str, files: FileTable,
+    pgid: Option<Pid>) -> Result<UserTaskSpec, i64> {
     let image = prepare_image(path, args)?;
     let (uid, gid) = scheduler::with_current(|t| (t.uid, t.gid));
     Ok(UserTaskSpec {
@@ -314,6 +366,7 @@ fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Res
         parent: scheduler::current_pid(),
         uid,
         gid,
+        pgid,
         space: image.space,
         frame: image.frame,
         files,
@@ -322,14 +375,26 @@ fn prepare_task(path: &str, args: &[String], cwd: &str, files: FileTable) -> Res
         fs_base: image.fs_base,
         tls_state: image.tls_state,
         tls_block: image.tls_block,
+        clone_stack: None,
+        mem_limit: scheduler::DEFAULT_MEM_LIMIT_PAGES,
+        // Наследование — от user-задачи; shell/службы ядра закреплены за
+        // BSP по своим причинам, их дети получают все онлайн CPU.
+        affinity: scheduler::with_current(|t| {
+            if t.kind == scheduler::TaskKind::User {
+                t.affinity
+            } else {
+                scheduler::online_mask()
+            }
+        }),
         vmas: image.vmas,
         libs: image.libs,
     })
 }
 
 /// Shell pipeline: installs the actual pipe descriptors before the task can run.
-pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool) -> Result<Pid, i64> {
-    scheduler::spawn_user_with_foreground(prepare_task(path, args, cwd, files)?, foreground)
+pub fn spawn_with_files(path: &str, args: &[String], cwd: &str, files: FileTable, foreground: bool,
+    pgid: Option<Pid>) -> Result<Pid, i64> {
+    scheduler::spawn_user_with_foreground(prepare_task_pgid(path, args, cwd, files, pgid)?, foreground)
 }
 
 /// Boot installs a real shell first, so even an init failure leaves a
@@ -382,10 +447,114 @@ pub(crate) fn launch_desktop(source: GuiSource, path: &str, args: &[String], cwd
 /// получает свежий блок из шаблонов модулей (значения родителя не копируются,
 /// как у нового потока POSIX) и тот же разделяемый [`crate::ld::TlsState`];
 /// ручная база `set_tls` наследуется как раньше, без блока ядра.
+
+/// 15.5 строка 4: окно стеков потоков clone — [8 ГиБ, 16 ГиБ), выше окна
+/// mmap без подсказки (4–5 ГиБ, abi::aslr) и далеко ниже стека главного
+/// потока. Явный MAP_FIXED пользователя в это окно — его ответственность.
+const THREAD_STACK_WINDOW: (u64, u64) = (0x2_0000_0000, 0x4_0000_0000);
+/// Предел копируемого стека clone (главный стек — 64 КиБ).
+const CLONE_STACK_MAX: u64 = 1024 * 1024;
+
+/// Выделяет потоку clone собственный стек: копия непрерывного отображённого
+/// диапазона вокруг RSP родителя (кадры, адреса возврата, argv) в окне
+/// стеков с неотображённой guard-страницей снизу. Раньше ребёнок получал
+/// тот же RSP, и потоки затирали кадры друг друга при любом глубоком вызове
+/// (в т.ч. выделении памяти). Указатели на локальные переменные родителя
+/// по-прежнему указывают в его стек (пространство общее) — это семантика
+/// разделяемой памяти, а не копия процесса как fork.
+/// Возвращает (base, end, child_rsp); освобождение — `free_clone_stack`.
+fn alloc_clone_stack(space: &AddressSpace, rsp: u64) -> Result<(u64, u64, u64), i64> {
+    let writable_user = |page: u64| {
+        space.translate(page).is_some_and(|(_, f)| {
+            f & flags::USER != 0 && f & flags::WRITABLE != 0
+        })
+    };
+    if !writable_user(align_down(rsp, PAGE_SIZE)) {
+        return Err(errno::EINVAL);
+    }
+    let mut lo = align_down(rsp, PAGE_SIZE);
+    while lo > PAGE_SIZE && rsp - lo < CLONE_STACK_MAX && writable_user(lo - PAGE_SIZE) {
+        lo -= PAGE_SIZE;
+    }
+    let mut hi = align_up(rsp + 1, PAGE_SIZE);
+    while hi - lo < CLONE_STACK_MAX && writable_user(hi) {
+        hi += PAGE_SIZE;
+    }
+    if hi - lo > CLONE_STACK_MAX {
+        return Err(errno::EINVAL);
+    }
+    let size = hi - lo;
+    if !scheduler::memory_allow((size / PAGE_SIZE) as usize) {
+        return Err(errno::ENOMEM);
+    }
+    let stack_flags = flags::PRESENT | flags::WRITABLE | flags::USER | paging::nx();
+    let mut candidate = THREAD_STACK_WINDOW.0;
+    while candidate + PAGE_SIZE + size <= THREAD_STACK_WINDOW.1 {
+        let base = candidate + PAGE_SIZE;
+        if (0..size / PAGE_SIZE).any(|i| space.translate(base + i * PAGE_SIZE).is_some()) {
+            candidate += PAGE_SIZE;
+            continue;
+        }
+        let mut mapped = 0u64;
+        let mut conflict = false;
+        while mapped < size {
+            match space.alloc_and_map_shared(base + mapped, stack_flags) {
+                Ok(_) => mapped += PAGE_SIZE,
+                Err(MapError::AlreadyMapped) => { conflict = true; break; }
+                Err(e) => {
+                    free_clone_stack(space, (base, base + mapped));
+                    return Err(map_err(e));
+                }
+            }
+        }
+        if conflict {
+            // Параллельный clone занял диапазон: снимаем только свои страницы.
+            free_clone_stack(space, (base, base + mapped));
+            candidate += PAGE_SIZE;
+            continue;
+        }
+        // Копия содержимого стека родителя через HHDM, постранично.
+        for i in 0..size / PAGE_SIZE {
+            let (Some((src, _)), Some((dst, _))) = (
+                space.translate(lo + i * PAGE_SIZE),
+                space.translate(base + i * PAGE_SIZE),
+            ) else {
+                free_clone_stack(space, (base, base + size));
+                return Err(errno::EFAULT);
+            };
+            // SAFETY: обе страницы отображены в общем пространстве процесса;
+            // HHDM покрывает всю RAM, копируется ровно одна страница.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    phys_to_virt(src) as *const u8,
+                    phys_to_virt(dst) as *mut u8,
+                    PAGE_SIZE as usize,
+                );
+            }
+        }
+        return Ok((base, base + size, base + (rsp - lo)));
+    }
+    Err(errno::ENOMEM)
+}
+
+/// Снимает стек потока clone (страницы возвращаются ядру).
+fn free_clone_stack(space: &AddressSpace, stack: (u64, u64)) {
+    let mut page = stack.0;
+    while page < stack.1 {
+        space.unmap_shared(page);
+        page += PAGE_SIZE;
+    }
+}
+
 pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
     #[cfg(feature = "wp116-statusd-restart")]
     if scheduler::statusd_restricted() { return Err(errno::EPERM); }
-    let (files, cwd, env, name, vmas, libs, space, tls_state, tls_block, uid, gid) =
+    // 15.5 строка 3: снимок VMA и создание потока — под mm-мьютексом, чтобы
+    // копия списка не разошлась с таблицами при параллельном mmap соседа.
+    let space = scheduler::with_current(|t| t.space.clone()).ok_or(errno::EINVAL)?;
+    let _mm = space.mm.lock();
+    space.mark_shared();
+    let (files, cwd, env, name, vmas, libs, tls_state, tls_block, uid, gid, mem_limit, affinity) =
         scheduler::with_current(|t| {
             (
                 t.files.clone(),
@@ -394,32 +563,43 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
                 t.name.clone(),
                 t.vmas.clone(),
                 t.libs.clone(),
-                t.space.as_ref().cloned(),
                 t.tls_state.clone(),
                 t.tls_block,
                 t.uid,
                 t.gid,
+                t.mem_limit,
+                t.affinity,
             )
         });
-    let space = space.ok_or(errno::EINVAL)?;
+    // 15.5 строка 4: собственный стек потока — копия стека родителя
+    // (под mm-замком строки 3: mmap соседа не займёт окно стеков).
+    let (stack_base, stack_end, child_rsp) = alloc_clone_stack(&space, frame.rsp)?;
     let parent_fs = cpu::read_fs_base();
     // WP11.1.3: свежий блок потока из шаблонов; ошибка выделения — clone
     // не создаётся, родитель не тронут.
     let (child_block, child_fs) = match tls_block {
         Some(block) if parent_fs == block.tp => {
             let mut tls = tls_state.lock();
-            let child = crate::ld::install_tls_block(&space, &mut tls, None, 0)?;
+            let child = match crate::ld::install_tls_block(&space, &mut tls, None, 0) {
+                Ok(child) => child,
+                Err(e) => {
+                    free_clone_stack(&space, (stack_base, stack_end));
+                    return Err(e);
+                }
+            };
             (child, child.map(|b| b.tp).unwrap_or(parent_fs))
         }
         _ => (None, parent_fs),
     };
     let mut child_frame = *frame;
     child_frame.rax = 0;
+    child_frame.rsp = child_rsp;
     let child = match scheduler::spawn_user(UserTaskSpec {
         name,
         parent: scheduler::current_pid(),
         uid,
         gid,
+        pgid: None,
         space: space.clone(),
         frame: child_frame,
         files,
@@ -428,6 +608,9 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
         fs_base: child_fs,
         tls_state: tls_state.clone(),
         tls_block: child_block,
+        clone_stack: Some((stack_base, stack_end)),
+        mem_limit,
+        affinity,
         vmas,
         libs,
     }) {
@@ -438,6 +621,7 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
                 let mut tls = tls_state.lock();
                 crate::ld::release_tls_block(&space, &mut tls, block);
             }
+            free_clone_stack(&space, (stack_base, stack_end));
             return Err(e);
         }
     };
@@ -449,10 +633,11 @@ pub fn clone(frame: &TrapFrame) -> Result<Pid, i64> {
 pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
     #[cfg(feature = "wp116-statusd-restart")]
     if scheduler::statusd_restricted() { return Err(errno::EPERM); }
-    let (parent_space, files, cwd, env, name, vmas, libs, tls_state, tls_block, uid, gid) =
+    let parent_space = scheduler::with_current(|t| t.space.clone()).ok_or(errno::EINVAL)?;
+    let _mm = parent_space.mm.lock();
+    let (files, cwd, env, name, vmas, libs, tls_state, tls_block, uid, gid, mem_limit, affinity) =
         scheduler::with_current(|t| {
             (
-                t.space.as_ref().cloned(),
                 t.files.clone(),
                 t.cwd.clone(),
                 t.env.clone(),
@@ -465,9 +650,10 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
                 t.tls_block,
                 t.uid,
                 t.gid,
+                t.mem_limit,
+                t.affinity,
             )
         });
-    let parent_space = parent_space.ok_or(errno::EINVAL)?;
     // WP5.1: COW-клон вместо полной копии (страницы помечаются RO + ref_count += 1).
     // WP5.4: страницы shared-VMA разделяются WRITABLE (записи общие).
     let child_space = parent_space
@@ -486,7 +672,8 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
         parent: scheduler::current_pid(),
         uid,
         gid,
-        space: Arc::new(child_space),
+        pgid: None,
+        space: child_space,
         frame: child_frame,
         files,
         cwd,
@@ -494,6 +681,9 @@ pub fn fork(frame: &TrapFrame) -> Result<Pid, i64> {
         fs_base: cpu::read_fs_base(),
         tls_state: crate::ld::fork_tls_state(&tls_state),
         tls_block,
+        clone_stack: None,
+        mem_limit,
+        affinity,
         vmas,
         libs,
     })?;
@@ -510,6 +700,10 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
     let image = prepare_image(path, args)?;
     let (space, new_frame, new_libs, new_vmas) = (image.space, image.frame, image.libs, image.vmas);
     let (new_tls_state, new_tls_block, new_fs) = (image.tls_state, image.tls_block, image.fs_base);
+    // Flush и замена пространства — под mm старого пространства: соседний
+    // поток не поставит новое отображение между снимком страниц и заменой.
+    let old_space = scheduler::with_current(|t| t.space.clone());
+    let _mm = old_space.as_ref().map(|s| s.mm.lock());
     let pages = scheduler::with_current(|t| t.vmas.file_pages(0, u64::MAX, false));
     crate::vfs::mapped::flush(&pages, false)?;
     drop(pages);
@@ -523,6 +717,8 @@ pub fn exec(frame: &mut TrapFrame, path: &str, args: &[String]) -> Result<(), i6
         // блок принадлежит старому пространству и уйдёт с ним.
         t.fs_base = new_fs;
         t.tls_block = new_tls_block;
+        // Стек clone принадлежит старому пространству и уйдёт с ним.
+        t.clone_stack = None;
         // WP2.3/WP11.2.2: старые mmap-области и .so принадлежали прежнему
         // образу; новые — зависимости и главный PIE-образ (или пустые).
         (
@@ -571,12 +767,23 @@ fn release_current_tls() {
     }
 }
 
+/// 15.5 строка 4: освобождает собственный стек потока clone до снятия
+/// пространства; чужие потоки общего пространства не затрагиваются.
+fn release_current_clone_stack() {
+    let (space, stack) =
+        scheduler::with_current(|t| (t.space.as_ref().cloned(), t.clone_stack.take()));
+    if let (Some(space), Some(stack)) = (space, stack) {
+        free_clone_stack(&space, stack);
+    }
+}
+
 /// Завершает текущую задачу и навсегда отдаёт процессор.
 pub fn exit_current(code: i32) -> ! {
     let pid = scheduler::current_pid();
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
     release_current_tls();
+    release_current_clone_stack();
     let (space, files, parent) = scheduler::with_current(|t| {
         let (space, files) = t.take_resources();
         (space, files, t.parent)
@@ -603,6 +810,7 @@ pub fn thread_exit() -> ! {
     assert!(pid != IDLE_PID, "the idle task cannot exit");
     flush_on_exit();
     release_current_tls();
+    release_current_clone_stack();
     let space = scheduler::with_current(|t| t.space.take());
     if let Some(space) = space {
         if Arc::strong_count(&space) > 1 {
@@ -649,7 +857,7 @@ pub fn wait(filter: Option<Pid>) -> Result<(Pid, i32), i64> {
 /// (WNOHANG/WUNTRACED/WCONTINUED, валидация — на границе syscall и здесь).
 /// `Ok(None)` — WNOHANG и событий нет; блокирующий вариант просыпается от
 /// SIGCHLD при выходе/остановке/продолжении потомка и пересканирует.
-pub fn waitpid(filter: Option<Pid>, options: u64) -> Result<Option<(Pid, i32)>, i64> {
+pub fn waitpid(filter: scheduler::WaitFilter, options: u64) -> Result<Option<(Pid, i32)>, i64> {
     use abi::sys::wait;
     if options & !wait::KNOWN != 0 {
         return Err(errno::EINVAL);
@@ -746,9 +954,54 @@ pub fn signal(pid: Pid, sig: u32) -> Result<(), i64> {
     crate::signal::send(pid, sig).ok_or(errno::EINVAL)
 }
 
+/// 15.5 строка 6: `kill` с POSIX-целью: `target > 0` — процесс,
+/// `target == 0` — группа вызывающего, `target < -1` — группа `-target`,
+/// `target == -1` — все пользовательские процессы, кроме вызывающего.
+/// Право проверяется на каждого получателя (WP10.6.2); задачи ядра в
+/// группе пропускаются. Успех — хотя бы один получатель принял сигнал
+/// (для sig=0 — существует и доступен); иначе `EPERM`, если получатели
+/// есть, но все запрещены, и `ESRCH`, если группы/процессов нет.
+pub fn signal_target(target: i64, sig: u32) -> Result<(), i64> {
+    if target > 0 {
+        return signal(target as Pid, sig);
+    }
+    let caller = scheduler::current_pid();
+    let members = if target == -1 {
+        scheduler::all_user_pids_except(caller)
+    } else {
+        let pgid = if target == 0 {
+            scheduler::task_pgid(caller).ok_or(errno::ESRCH)?
+        } else {
+            (-target) as Pid
+        };
+        scheduler::group_members(pgid)
+    };
+    if members.is_empty() {
+        return Err(errno::ESRCH);
+    }
+    let mut sent = false;
+    let mut denied = false;
+    for pid in members {
+        match signal(pid, sig) {
+            Ok(()) => sent = true,
+            Err(e) if e == errno::EPERM => denied = true,
+            Err(_) => {}
+        }
+    }
+    if sent {
+        Ok(())
+    } else if denied {
+        Err(errno::EPERM)
+    } else {
+        Err(errno::ESRCH)
+    }
+}
+
 /// WP5.1: обрабатывает #PF на запись в COW-страницу. Возвращает true, если
 /// страница обработана (копирование выполнено, можно продолжить). false —
 /// страница не COW (ошибка пользователя, будет SIGSEGV).
+/// 15.5 строка 3: потоки одного пространства сериализуются cow-замком
+/// пространства, а не эксклюзивным владением таблицами.
 pub fn handle_cow_fault(frame: &mut TrapFrame) -> bool {
     use crate::memory::frame;
     let cr2 = cpu::read_cr2();
@@ -760,95 +1013,204 @@ pub fn handle_cow_fault(frame: &mut TrapFrame) -> bool {
     if frame.error_code & 0x01 == 0 {
         return false; // не present — demand paging или вне VMA
     }
-    // Ищем запись в текущем адресном пространстве
-    scheduler::with_current(|t| {
-        let Some(space) = t.space.as_deref() else { return false };
-        let Some((old_phys, page_flags)) = space.translate(cr2) else { return false };
-        // translate добавляет offset внутри страницы — для копирования и учёта
-        // фреймов нужен выровненный физический адрес кадра (иначе копия страницы
-        // читает хвост одного кадра и начало следующего).
-        let old_phys = old_phys & !(crate::memory::PAGE_SIZE - 1);
-        // COW-страница: USER=1, COW=1 (отдельный бит в PTE; WRITABLE=0)
-        if page_flags & flags::USER == 0 || page_flags & flags::COW == 0 {
-            return false;
-        }
-        // Страницы, которые уже были только для чтения на момент fork
-        // (RELRO, mprotect), не помечаются COW (см. clone_cow), поэтому запись
-        // в них → #PF/SIGSEGV. Дальше — только настоящие COW-страницы.
-        //
-        // WP5.1-fix: если фрейм уже эксклюзивен (ref_count == 1, например
-        // потомок скопировал, а родитель пишет следом), копировать не нужно —
-        // достаточно снять COW и вернуть WRITABLE.
-        if frame::ref_count(old_phys) <= 1 {
-            let space_mut = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).expect("space vanished or shared");
-            return space_mut.remap(cr2, old_phys, (page_flags & !flags::COW) | flags::WRITABLE).is_ok();
-        }
-        // Выделяем новый фрейм и копируем содержимое
-        let Some(new_phys) = frame::alloc() else { return false };
-        // SAFETY: оба фрейма отображены в HHDM (phys_to_virt покрывает всю RAM).
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                crate::memory::phys_to_virt(old_phys) as *const u8,
-                crate::memory::phys_to_virt(new_phys) as *mut u8,
-                crate::memory::PAGE_SIZE as usize,
-            );
-        }
-        // Обновляем PTE: новый фрейм + WRITABLE
-        // remap — перезаписывает PTE без AlreadyMapped; старый фрейм НЕ снимается.
-        // COW бит убираем: страница становится обычной writable после копирования.
-        let space_mut = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).expect("space vanished or shared");
-        if space_mut.remap(cr2, new_phys, (page_flags & !flags::COW) | flags::WRITABLE).is_err() {
-            return false;
-        }
-        // Уменьшаем счётчик старого фрейма (наш фрейм теперь новый, старый — родителю)
-        frame::ref_dec(old_phys);
-        true
-    })
+    let Some(space) = scheduler::with_current(|t| t.space.clone()) else { return false };
+    let _cow = space.cow.lock();
+    let Some((old_phys, page_flags)) = space.translate(cr2) else { return false };
+    // 15.5/2: гонка потоков — другой поток уже разрешил COW этой
+    // страницы, пока мы ждали cow-замок: writable, просто повторяем.
+    if page_flags & flags::USER != 0 && page_flags & flags::WRITABLE != 0 {
+        return true;
+    }
+    // translate добавляет offset внутри страницы — для копирования и учёта
+    // фреймов нужен выровненный физический адрес кадра (иначе копия страницы
+    // читает хвост одного кадра и начало следующего).
+    let old_phys = old_phys & !(crate::memory::PAGE_SIZE - 1);
+    // COW-страница: USER=1, COW=1 (отдельный бит в PTE; WRITABLE=0)
+    if page_flags & flags::USER == 0 || page_flags & flags::COW == 0 {
+        return false;
+    }
+    // 15.5/2: VMA без права записи (mprotect RO после fork) не должна
+    // получать writable копию через COW-фолт. Страницы вне VMA (сегменты
+    // ELF, TLS) права берутся из самой PTE, как раньше.
+    let vma_ro = scheduler::with_current(|t| {
+        t.vmas.find(cr2).is_some_and(|v| v.prot & abi::sys::mman::PROT_WRITE == 0)
+    });
+    if vma_ro {
+        return false;
+    }
+    // Страницы, которые уже были только для чтения на момент fork
+    // (RELRO, mprotect), не помечаются COW (см. clone_cow), поэтому запись
+    // в них → #PF/SIGSEGV. Дальше — только настоящие COW-страницы.
+    //
+    // WP5.1-fix: если фрейм уже эксклюзивен (ref_count == 1, например
+    // потомок скопировал, а родитель пишет следом), копировать не нужно —
+    // достаточно снять COW и вернуть WRITABLE.
+    if frame::ref_count(old_phys) <= 1 {
+        return space.remap(cr2, old_phys, (page_flags & !flags::COW) | flags::WRITABLE).is_ok();
+    }
+    // Выделяем новый фрейм и копируем содержимое
+    let Some(new_phys) = frame::alloc() else { return false };
+    // SAFETY: оба фрейма отображены в HHDM (phys_to_virt покрывает всю RAM).
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            crate::memory::phys_to_virt(old_phys) as *const u8,
+            crate::memory::phys_to_virt(new_phys) as *mut u8,
+            crate::memory::PAGE_SIZE as usize,
+        );
+    }
+    // Обновляем PTE: новый фрейм + WRITABLE
+    // remap — перезаписывает PTE без AlreadyMapped; старый фрейм НЕ снимается.
+    // COW бит убираем: страница становится обычной writable после копирования.
+    if space.remap(cr2, new_phys, (page_flags & !flags::COW) | flags::WRITABLE).is_err() {
+        frame::free(new_phys);
+        return false;
+    }
+    // Уменьшаем счётчик старого фрейма (наш фрейм теперь новый, старый — родителю)
+    frame::ref_dec(old_phys);
+    true
 }
 
-/// WP5.2: обрабатывает #PF на отсутствие страницы внутри lazy-VMA.
-/// Выделяет обнулённый фрейм и отображает его. Возвращает true, если
-/// страница обработана (можно продолжить). false — вне VMA или ошибка.
-pub fn handle_demand_page_fault(frame: &mut TrapFrame) -> bool {
+/// Итог #PF на отсутствующую страницу.
+pub enum PageFault {
+    /// Страница поднята, исполнение продолжается.
+    Handled,
+    /// 15.5 строка 3: файловая страница целиком за EOF — SIGBUS.
+    Sigbus,
+    /// Не наша страница / права запрещают доступ — SIGSEGV.
+    Unhandled,
+}
+
+/// WP5.2 + 15.5 строка 3: #PF на отсутствие страницы внутри VMA.
+/// Lazy anon — обнулённый фрейм; файловая за EOF — SIGBUS; файловая,
+/// ставшая доступной после роста файла, поднимается (shared — общая
+/// страница кэша, private — снимок). Операция под mm-мьютексом
+/// пространства: потоки не ставят одну страницу дважды, munmap соседа
+/// не снимает её из-под нас. Диск возможен — прерывания включаем
+/// (iret восстановит флаги кадра).
+pub fn handle_page_fault(frame: &mut TrapFrame) -> PageFault {
+    use abi::sys::mman::{PROT_EXEC, PROT_WRITE};
     let cr2 = cpu::read_cr2();
-    // Обрабатываем только отсутствие страницы (P=0) в user mode
     if frame.error_code & 0x01 != 0 || frame.error_code & 0x04 == 0 {
-        return false;
+        return PageFault::Unhandled;
     }
-    let addr = crate::memory::align_down(cr2, crate::memory::PAGE_SIZE);
+    let addr = align_down(cr2, PAGE_SIZE);
+    let Some(space) = scheduler::with_current(|t| t.space.clone()) else {
+        return PageFault::Unhandled;
+    };
+    // Быстрая проверка без mm: вне VMA — обычный SIGSEGV, диск не трогаем.
+    let known = scheduler::with_current(|t| {
+        t.vmas.find(addr).is_some_and(|v| v.lazy || v.backing.is_some())
+    });
+    if !known {
+        return PageFault::Unhandled;
+    }
+    cpu::enable_interrupts();
+    let _mm = space.mm.lock();
+    // Соседний поток мог уже поднять страницу, пока мы ждали mm.
+    if space.translate(addr).is_some_and(|(_, f)| f & flags::USER != 0) {
+        return PageFault::Handled;
+    }
+    let Some(vma) = scheduler::with_current(|t| t.vmas.find(addr).cloned()) else {
+        return PageFault::Unhandled;
+    };
+    let write = frame.error_code & 0x02 != 0;
+    let exec = frame.error_code & 0x10 != 0;
+    if vma.prot == 0 || (write && vma.prot & PROT_WRITE == 0) || (exec && vma.prot & PROT_EXEC == 0) {
+        return PageFault::Unhandled;
+    }
+    if vma.stack {
+        // 15.5/2 рост стека: фолт обязан быть рядом с RSP (push/call/большой
+        // кадр), а не диким указателем в резерв. 256 КиБ — запас на кадр;
+        // глубже стек растёт последовательно, страница за страницей.
+        if cr2 < frame.rsp.saturating_sub(256 * 1024) || cr2 >= vma.end {
+            return PageFault::Unhandled;
+        }
+    }
     // WP5.8: страница сверх лимита памяти — отказ (пользователь получит SIGSEGV).
     if !scheduler::memory_allow(1) {
-        return false;
+        return PageFault::Unhandled;
     }
-    scheduler::with_current(|t| {
-        let Some(ref vma) = t.vmas.find(addr) else { return false };
-        if !vma.lazy {
-            return false;
+    let (pg_set, pg_clear) = crate::syscall::prot_bits(vma.prot);
+    let pg_flags = pg_set | flags::USER | if vma.shared { flags::WRITABLE } else { 0 };
+    if vma.lazy {
+        if !space.demand_page(addr, pg_flags) {
+            return PageFault::Unhandled;
         }
-        let (pg_set, pg_clear) = crate::syscall::prot_bits(vma.prot);
-        let pg_flags = pg_set | flags::USER | if vma.shared { flags::WRITABLE } else { 0 };
-        let space_mut = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)).expect("space vanished or shared");
-        // Выделяем фрейм и отображаем (demand_page возвращает false если уже есть)
-        if !space_mut.demand_page(addr, pg_flags) {
-            return false;
-        }
-        // Если PROT_NONE — снимаем USER после отображения
         if pg_clear & flags::USER != 0 {
-            space_mut.update_flags(addr, 0, flags::USER);
+            space.update_flags(addr, 0, flags::USER);
         }
-        true
-    })
+        return PageFault::Handled;
+    }
+    let Some(backing) = &vma.backing else { return PageFault::Unhandled };
+    let file_off = backing.offset + (addr - vma.start);
+    if file_off >= vfs::mapped::first_page_past_eof(backing.object.size()) {
+        return PageFault::Sigbus;
+    }
+    if backing.shared {
+        match vfs::mapped::acquire_one(&backing.object, file_off) {
+            Ok(Some(page)) => {
+                if space.map_shared(addr, &page, pg_flags).is_err() {
+                    return PageFault::Unhandled;
+                }
+                if pg_clear & flags::USER != 0 {
+                    space.update_flags(addr, 0, flags::USER);
+                }
+                // Страница теперь резидентна: VMA всех потоков обязаны её
+                // знать (msync/munmap-flush/zap), иначе запись потеряется.
+                let (start, idx) = (vma.start, ((addr - vma.start) / PAGE_SIZE) as usize);
+                scheduler::with_sibling_vmas(&space, |vmas| {
+                    if let Some(v) = vmas.areas.iter_mut().find(|v| v.start == start) {
+                        if idx < v.pages.len() {
+                            v.pages[idx] = Some(page.clone());
+                        }
+                    }
+                });
+                PageFault::Handled
+            }
+            Ok(None) => PageFault::Sigbus,
+            Err(_) => PageFault::Sigbus,
+        }
+    } else {
+        // MAP_PRIVATE после роста: свежий снимок страницы файла.
+        use crate::memory::frame;
+        let Some(phys) = frame::alloc_zeroed() else { return PageFault::Unhandled };
+        // SAFETY: кадр только выделен и ещё не опубликован в PTE.
+        let buf = unsafe {
+            core::slice::from_raw_parts_mut(phys_to_virt(phys) as *mut u8, PAGE_SIZE as usize)
+        };
+        if vfs::mapped::read_snapshot(&backing.object, file_off, buf).is_err() {
+            frame::free(phys);
+            return PageFault::Sigbus;
+        }
+        if space.map(addr, phys, pg_flags).is_err() {
+            frame::free(phys);
+            return PageFault::Unhandled;
+        }
+        if pg_clear & flags::USER != 0 {
+            space.update_flags(addr, 0, flags::USER);
+        }
+        PageFault::Handled
+    }
 }
 
 /// Исключение в ring 3: обработчик сигнала или завершение только этого процесса.
 pub fn user_fault(frame: &mut TrapFrame) {
+    user_fault_sig(frame, None)
+}
+
+/// 15.5 строка 3: доступ к файловой странице за EOF — SIGBUS, а не SIGSEGV.
+pub fn user_sigbus(frame: &mut TrapFrame) {
+    user_fault_sig(frame, Some(abi::sys::signals::SIGBUS))
+}
+
+fn user_fault_sig(frame: &mut TrapFrame, forced: Option<u32>) {
     let vector = frame.vector as usize;
-    let sig = match vector {
+    let sig = forced.unwrap_or(match vector {
         0 => abi::sys::signals::SIGFPE,
         6 => abi::sys::signals::SIGILL,
         17 => abi::sys::signals::SIGBUS,
         _ => abi::sys::signals::SIGSEGV,
-    };
+    });
     crate::signal::raise_current(sig);
     // Если у процесса есть обработчик — прерывание вернётся в ring 3, и
     // `trap_exit` передаст управление обработчику.
@@ -873,13 +1235,47 @@ pub fn user_fault(frame: &mut TrapFrame) {
     exit_current(EXIT_FAULT)
 }
 
-/// Ctrl+C: завершает процесс переднего плана (вызывается из IRQ клавиатуры).
+/// 15.5 строка 6: сигнал группе от имени ядра (Ctrl+C/Ctrl+Z из IRQ,
+/// SIGTTIN/SIGTTOU из tty-слоя): без uid-проверки вызывающего — в IRQ
+/// «вызывающий» это случайно прерванная задача. Задачи ядра пропускаются.
+/// `true` — хотя бы один член группы получил сигнал.
+pub fn signal_group_kernel(pgid: Pid, sig: u32) -> bool {
+    signal_group_kernel_except(pgid, sig, 0)
+}
+
+/// То же, но без одного члена группы (tty-gate останавливает себя сам
+/// через `stop_current`, чтобы родитель не получил событие раньше
+/// реальной остановки).
+pub fn signal_group_kernel_except(pgid: Pid, sig: u32, except: Pid) -> bool {
+    let mut sent = false;
+    for pid in scheduler::group_members(pgid) {
+        if pid == except {
+            continue;
+        }
+        if scheduler::task_kind(pid) != Some(scheduler::TaskKind::User) {
+            continue;
+        }
+        let ok = if sig == abi::sys::signals::SIGKILL {
+            scheduler::request_kill(pid, EXIT_KILLED).is_some()
+        } else {
+            crate::signal::send(pid, sig).is_some()
+        };
+        sent |= ok;
+    }
+    sent
+}
+
+/// Ctrl+C: SIGINT всей группе переднего плана (вызывается из IRQ
+/// клавиатуры; 15.5 строка 6 — раньше kill одной задачи). По умолчанию
+/// члены группы завершаются с кодом 130 на доставке; перехваченный,
+/// заблокированный или игнорируемый SIGINT процесс не убивает, как POSIX.
 pub fn interrupt_foreground() -> bool {
     let fg = scheduler::foreground();
-    if fg == 0 || fg == shell_pid() {
+    let pgid = scheduler::foreground_pgid();
+    if fg == 0 || fg == shell_pid() || pgid == 0 {
         return false;
     }
-    if scheduler::request_kill(fg, EXIT_INTERRUPTED).is_some() {
+    if signal_group_kernel(pgid, abi::sys::signals::SIGINT) {
         crate::console::write_bytes(b"^C\n");
         true
     } else {
@@ -887,9 +1283,9 @@ pub fn interrupt_foreground() -> bool {
     }
 }
 
-/// WP11.3.3: Ctrl+Z — SIGTSTP процессу переднего плана (вызывается из IRQ
-/// клавиатуры и из серийного ввода, как Ctrl+C). Групп процессов нет:
-/// сигнал идёт одной задаче `scheduler::foreground`, не оболочке. По
+/// WP11.3.3 + 15.5 строка 6: Ctrl+Z — SIGTSTP всей группе переднего
+/// плана (вызывается из IRQ клавиатуры и из серийного ввода, как Ctrl+C):
+/// конвейер останавливается целиком, не оболочка. По
 /// умолчанию задача останавливается на стороне отправителя
 /// (`scheduler::request_signal`), родитель-shell узнаёт об этом через
 /// SIGCHLD и `waitpid(WUNTRACED)`; перехваченный/заблокированный SIGTSTP
@@ -904,7 +1300,8 @@ pub fn suspend_foreground() -> bool {
     if scheduler::task_kind(fg) != Some(scheduler::TaskKind::User) {
         return false;
     }
-    if crate::signal::send(fg, abi::sys::signals::SIGTSTP).is_some() {
+    let pgid = scheduler::foreground_pgid();
+    if pgid != 0 && signal_group_kernel(pgid, abi::sys::signals::SIGTSTP) {
         crate::console::write_bytes(b"^Z\n");
         true
     } else {
@@ -922,7 +1319,7 @@ pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
         name:program_name(path),parent:scheduler::current_pid(),uid,gid,space:image.space,frame:image.frame,
         files:FileTable::new_std(),cwd:String::from("/"),
         env: scheduler::with_current(|t| t.env.clone()), fs_base:image.fs_base,
-        tls_state:image.tls_state,tls_block:image.tls_block,
+        tls_state:image.tls_state,tls_block:image.tls_block,clone_stack:None,mem_limit:scheduler::DEFAULT_MEM_LIMIT_PAGES,affinity:scheduler::online_mask(),
         vmas:image.vmas,libs:image.libs,
     },slot)
 }

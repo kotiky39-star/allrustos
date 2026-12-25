@@ -27,6 +27,21 @@
 //! дамп после перезагрузки с другим slide показывает те же имена, а
 //! не чужие. Для v1/v2 slide неизвестен и считается 0.
 //!
+//! v4 (15.5 строка 11): между журналом и таблицей регионов — секция
+//! диагностики `[cpu records][task records][module records]`: кадр и
+//! бэктрейс каждого остановленного CPU, снимок задач (только если замок
+//! планировщика удалось взять try_lock после остановки CPU; иначе флаг
+//! недоступности, а не рваные данные) и идентичность загруженных модулей
+//! (имя, диапазон, FNV-1a64 файла образа). Символы подставляются только
+//! по точному совпадению идентичности: ядро — build-id, модуль — имя и
+//! хэш образа; несовпадение даёт адреса без имён. Чтение v1–v3 сохранено;
+//! читатель v3 дамп v4 отвергнет как unsupported version, а не misread.
+//!
+//! v5 (слияние строк 10+11): после журнала секция таблицы символов
+//! модулей (строка 10, поля в хвосте заголовка после полей v4 —
+//! заголовок ровно 1024 байта), затем секция диагностики v4, затем
+//! регионы. Чтение v4 (диагностика без modsym) и v1–v3 сохранено.
+//!
 //! Резерв — кап в текущем образе диска, а не размер RAM: при переполнении
 //! ставится флаг truncation и `first_unsaved` (первый несохранённый phys);
 //! гарантия «резерв = RAM» — WP9.8b, отдельное решение владельца.
@@ -40,7 +55,9 @@ pub(super) const DUMP_SECTORS: usize = 65536;
 /// Размер зарезервированного файла.
 pub(super) const DUMP_SIZE: usize = DUMP_SECTORS * SECTOR;
 pub(super) const MAGIC: [u8; 8] = *b"COSDUMP1";
-pub(super) const VERSION: u32 = 3;
+pub(super) const VERSION: u32 = 5;
+/// v4 (строка 11): секция диагностики без таблицы символов модулей.
+pub(super) const DIAG_VERSION: u32 = 4;
 pub(super) const HEADER_SIZE: usize = 1024;
 pub(super) const MAX_FRAMES: usize = 24;
 pub(super) const STACK_BYTES: usize = 8192;
@@ -140,7 +157,26 @@ pub(super) struct DumpHeader {
     /// локальная — файл собирается в хост-тестах без abi). В дампах
     /// до 10.3.3 здесь нули (свободный хвост заголовка).
     pub(super) kaslr_slide: u64,
+    // ─── v4 (15.5 строка 11): секция диагностики. В v1–v3 здесь нули. ───
+    pub(super) diag_off: u32,
+    pub(super) diag_len: u32,
+    /// DIAG_FLAG_* (недоступность снимков задач/модулей, неполнота CPU).
+    pub(super) diag_flags: u32,
+    pub(super) cpu_count: u32,
+    pub(super) task_count: u32,
+    pub(super) module_count: u32,
+    /// 15.5 строка 10: секция таблицы символов модулей после журнала
+    /// (текст `M`/`S`-строк, см. `lkm::dump_symbol_table`): имена
+    /// кадров внутри модулей видны в dumpcat после перезагрузки, когда
+    /// модулей в памяти уже нет. В дампах до этой строки здесь нули
+    /// (свободный хвост заголовка) — секция отсутствует, не битая.
+    pub(super) modsym_off: u32,
+    pub(super) modsym_len: u32,
 }
+
+/// Потолок секции символов модулей (писатель укладывает её в статический
+/// буфер секций рядом со стеком/кодом/журналом).
+pub(super) const MODSYM_BYTES: usize = 4096;
 
 /// Выравнивание slide (`abi::kaslr::SLIDE_ALIGN`) и размер окна ядра:
 /// slide вне этих границ — битый заголовок, а не «другая база».
@@ -229,6 +265,263 @@ pub(super) fn encode(&self, out: &mut [u8; CHUNK_ENTRY_BYTES]) {
     }
 }
 
+// ─── v4: секция диагностики (CPU / задачи / модули) ────────────────────────
+
+/// Кадров бэктрейса на CPU в секции диагностики (кадр 0 — сам RIP).
+pub(super) const CPU_FRAMES: usize = 12;
+pub(super) const MAX_DIAG_CPUS: usize = 256;
+pub(super) const MAX_DIAG_TASKS: usize = 384;
+pub(super) const MAX_DIAG_MODULES: usize = 8;
+/// Способ остановки CPU: инициатор / кооперативный STOP-IPI / NMI.
+pub(super) const CPU_INITIATOR: u32 = 0;
+pub(super) const CPU_VIA_IPI: u32 = 1;
+pub(super) const CPU_VIA_NMI: u32 = 2;
+/// PID задачи CPU неизвестен (NMI без кооперативного входа: GS не читаем).
+pub(super) const PID_UNKNOWN: u32 = u32::MAX;
+/// Снимок задач не взят: замок планировщика держал остановленный CPU.
+pub(super) const DIAG_TASKS_UNAVAILABLE: u32 = 1;
+/// Снимок модулей не взят: замок таблицы модулей был занят.
+pub(super) const DIAG_MODULES_UNAVAILABLE: u32 = 2;
+/// Не все остановленные CPU оставили кадр (halted > захваченных чужих).
+pub(super) const DIAG_CPUS_INCOMPLETE: u32 = 4;
+/// Задач было больше потолка секции; хвост обрезан честно.
+pub(super) const DIAG_TASKS_TRUNCATED: u32 = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct CpuRecord {
+    pub(super) slot: u32,
+    pub(super) pid: u32,
+    pub(super) method: u32,
+    pub(super) frames: u32,
+    pub(super) rip: u64,
+    pub(super) rsp: u64,
+    pub(super) rbp: u64,
+    pub(super) rflags: u64,
+    pub(super) backtrace: [u64; CPU_FRAMES],
+}
+pub(super) const CPU_RECORD_BYTES: usize = 16 + 32 + CPU_FRAMES * 8;
+
+impl Default for CpuRecord {
+    fn default() -> Self {
+        Self { slot: 0, pid: PID_UNKNOWN, method: CPU_INITIATOR, frames: 0,
+               rip: 0, rsp: 0, rbp: 0, rflags: 0, backtrace: [0; CPU_FRAMES] }
+    }
+}
+
+impl CpuRecord {
+    pub(super) fn encode(&self, out: &mut [u8]) {
+        let mut w = Writer { buf: out, at: 0 };
+        w.u32(self.slot); w.u32(self.pid); w.u32(self.method); w.u32(self.frames);
+        w.u64(self.rip); w.u64(self.rsp); w.u64(self.rbp); w.u64(self.rflags);
+        for f in self.backtrace { w.u64(f); }
+    }
+    pub(super) fn decode(data: &[u8]) -> Option<Self> {
+        let mut r = Reader { buf: data, at: 0 };
+        let mut rec = Self {
+            slot: r.u32()?, pid: r.u32()?, method: r.u32()?, frames: r.u32()?,
+            rip: r.u64()?, rsp: r.u64()?, rbp: r.u64()?, rflags: r.u64()?,
+            backtrace: [0; CPU_FRAMES],
+        };
+        for f in &mut rec.backtrace { *f = r.u64()?; }
+        Some(rec)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct TaskRecord {
+    pub(super) pid: u32,
+    pub(super) parent: u32,
+    pub(super) uid: u32,
+    pub(super) gid: u32,
+    /// Код состояния (0 ready, 1 running, 2 sleep, 3 kbd, 4 wait,
+    /// 5 block, 6 zombie) | stopped << 8.
+    pub(super) state: u32,
+    pub(super) home_cpu: u32,
+    pub(super) name: [u8; 32],
+}
+pub(super) const TASK_RECORD_BYTES: usize = 24 + 32;
+
+impl TaskRecord {
+    pub(super) fn encode(&self, out: &mut [u8]) {
+        let mut w = Writer { buf: out, at: 0 };
+        w.u32(self.pid); w.u32(self.parent); w.u32(self.uid);
+        w.u32(self.gid); w.u32(self.state); w.u32(self.home_cpu);
+        w.bytes(&self.name);
+    }
+    pub(super) fn decode(data: &[u8]) -> Option<Self> {
+        let mut r = Reader { buf: data, at: 0 };
+        Some(Self {
+            pid: r.u32()?, parent: r.u32()?, uid: r.u32()?,
+            gid: r.u32()?, state: r.u32()?, home_cpu: r.u32()?,
+            name: r.bytes32()?,
+        })
+    }
+    pub(super) fn name_str(&self) -> String { name_of(&self.name) }
+    pub(super) fn state_label(&self) -> &'static str {
+        match self.state & 0xFF {
+            0 => "ready", 1 => "running", 2 => "sleep", 3 => "kbd",
+            4 => "wait", 5 => "block", 6 => "zombie", _ => "?",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ModuleRecord {
+    pub(super) name: [u8; 32],
+    /// База компоновки (bias) и диапазон образа [start, end) в дампе.
+    pub(super) base: u64,
+    pub(super) start: u64,
+    pub(super) end: u64,
+    /// FNV-1a64 файла образа модуля при загрузке: точная идентичность.
+    pub(super) image_hash: u64,
+    pub(super) slot: u32,
+    pub(super) pad: u32,
+}
+pub(super) const MODULE_RECORD_BYTES: usize = 32 + 32 + 8;
+
+impl ModuleRecord {
+    pub(super) fn encode(&self, out: &mut [u8]) {
+        let mut w = Writer { buf: out, at: 0 };
+        w.bytes(&self.name);
+        w.u64(self.base); w.u64(self.start); w.u64(self.end); w.u64(self.image_hash);
+        w.u32(self.slot); w.u32(self.pad);
+    }
+    pub(super) fn decode(data: &[u8]) -> Option<Self> {
+        let mut r = Reader { buf: data, at: 0 };
+        Some(Self {
+            name: r.bytes32()?,
+            base: r.u64()?, start: r.u64()?, end: r.u64()?, image_hash: r.u64()?,
+            slot: r.u32()?, pad: r.u32()?,
+        })
+    }
+    pub(super) fn name_str(&self) -> String { name_of(&self.name) }
+}
+
+fn name_of(bytes: &[u8; 32]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Имя в фиксированное поле записи (обрезается по границе UTF-8 не нужно:
+/// читатель lossy; писатель режет байты как есть).
+#[allow(dead_code)] // хост-фикстуры; ядро пишет имена из снимков как есть
+pub(super) fn name_field(name: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let n = name.len().min(31);
+    out[..n].copy_from_slice(&name.as_bytes()[..n]);
+    out
+}
+
+struct Writer<'a> { buf: &'a mut [u8], at: usize }
+impl Writer<'_> {
+    fn u32(&mut self, v: u32) { self.buf[self.at..self.at + 4].copy_from_slice(&v.to_le_bytes()); self.at += 4; }
+    fn u64(&mut self, v: u64) { self.buf[self.at..self.at + 8].copy_from_slice(&v.to_le_bytes()); self.at += 8; }
+    fn bytes(&mut self, v: &[u8]) { self.buf[self.at..self.at + v.len()].copy_from_slice(v); self.at += v.len(); }
+}
+struct Reader<'a> { buf: &'a [u8], at: usize }
+impl Reader<'_> {
+    fn u32(&mut self) -> Option<u32> {
+        let v = u32::from_le_bytes(self.buf.get(self.at..self.at + 4)?.try_into().ok()?);
+        self.at += 4; Some(v)
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let v = u64::from_le_bytes(self.buf.get(self.at..self.at + 8)?.try_into().ok()?);
+        self.at += 8; Some(v)
+    }
+    fn bytes32(&mut self) -> Option<[u8; 32]> {
+        let v: [u8; 32] = self.buf.get(self.at..self.at + 32)?.try_into().ok()?;
+        self.at += 32; Some(v)
+    }
+}
+
+/// Разобранная секция диагностики v4 (пустая для v1–v3).
+#[derive(Default)]
+pub(super) struct Diag {
+    pub(super) cpus: Vec<CpuRecord>,
+    pub(super) tasks: Vec<TaskRecord>,
+    pub(super) modules: Vec<ModuleRecord>,
+}
+
+pub(super) fn parse_diag(data: &[u8], h: &DumpHeader) -> Result<Diag, &'static str> {
+    if h.version < DIAG_VERSION {
+        return Ok(Diag::default());
+    }
+    let bad = "invalid diagnostics section";
+    let (off, len) = (h.diag_off as usize, h.diag_len as usize);
+    let bytes = data.get(off..off + len).ok_or(bad)?;
+    let cpu_bytes = h.cpu_count as usize * CPU_RECORD_BYTES;
+    let task_bytes = h.task_count as usize * TASK_RECORD_BYTES;
+    let mut diag = Diag::default();
+    for chunk in bytes[..cpu_bytes].chunks_exact(CPU_RECORD_BYTES) {
+        diag.cpus.push(CpuRecord::decode(chunk).ok_or(bad)?);
+    }
+    for chunk in bytes[cpu_bytes..cpu_bytes + task_bytes].chunks_exact(TASK_RECORD_BYTES) {
+        diag.tasks.push(TaskRecord::decode(chunk).ok_or(bad)?);
+    }
+    for chunk in bytes[cpu_bytes + task_bytes..].chunks_exact(MODULE_RECORD_BYTES) {
+        diag.modules.push(ModuleRecord::decode(chunk).ok_or(bad)?);
+    }
+    Ok(diag)
+}
+
+fn validate_diag(h: &DumpHeader, sections_end: usize) -> Result<(), &'static str> {
+    let bad = "invalid diagnostics section";
+    if h.version < DIAG_VERSION {
+        return Ok(());
+    }
+    let want = h.cpu_count as usize * CPU_RECORD_BYTES
+        + h.task_count as usize * TASK_RECORD_BYTES
+        + h.module_count as usize * MODULE_RECORD_BYTES;
+    if h.diag_flags & !(DIAG_TASKS_UNAVAILABLE | DIAG_MODULES_UNAVAILABLE
+            | DIAG_CPUS_INCOMPLETE | DIAG_TASKS_TRUNCATED) != 0
+        || h.cpu_count as usize > MAX_DIAG_CPUS
+        || h.task_count as usize > MAX_DIAG_TASKS
+        || h.module_count as usize > MAX_DIAG_MODULES
+        || h.diag_off as usize != sections_end
+        || h.diag_len as usize != want
+        || (h.diag_flags & DIAG_TASKS_UNAVAILABLE != 0 && h.task_count != 0)
+        || (h.diag_flags & DIAG_MODULES_UNAVAILABLE != 0 && h.module_count != 0)
+    {
+        return Err(bad);
+    }
+    Ok(())
+}
+
+/// Проверка записей, когда секция попала в переданный префикс: слоты CPU
+/// уникальны и в диапазоне, методы/кадры валидны, диапазоны модулей не
+/// пересекаются и не пусты, хэш модуля ненулевой.
+fn validate_diag_records(diag: &Diag) -> Result<(), &'static str> {
+    let bad = "invalid diagnostics section";
+    let mut prev_slot: Option<u32> = None;
+    for c in &diag.cpus {
+        if c.slot as usize >= MAX_DIAG_CPUS
+            || c.method > CPU_VIA_NMI
+            || c.frames as usize > CPU_FRAMES
+            || prev_slot.is_some_and(|p| c.slot <= p)
+        {
+            return Err(bad);
+        }
+        prev_slot = Some(c.slot);
+    }
+    for m in &diag.modules {
+        if m.start >= m.end || m.image_hash == 0 || m.name[0] == 0 {
+            return Err(bad);
+        }
+        for other in &diag.modules {
+            if !core::ptr::eq(m, other) && m.start < other.end && other.start < m.end {
+                return Err(bad);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Модуль, загруженный в читающей сборке: сверка идентичности с дампом.
+pub(super) struct CurrentModule {
+    pub(super) name: String,
+    pub(super) image_hash: u64,
+}
+
 const REG_NAMES: [&str; 20] = [
     "RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "RSP", "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15",
     "RIP", "RFLAGS", "CS", "SS",
@@ -296,12 +589,34 @@ pub(super) fn header_of(data: &[u8]) -> Result<Option<DumpHeader>, &'static str>
             header.region_count = 0;
             header.first_unsaved = u64::MAX;
             header.kaslr_slide = 0;
+            header.diag_off = 0; header.diag_len = 0; header.diag_flags = 0;
+            header.cpu_count = 0; header.task_count = 0; header.module_count = 0;
+            header.modsym_off = 0; header.modsym_len = 0;
         }
         2 => {
             header.mem_flags = 0;
             header.region_count = 0;
             header.first_unsaved = u64::MAX;
             header.kaslr_slide = 0;
+            header.diag_off = 0; header.diag_len = 0; header.diag_flags = 0;
+            header.cpu_count = 0; header.task_count = 0; header.module_count = 0;
+            header.modsym_off = 0; header.modsym_len = 0;
+        }
+        3 => {
+            // Поля v4/v5 в хвосте заголовка v3 — нули; не доверяем мусору.
+            header.diag_off = 0;
+            header.diag_len = 0;
+            header.diag_flags = 0;
+            header.cpu_count = 0;
+            header.task_count = 0;
+            header.module_count = 0;
+            header.modsym_off = 0;
+            header.modsym_len = 0;
+        }
+        DIAG_VERSION => {
+            // v4: таблицы символов модулей ещё нет.
+            header.modsym_off = 0;
+            header.modsym_len = 0;
         }
         VERSION => {}
         _ => return Err("unsupported version"),
@@ -310,7 +625,7 @@ pub(super) fn header_of(data: &[u8]) -> Result<Option<DumpHeader>, &'static str>
     if !(HEADER_SIZE..=DUMP_SIZE).contains(&size) {
         return Err("invalid size");
     }
-    if header.version == VERSION {
+    if header.version >= 3 {
         if header_checksum(&header) != header.checksum {
             return Err("checksum MISMATCH");
         }
@@ -349,8 +664,21 @@ pub(super) fn header_of(data: &[u8]) -> Result<Option<DumpHeader>, &'static str>
         }
         end += length as usize;
     }
-    if header.version == VERSION {
-        validate_mem_layout(&header, end, size)?;
+    if header.version >= 3 {
+        // v5: секция символов модулей сразу после журнала; v3/v4 — нет.
+        if header.modsym_len as usize > MODSYM_BYTES
+            || (header.modsym_len == 0 && header.modsym_off != 0 && header.modsym_off as usize != end)
+            || (header.modsym_len > 0 && header.modsym_off as usize != end)
+        {
+            return Err("invalid modsym section");
+        }
+        end += header.modsym_len as usize;
+        validate_diag(&header, end)?;
+        validate_mem_layout(&header, end + header.diag_len as usize, size)?;
+        // Записи диагностики проверяем, если секция в переданном префиксе.
+        if header.version >= DIAG_VERSION && data.len() >= header.regions_off as usize {
+            validate_diag_records(&parse_diag(data, &header)?)?;
+        }
         // Регионы проверяем, если они попали в переданный префикс.
         if data.len() >= header.mem_data_off as usize {
             let regions = parse_regions(data, &header)?;
@@ -546,7 +874,7 @@ pub(super) fn page_is_zero(page: &[u8; CHUNK_PAGE as usize]) -> bool {
 #[allow(dead_code)] // ядро читает через VFS; эта версия — для хост-тестов
 pub(super) fn mem_read(data: &[u8], phys: u64, len: usize) -> Result<Vec<u8>, &'static str> {
     let h = header_of(data)?.ok_or("no crash dump recorded")?;
-    if h.version != VERSION {
+    if h.version < 3 {
         return Err("dump has no memory image (format v2 or older)");
     }
     if data.len() < h.size as usize {
@@ -665,9 +993,71 @@ fn timestamp(value: u64) -> String {
             date.hour, date.minute, date.second)
 }
 
+/// Рендер dumpcat. `lookup` — символы ядра текущей сборки (вызывается
+/// только при точном совпадении build-id), `module_symbol` — символ
+/// модуля по смещению от его базы (вызывается только при точном
+/// совпадении имени и хэша образа с загруженным модулем из
+/// `current_modules`): неподходящие символы не подставляются никогда.
+/// 15.5 строка 10: разобранная секция символов модулей дампа.
+/// `modules`: (имя, start, end); `symbols`: (адрес, размер, "модуль:символ").
+/// Битые строки пропускаются: секция — диагностика, её порча не должна
+/// прятать остальной дамп (целостность файла уже проверена checksum).
+fn parse_modsym(data: &[u8], h: &DumpHeader) -> (Vec<(String, u64, u64)>, Vec<(u64, u64, String)>) {
+    let mut modules = Vec::new();
+    let mut symbols = Vec::new();
+    let (off, len) = (h.modsym_off as usize, h.modsym_len as usize);
+    let Some(bytes) = data.get(off..off + len) else { return (modules, symbols) };
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let mut parts = line.split_whitespace();
+        match parts.next() {
+            Some("M") => {
+                if let (Some(name), Some(start), Some(end)) = (parts.next(), parts.next(), parts.next())
+                    && let (Ok(start), Ok(end)) =
+                        (u64::from_str_radix(start, 16), u64::from_str_radix(end, 16))
+                    && start < end
+                {
+                    modules.push((String::from(name), start, end));
+                }
+            }
+            Some("S") => {
+                if let (Some(addr), Some(size), Some(name)) = (parts.next(), parts.next(), parts.next())
+                    && let (Ok(addr), Ok(size)) =
+                        (u64::from_str_radix(addr, 16), u64::from_str_radix(size, 16))
+                {
+                    symbols.push((addr, size, String::from(name)));
+                }
+            }
+            _ => {}
+        }
+    }
+    symbols.sort_by_key(|(addr, _, _)| *addr);
+    (modules, symbols)
+}
+
+/// Символизация адреса кадра по секции модулей дампа: область модулей
+/// фиксирована и от KASLR slide не зависит, адрес не переводится.
+/// Возвращает готовую строку `<модуль>:<символ>+<смещение>` либо
+/// `<модуль>+<смещение>`, если экспорта перед адресом нет.
+fn modsym_lookup(
+    modules: &[(String, u64, u64)],
+    symbols: &[(u64, u64, String)],
+    probe: u64,
+    addr: u64,
+) -> Option<String> {
+    let (name, start, _) = modules.iter().find(|(_, start, end)| probe >= *start && probe < *end)?;
+    match symbols.iter().rev().find(|(sym_addr, _, _)| *sym_addr <= probe) {
+        Some((sym_addr, _, sym)) if sym.len() > name.len() && sym.starts_with(name.as_str()) && sym.as_bytes()[name.len()] == b':' => {
+            Some(format!("{}+{:#x}", sym, addr - sym_addr))
+        }
+        _ => Some(format!("{}+{:#x}", name, addr - start)),
+    }
+}
+
 pub(super) fn render<'a>(
     data: &[u8], current: u64, current_slide: u64,
     lookup: impl Fn(u64) -> Option<(&'a str, u64)>,
+    current_modules: &[CurrentModule],
+    module_symbol: impl Fn(&ModuleRecord, u64) -> Option<String>,
     exception_names: &[&str; 32],
 ) -> Option<Vec<String>> {
     let h = match header_of(data) {
@@ -694,7 +1084,28 @@ pub(super) fn render<'a>(
     } else {
         out.push(format!("  build-id: {:016x} (match)", current));
     }
-    if h.version == VERSION {
+    let diag = parse_diag(data, &h).unwrap_or_default();
+    let (dump_modules, dump_symbols) = parse_modsym(data, &h);
+    // Символизация адреса дампа строго по идентичности: адрес внутри
+    // диапазона модуля — только при точном совпадении образа модуля;
+    // иначе адрес ядра — только при точном build-id (со сдвигом slide).
+    let symbolize = |addr: u64, is_return: bool| -> Option<String> {
+        let probe = if is_return { addr.wrapping_sub(1) } else { addr };
+        // Секция символов дампа — идентичность той загрузки (строка 10).
+        if let Some(sym) = modsym_lookup(&dump_modules, &dump_symbols, probe, addr) {
+            return Some(sym);
+        }
+        if let Some(m) = diag.modules.iter().find(|m| probe >= m.start && probe < m.end) {
+            let exact = current_modules.iter().any(|c| c.name == m.name_str() && c.image_hash == m.image_hash);
+            return if exact { module_symbol(m, probe.wrapping_sub(m.base)) } else { None };
+        }
+        if !names {
+            return None;
+        }
+        let translated = probe.wrapping_sub(h.kaslr_slide).wrapping_add(current_slide);
+        lookup(translated).map(|(name, off)| format!("{}+{:#x}", name, off + u64::from(is_return)))
+    };
+    if h.version >= 3 {
         // Slide той загрузки: оператор консоли видит его в dumpcat
         // (дамп и так помечен чувствительным ниже).
         out.push(format!("  kaslr slide: {:#x} (dump boot)", h.kaslr_slide));
@@ -724,21 +1135,27 @@ pub(super) fn render<'a>(
         out.push(line);
     }
     out.push(format!("  CR0 {:#x}  CR2 {:#x}  CR3 {:#x}  CR4 {:#x}", h.cr[0], h.cr[1], h.cr[2], h.cr[3]));
+    // 15.5 строка 10: модули, загруженные на момент краша, и их символы
+    // из секции дампа — точная идентичность той загрузки, поэтому имена
+    // модулей показываются и при несовпадении build-id ядра.
+    if !dump_modules.is_empty() {
+        let list: Vec<String> = dump_modules
+            .iter()
+            .map(|(name, start, end)| format!("{} {:#x}-{:#x}", name, start, end))
+            .collect();
+        out.push(format!("  modules at crash: {}", list.join(", ")));
+    }
     let frames = (h.frames as usize).min(MAX_FRAMES);
     out.push(format!("  backtrace ({} frames):", frames));
     for (i, ret) in h.backtrace[..frames].iter().enumerate() {
         // Кадр #0 — сам RIP, остальные — адреса возврата (имя по addr - 1).
-        // WP10.3.3: адрес записан при slide дампа; имя ищется по адресу
-        // той же функции в текущей загрузке.
-        let probe = if i == 0 { *ret } else { ret.wrapping_sub(1) }
-            .wrapping_sub(h.kaslr_slide)
-            .wrapping_add(current_slide);
-        match if names { lookup(probe) } else { None } {
-            Some((name, off)) => {
-                out.push(format!("    #{:<2} {:#018x} {}+{:#x}", i, ret, name, off + u64::from(i != 0)))
-            }
+        match symbolize(*ret, i != 0) {
+            Some(name) => out.push(format!("    #{:<2} {:#018x} {}", i, ret, name)),
             None => out.push(format!("    #{:<2} {:#018x}", i, ret)),
         }
+    }
+    if h.version >= DIAG_VERSION {
+        render_diag(&mut out, &h, &diag, current_modules, &symbolize);
     }
     let section = |off: u32, len: u32| -> &[u8] {
         let (o, l) = (off as usize, len as usize);
@@ -762,4 +1179,77 @@ pub(super) fn render<'a>(
         out.push(format!("    | {}", line));
     }
     Some(out)
+}
+
+/// Секция диагностики v4: стеки всех захваченных CPU, задачи, модули.
+fn render_diag(
+    out: &mut Vec<String>,
+    h: &DumpHeader,
+    diag: &Diag,
+    current_modules: &[CurrentModule],
+    symbolize: &dyn Fn(u64, bool) -> Option<String>,
+) {
+    let others = diag.cpus.iter().filter(|c| c.method != CPU_INITIATOR).count();
+    out.push(format!(
+        "  cpus: {} captured ({} other halted{})",
+        diag.cpus.len(),
+        others,
+        if h.diag_flags & DIAG_CPUS_INCOMPLETE != 0 { ", INCOMPLETE" } else { "" }
+    ));
+    for c in &diag.cpus {
+        let method = match c.method {
+            CPU_INITIATOR => "initiator",
+            CPU_VIA_IPI => "stop-ipi",
+            _ => "nmi",
+        };
+        let pid = if c.pid == PID_UNKNOWN { String::from("?") } else { format!("{}", c.pid) };
+        let rip_name = symbolize(c.rip, false).map(|n| format!(" {}", n)).unwrap_or_default();
+        out.push(format!(
+            "  cpu {}: pid {} via {} rip {:#018x}{} rsp {:#018x} rbp {:#018x} rflags {:#x}",
+            c.slot, pid, method, c.rip, rip_name, c.rsp, c.rbp, c.rflags
+        ));
+        for (i, ret) in c.backtrace[..(c.frames as usize).min(CPU_FRAMES)].iter().enumerate() {
+            match symbolize(*ret, i != 0) {
+                Some(name) => out.push(format!("    cpu{} #{:<2} {:#018x} {}", c.slot, i, ret, name)),
+                None => out.push(format!("    cpu{} #{:<2} {:#018x}", c.slot, i, ret)),
+            }
+        }
+    }
+    if h.diag_flags & DIAG_TASKS_UNAVAILABLE != 0 {
+        out.push(String::from(
+            "  tasks: unavailable (scheduler lock was held by a halted CPU; not guessed)",
+        ));
+    } else {
+        out.push(format!(
+            "  tasks: {} captured{}",
+            diag.tasks.len(),
+            if h.diag_flags & DIAG_TASKS_TRUNCATED != 0 { " (TRUNCATED)" } else { "" }
+        ));
+        for t in &diag.tasks {
+            out.push(format!(
+                "  task pid {} ppid {} uid {} gid {} cpu {} {}{} {}",
+                t.pid, t.parent, t.uid, t.gid, t.home_cpu, t.state_label(),
+                if t.state & 0x100 != 0 { "/stopped" } else { "" },
+                t.name_str()
+            ));
+        }
+    }
+    if h.diag_flags & DIAG_MODULES_UNAVAILABLE != 0 {
+        out.push(String::from(
+            "  modules: unavailable (module table lock was held by a halted CPU; not guessed)",
+        ));
+    } else {
+        out.push(format!("  modules: {} loaded at crash", diag.modules.len()));
+        for m in &diag.modules {
+            let identity = match current_modules.iter().find(|c| c.name == m.name_str()) {
+                Some(c) if c.image_hash == m.image_hash => "identity match (loaded)",
+                Some(_) => "identity MISMATCH (loaded image differs; symbols not substituted)",
+                None => "not loaded (symbols not substituted)",
+            };
+            out.push(format!(
+                "  module {}: {:#x}..{:#x} image fnv1a64:{:016x} {}",
+                m.name_str(), m.start, m.end, m.image_hash, identity
+            ));
+        }
+    }
 }

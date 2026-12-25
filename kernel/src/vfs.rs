@@ -1,6 +1,8 @@
 //! Виртуальная файловая система COS.
 //!
-//! * Единственный том — FAT16/FAT32 поверх ATA PIO ([`crate::ata`]).
+//! * Корневой том — FAT16/FAT32 поверх первого найденного диска; поверх
+//!   него таблица монтирования дополнительных томов ([`mounts`], строка 13
+//!   реестра 15.5): пути разрешаются по самому длинному префиксу точки.
 //! * Том защищён [`Mutex`]: дисковые операции не запрещают прерывания,
 //!   конкурирующие задачи уступают процессор.
 //! * [`FileTable`] — таблица дескрипторов задачи; клонируется при `fork`.
@@ -8,6 +10,7 @@
 //! * Ошибки драйвера переводятся в errno ABI в одном месте — [`errno_of`].
 
 pub mod mapped;
+mod mounts;
 pub(crate) mod create_new;
 #[cfg(feature = "wp163-gpt-metadata")]
 mod gpt_metadata;
@@ -21,6 +24,7 @@ use root_volume::{AccessError, Registry, RootVolume};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::format;
+use alloc::sync::Arc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -275,9 +279,12 @@ pub fn init() -> Result<(String, String), &'static str> {
         // WP6.7: том, закрытый не чисто (паника, сброс питания), проверяем до работы.
         if fs.is_dirty().map_err(|e| e.as_str())? {
             crate::log_warn!("volume dirty: checking FAT");
-            let (lost, cross) = fs.fsck().map_err(|e| e.as_str())?;
+            let report = fs.fsck_report().map_err(|e| e.as_str())?;
             fs.set_clean(true).map_err(|e| e.as_str())?;
-            crate::log_ok!("fsck: {} lost cluster(s) freed, {} cross-link(s) found", lost, cross);
+            crate::log_ok!(
+                "fsck: {} lost cluster(s) freed, {} cross-link(s) repaired, {} directory repair(s)",
+                report.lost_freed, report.cross_links, report.dir_repairs
+            );
         }
         // Том снова «в работе»: чистой метка станет только при выключении.
         fs.set_clean(false).map_err(|e| e.as_str())?;
@@ -341,13 +348,160 @@ pub fn disk_bench(total: usize) -> Result<(u64, u64), i64> {
     })
 }
 
+/// 15.5 row12: диагностика и счётчики активного накопителя для `storage`.
+pub fn storage_report() -> String {
+    let Some(disk) = raw_disk() else { return String::from("storage: no disk"); };
+    match disk {
+        Disk::Ahci(_) => { let st = ahci::stats(); format!(
+            "storage: ahci0 port {} sectors {} cmds {} read-sectors {} write-sectors {} max-sectors-per-cmd {} flushes {} errors {} irq-waits {} irqs {}",
+            st.port, st.sectors, st.cmds, st.read_sectors, st.write_sectors,
+            st.max_sectors, st.flushes, st.errors, st.irq_waits, st.irqs) }
+        Disk::Virtio(_) => { let st = virtio::stats(); format!(
+            "storage: virtio0 legacy queue {} sectors {} reqs {} read-sectors {} write-sectors {} max-sectors-per-req {} flushes {} errors {} irq-waits {} irqs {} flush-feature {} irq {} host-features {:#x}",
+            st.queue, st.sectors, st.reqs, st.read_sectors, st.write_sectors,
+            st.max_sectors, st.flushes, st.errors, st.irq_waits, st.irqs,
+            st.flush, if st.irq_on { "msi-x" } else { "polling" }, st.host_features) }
+        Disk::Nvme(_) => { let st = nvme::stats();
+            let diag = nvme::diag().map(|d| {
+                let trim = |b: &[u8]| String::from(core::str::from_utf8(b).unwrap_or("?").trim());
+                format!(" model '{}' serial '{}' fw '{}' vid {:#06x} mdts {} oacs {:#x} sqes {:#x} cqes {:#x} namespaces {} ns1-capacity {} ns1-used {} nlbaf {} flbas {}",
+                    trim(&d.model), trim(&d.serial), trim(&d.firmware), d.vid, d.mdts,
+                    d.oacs, d.sqes, d.cqes, d.namespaces, d.ns_capacity, d.ns_used,
+                    d.nlbaf, d.flbas)
+            }).unwrap_or_default();
+            format!(
+            "storage: nvme0 ns1 sectors {} cmds {} read-sectors {} write-sectors {} max-sectors-per-cmd {} flushes {} errors {} irq-waits {} irqs {} irq {}{}",
+            st.sectors, st.cmds, st.read_sectors, st.write_sectors, st.max_sectors,
+            st.flushes, st.errors, st.irq_waits, st.irqs,
+            if st.irq_on { "msi-x" } else { "polling" }, diag) }
+        Disk::Ata(_) => String::from("storage: ata0 (PIO fallback, no counters)"),
+    }
+}
+
+fn storage_capacity(disk: Disk) -> u64 {
+    match disk {
+        Disk::Ahci(_) => ahci::stats().sectors,
+        Disk::Virtio(_) => virtio::capacity_sectors(),
+        Disk::Nvme(_) => nvme::capacity_sectors(),
+        Disk::Ata(_) => 0,
+    }
+}
+fn storage_transport(disk: Disk) -> &'static str {
+    match disk { Disk::Ahci(_) => "ahci", Disk::Virtio(_) => "virtio",
+        Disk::Nvme(_) => "nvme", Disk::Ata(_) => "ata" }
+}
+/// (max-sectors, irq-waits, flushes, errors) активного драйвера.
+fn storage_counters(disk: Disk) -> (u64, u64, u64, u64) {
+    match disk {
+        Disk::Ahci(_) => { let s = ahci::stats(); (s.max_sectors, s.irq_waits, s.flushes, s.errors) }
+        Disk::Virtio(_) => { let s = virtio::stats(); (s.max_sectors, s.irq_waits, s.flushes, s.errors) }
+        Disk::Nvme(_) => { let s = nvme::stats(); (s.max_sectors, s.irq_waits, s.flushes, s.errors) }
+        Disk::Ata(_) => (0, 0, 0, 0),
+    }
+}
+
+/// 15.5 row12: матрица накопителя в госте на одноразовом образе смоука:
+/// большой файл (1 МиБ) запись -> sync/FLUSH -> чтение через ФС -> холодное
+/// сырое чтение секторов файла мимо кэша FAT -> ошибки чтения/записи за
+/// концом диска. Файл удаляется, том снова sync-ится.
+pub fn storage_test() -> Result<String, i64> {
+    if live_ram() { return Err(errno::EROFS); }
+    let disk = raw_disk().ok_or(errno::EIO)?;
+    let transport = storage_transport(disk);
+    let (_, irq0, flush0, err0) = storage_counters(disk);
+    const SIZE: usize = 1024 * 1024;
+    let mut data = alloc::vec![0u8; SIZE];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(31) ^ (i as u32 >> 8) ^ 0x5A) as u8;
+    }
+    let fnv = |bytes: &[u8]| bytes.iter().fold(0xcbf29ce484222325u64,
+        |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let want = fnv(&data);
+    write_file("/", "/big155.bin", &data, false)?;
+    sync()?;
+    let back = read_all("/", "/big155.bin")?;
+    if back.len() != SIZE || fnv(&back) != want { return Err(errno::EIO); }
+    // Холодное чтение: сырые секторы файла напрямую с устройства, мимо
+    // кэша FAT (кэш мог отдать копию из RAM и ничего не доказать о диске).
+    let sectors = file_sectors("/", "/big155.bin")?;
+    if sectors.len() * 512 < SIZE { return Err(errno::EIO); }
+    let mut raw = raw_disk().ok_or(errno::EIO)?;
+    let mut cold = alloc::vec![0u8; sectors.len() * 512];
+    let mut at = 0usize;
+    while at < sectors.len() {
+        let mut run = 1usize;
+        while at + run < sectors.len() && run < 128
+            && sectors[at + run] == sectors[at] + run as u64 { run += 1; }
+        raw.read_sectors(sectors[at], &mut cold[at * 512..(at + run) * 512])
+            .map_err(errno_of)?;
+        at += run;
+    }
+    if fnv(&cold[..SIZE]) != want { return Err(errno::EIO); }
+    // Ошибки: чтение и запись за концом диска обязаны отказать, а не
+    // молча succeed/завернуть LBA. Образ смоука одноразовый.
+    let capacity = storage_capacity(disk);
+    // LBA на границе LBA48: запись сразу за концом raw-образа QEMU может
+    // «расширить» файл на хосте вместо ошибки (AHCI), поэтому проверяем
+    // заведомо недостижимый LBA, который обязан отклонить любой транспорт.
+    let far = (1u64 << 48) - 1;
+    let mut sector = [0u8; 512];
+    let read_err = capacity > 0 && capacity < far && raw.read_sector(far, &mut sector).is_err();
+    let write_err = capacity > 0 && capacity < far && raw.write_sector(far, &[0xA5; 512]).is_err();
+    // Файл остаётся: `storage check` после холодной перезагрузки доказывает
+    // сохранность после FLUSH и удаляет его.
+    let (max_sectors, irq1, flush1, err1) = storage_counters(disk);
+    if !read_err || !write_err { return Err(errno::EIO); }
+    Ok(format!(
+        "storage test: {} {} bytes write+flush+read+cold-raw ok fnv {:#018x} max-sectors-per-req {} irq-waits-delta {} flushes-delta {} errors-delta {} out-of-range read/write rejected",
+        transport, SIZE, want, max_sectors, irq1 - irq0, flush1 - flush0, err1 - err0))
+}
+
+/// 15.5 row12: проверка файла `storage test` после холодной перезагрузки:
+/// чтение через ФС и сырое чтение секторов, затем удаление и sync.
+pub fn storage_check() -> Result<String, i64> {
+    if live_ram() { return Err(errno::EROFS); }
+    let disk = raw_disk().ok_or(errno::EIO)?;
+    const SIZE: usize = 1024 * 1024;
+    let mut data = alloc::vec![0u8; SIZE];
+    for (i, b) in data.iter_mut().enumerate() {
+        *b = ((i as u32).wrapping_mul(31) ^ (i as u32 >> 8) ^ 0x5A) as u8;
+    }
+    let fnv = |bytes: &[u8]| bytes.iter().fold(0xcbf29ce484222325u64,
+        |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
+    let want = fnv(&data);
+    let back = read_all("/", "/big155.bin")?;
+    if back.len() != SIZE || fnv(&back) != want { return Err(errno::EIO); }
+    let sectors = file_sectors("/", "/big155.bin")?;
+    let mut raw = raw_disk().ok_or(errno::EIO)?;
+    let mut cold = alloc::vec![0u8; sectors.len() * 512];
+    let mut at = 0usize;
+    while at < sectors.len() {
+        let mut run = 1usize;
+        while at + run < sectors.len() && run < 128
+            && sectors[at + run] == sectors[at] + run as u64 { run += 1; }
+        raw.read_sectors(sectors[at], &mut cold[at * 512..(at + run) * 512])
+            .map_err(errno_of)?;
+        at += run;
+    }
+    if cold.len() < SIZE || fnv(&cold[..SIZE]) != want { return Err(errno::EIO); }
+    unlink("/", "/big155.bin")?;
+    sync()?;
+    Ok(format!("storage check: {} cold-boot file ok fnv {:#018x}",
+        storage_transport(disk), want))
+}
+
 /// WP9.8a: создаёт/пересоздаёт файл резерва заданного размера без записи
 /// данных (кластеры выделены, содержимое не определено — см. fat preallocate).
 pub fn reserve_file(cwd: &str, path: &str, size: u32) -> Result<(), i64> {
     let abs = resolve(cwd, path);
     with_volume(|fs| {
+        mapped::reap_orphans(fs);
         let mut entry = fs.open_or_create(&abs, true).map_err(errno_of)?;
-        fs.preallocate(&mut entry, size).map_err(errno_of)
+        fs.preallocate(&mut entry, size).map_err(errno_of)?;
+        if let Some(obj) = mapped::live_object(&entry) {
+            obj.note(&entry);
+        }
+        Ok(())
     })
 }
 
@@ -407,11 +561,15 @@ pub fn resolve(cwd: &str, path: &str) -> String {
 pub enum Pseudo {
     Null,
     Zero,
+    Full,
+    Urandom,
     Meminfo,
     Tasks,
     Kaslr,
+    Interrupts,
     #[cfg(feature = "volume-inventory")]
     Volumes,
+    Mounts,
 }
 
 impl Pseudo {
@@ -420,11 +578,15 @@ impl Pseudo {
         match self {
             Pseudo::Null => "null",
             Pseudo::Zero => "zero",
+            Pseudo::Full => "full",
+            Pseudo::Urandom => "urandom",
             Pseudo::Meminfo => "meminfo",
             Pseudo::Tasks => "tasks",
             Pseudo::Kaslr => "kaslr",
+            Pseudo::Interrupts => "interrupts",
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => "volumes",
+            Pseudo::Mounts => "mounts",
         }
     }
 
@@ -435,9 +597,11 @@ impl Pseudo {
             Pseudo::Meminfo => Some(proc_meminfo()),
             Pseudo::Tasks => Some(proc_tasks()),
             Pseudo::Kaslr => Some(crate::kaslr::proc_text()),
+            Pseudo::Interrupts => Some(crate::interrupts::proc_interrupts()),
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => Some(String::from(proc_volumes())),
-            Pseudo::Null | Pseudo::Zero => None,
+            Pseudo::Mounts => Some(proc_mounts()),
+            Pseudo::Null | Pseudo::Zero | Pseudo::Full | Pseudo::Urandom => None,
         }
     }
 
@@ -446,6 +610,9 @@ impl Pseudo {
         #[cfg(feature = "volume-inventory")]
         if self == Pseudo::Volumes {
             return proc_volumes().len() as u32;
+        }
+        if self == Pseudo::Mounts {
+            return proc_mounts().len() as u32;
         }
         self.content().map_or(0, |c| c.len()) as u32
     }
@@ -460,9 +627,13 @@ fn pseudo_of(abs: &str) -> Option<Pseudo> {
     Some(match abs {
         "/dev/null" => Pseudo::Null,
         "/dev/zero" => Pseudo::Zero,
+        "/dev/full" => Pseudo::Full,
+        "/dev/urandom" => Pseudo::Urandom,
         "/proc/meminfo" => Pseudo::Meminfo,
         "/proc/tasks" => Pseudo::Tasks,
         "/proc/kaslr" => Pseudo::Kaslr,
+        "/proc/mounts" => Pseudo::Mounts,
+        "/proc/interrupts" => Pseudo::Interrupts,
         _ => return None,
     })
 }
@@ -477,6 +648,25 @@ fn is_volumes_path(abs: &str) -> bool {
 #[cfg(feature = "volume-inventory")]
 fn proc_volumes() -> &'static str {
     VOLUMES_TEXT.get().map_or("Volumes: root mount unavailable; no devices scanned\n", String::as_str)
+}
+
+/// Путь внутри зарезервированных псевдокаталогов `/dev` и `/proc` (регистр
+/// не важен, как у FAT): неизвестные имена там не падают на корневой том и
+/// не создают теневых файлов.
+fn pseudo_namespace(abs: &str) -> bool {
+    let lower = abs.to_ascii_lowercase();
+    lower == "/dev" || lower.starts_with("/dev/") || lower == "/proc" || lower.starts_with("/proc/")
+}
+
+/// Таблица монтирования текстом (`/proc/mounts`, shell `mount`): корень,
+/// псевдофайловые системы и дополнительные тома. Права: `/proc` только
+/// чтение, `/dev` — устройства с собственной семантикой каждого файла.
+pub fn proc_mounts() -> String {
+    let mut text = String::from("/ root fat rw\n/dev devfs rw\n/proc procfs ro\n");
+    for (point, source, label) in mounts::list() {
+        text.push_str(&format!("{point} {source} fat16 rw ({label})\n"));
+    }
+    text
 }
 
 /// Запись каталога для псевдофайла или псевдокаталога.
@@ -538,29 +728,67 @@ fn proc_tasks() -> String {
     s
 }
 
-/// Открытый файл: запись каталога, позиция и флаги.
-#[derive(Clone)]
+/// Открытый файл: запись каталога, позиция и флаги. Для файла
+/// дополнительного тома `mount` — id тома таблицы монтирования; клон
+/// берёт ещё одну ссылку тома, уничтожение — снимает, поэтому
+/// размонтирование с открытым файлом честно получает `EBUSY`.
 pub struct OpenFile {
     pub entry: DirEntry,
     pub pos: u64,
     pub flags: u64,
     /// WP6.5: псевдофайл `/dev`/`/proc`, обслуживаемый VFS без диска.
     pub pseudo: Option<Pseudo>,
+    /// 15.5 строка 3: идентичность открытого файла; переживает unlink.
+    /// `None` у псевдофайлов и файлов дополнительных томов (объекты и
+    /// общие страницы живут только на корне).
+    pub object: Option<Arc<mapped::FileObject>>,
+    /// Том таблицы монтирования; `None` — корень или псевдофайл.
+    pub mount: Option<u32>,
+    /// 15.5 строка 11: это `/crash.dmp` корня (сырая RAM). Гейт не только
+    /// на open: fd, открытый root и унаследованный через fork+setuid,
+    /// не должен читаться/писаться/ммапиться не-root владельцем.
+    pub crash_dump: bool,
+}
+
+impl Clone for OpenFile {
+    fn clone(&self) -> Self {
+        if let Some(id) = self.mount {
+            mounts::add_ref(id);
+        }
+        OpenFile {
+            entry: self.entry.clone(),
+            pos: self.pos,
+            flags: self.flags,
+            pseudo: self.pseudo,
+            object: self.object.clone(),
+            mount: self.mount,
+            crash_dump: self.crash_dump,
+        }
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        if let Some(id) = self.mount {
+            mounts::drop_ref(id);
+        }
+    }
 }
 
 /// Дескриптор: стандартный поток, файл, UDP-сокет или конец канала.
-/// Внимание (WP6.6): уничтожение `Pipe` будит ждущих и берёт замок
-/// планировщика — не уничтожать дескрипторы под `scheduler::with_current`.
+/// Внимание (WP6.6, 15.5 строка 6): уничтожение `Pipe`/сокета будит
+/// ждущих и берёт замок планировщика — не уничтожать дескрипторы под
+/// `scheduler::with_current`.
 #[derive(Clone)]
 pub enum Handle {
     Stdin,
     Stdout,
     Stderr,
     File(OpenFile),
-    /// WP1.4: идентификатор UDP-сокета в `net::socket`.
-    Socket(u32),
-    /// WP7.1: идентификатор TCP-соединения в `net::tcp`.
-    Stream(u32),
+    /// WP1.4 + 15.5 строка 6: UDP-сокет со счётчиком ссылок дескрипторов.
+    Socket(crate::net::socket::SocketEnd),
+    /// WP7.1 + 15.5 строка 6: TCP-соединение со счётчиком ссылок.
+    Stream(crate::net::tcp::StreamEnd),
     /// WP6.6: конец канала.
     Pipe(crate::pipe::PipeEnd),
 }
@@ -633,35 +861,102 @@ impl FileTable {
     }
 }
 
+/// Снимает PTE за EOF после усечения (вне мьютекса тома: zap берёт SCHED).
+fn scheduler_zap(obj: &mapped::FileObject) {
+    crate::scheduler::zap_mapped(obj.id, mapped::first_page_past_eof(obj.size()));
+}
+
+/// Открытие на конкретном томе (корень или таблица монтирования).
+/// Объект открытого файла (строка 3) создаётся только на корне: ключ
+/// реестра — позиция записи каталога, у дополнительного тома она могла
+/// бы совпасть с корневой, а общие страницы читаются через корневой том.
+/// Возвращает файл и объект усечённого отображённого файла: вызывающий
+/// снимает PTE за EOF после освобождения мьютекса тома.
+fn open_on<D: BlockDevice>(
+    fs: &mut FatFs<D>,
+    abs: &str,
+    flags: u64,
+    mount: Option<u32>,
+    crash_dump: bool,
+) -> Result<(OpenFile, Option<Arc<mapped::FileObject>>), i64> {
+    let mut entry = match fs.lookup(abs) {
+        Ok(e) => e,
+        Err(FatError::NotFound) if flags & O_CREAT != 0 => fs.create(abs, false).map_err(errno_of)?,
+        Err(e) => return Err(errno_of(e)),
+    };
+    if entry.is_dir() {
+        return Err(errno::EISDIR);
+    }
+    let object = if mount.is_none() { mapped::object_for(&entry) } else { None };
+    let mut truncated = None;
+    if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
+        // Строка 3: усечение отображённого файла разрешено (не EBUSY).
+        fs.truncate(&mut entry, 0).map_err(errno_of)?;
+        if let Some(obj) = &object {
+            mapped::note_truncate(obj, &entry);
+            truncated = Some(obj.clone());
+        }
+    }
+    let pos = if flags & O_APPEND != 0 { u64::from(entry.size) } else { 0 };
+    Ok((OpenFile { entry, pos, flags, pseudo: None, object, mount, crash_dump }, truncated))
+}
+
+/// 15.5 строка 11: `/crash.dmp` содержит сырую RAM с возможными
+/// секретами процессов. dumpcat уже root-only (WP10.6.2), но сам файл
+/// нельзя читать/писать/удалять в обход него: не-root вызывающий
+/// получает EPERM на open/unlink (FAT регистронезависима — сверка тоже).
+/// Ранняя загрузка без планировщика (`current_uid() == None`) — доверенный
+/// контекст ядра, ring-3 всегда имеет задачу и обойти гейт не может.
+/// Общие права на файлы — WP10.6.4, здесь только чувствительный дамп.
+fn crash_dump_denied(abs: &str) -> bool {
+    abs.eq_ignore_ascii_case("/crash.dmp")
+        && crate::scheduler::current_uid().is_some_and(|uid| uid != 0)
+}
+
 /// Открывает файл по пути относительно `cwd`.
 pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
     let abs = resolve(cwd, path);
+    if crash_dump_denied(&abs) {
+        return Err(errno::EPERM);
+    }
     if let Some(p) = pseudo_of(&abs) {
+        // Права /proc: только чтение, без O_CREAT/O_TRUNC и записи.
+        // Устройства /dev открываются по своей семантике файла.
+        let proc_file = abs.starts_with("/proc/");
+        if proc_file && flags != O_RDONLY {
+            return Err(errno::EPERM);
+        }
         #[cfg(feature = "volume-inventory")]
         if p == Pseudo::Volumes && flags != O_RDONLY {
             return Err(errno::EPERM);
         }
         let entry = pseudo_entry(p.name(), false, p.size());
-        return Ok(OpenFile { entry, pos: 0, flags, pseudo: Some(p) });
+        return Ok(OpenFile { entry, pos: 0, flags, pseudo: Some(p), object: None, mount: None, crash_dump: false });
     }
-    with_volume(|fs| {
-        let mut entry = match fs.lookup(&abs) {
-            Ok(e) => e,
-            Err(FatError::NotFound) if flags & O_CREAT != 0 => fs.create(&abs, false).map_err(errno_of)?,
-            Err(e) => return Err(errno_of(e)),
-        };
-        if entry.is_dir() {
-            return Err(errno::EISDIR);
-        }
-        if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
-            if mapped::busy(&entry) {
-                return Err(errno::EBUSY);
+    if pseudo_namespace(&abs) {
+        return Err(errno::ENOENT);
+    }
+    if let Some((id, inner)) = mounts::route(&abs) {
+        return mounts::with_mount_ref(id, |fs| {
+            open_on(fs, &inner, flags, Some(id), false).map(|(of, _)| of)
+        });
+    }
+    // Строка 3: усечение отображённого файла разрешено; после
+    // освобождения тома снимаем PTE за новым EOF во всех задачах.
+    let crash_dump = abs.eq_ignore_ascii_case("/crash.dmp");
+    let result = with_volume(|fs| {
+        mapped::reap_orphans(fs);
+        open_on(fs, &abs, flags, None, crash_dump)
+    });
+    match result {
+        Ok((of, truncated)) => {
+            if let Some(obj) = &truncated {
+                scheduler_zap(obj);
             }
-            fs.truncate(&mut entry, 0).map_err(errno_of)?;
+            Ok(of)
         }
-        let pos = if flags & O_APPEND != 0 { u64::from(entry.size) } else { 0 };
-        Ok(OpenFile { entry, pos, flags, pseudo: None })
-    })
+        Err(e) => Err(e),
+    }
 }
 
 /// Читает из файла с текущей позиции.
@@ -669,11 +964,21 @@ pub fn read(of: &mut OpenFile, buf: &mut [u8]) -> Result<usize, i64> {
     if of.flags & O_ACCMODE == O_WRONLY {
         return Err(errno::EBADF);
     }
+    if of.crash_dump && crate::scheduler::current_uid().is_some_and(|uid| uid != 0) {
+        return Err(errno::EPERM);
+    }
     if let Some(p) = of.pseudo {
         let n = match p {
             Pseudo::Null => 0,
-            Pseudo::Zero => {
+            Pseudo::Zero | Pseudo::Full => {
                 buf.fill(0);
+                buf.len()
+            }
+            Pseudo::Urandom => {
+                for chunk in buf.chunks_mut(8) {
+                    let bytes = crate::aslr::random_u64().to_le_bytes();
+                    chunk.copy_from_slice(&bytes[..chunk.len()]);
+                }
                 buf.len()
             }
             #[cfg(feature = "volume-inventory")]
@@ -684,24 +989,39 @@ pub fn read(of: &mut OpenFile, buf: &mut [u8]) -> Result<usize, i64> {
                 buf[..n].copy_from_slice(&content[start..start + n]);
                 n
             }
-            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr => {
+            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr | Pseudo::Mounts | Pseudo::Interrupts => {
                 let content = p.content().unwrap_or_default();
-                let start = (of.pos as usize).min(content.len());
+                let start = usize::try_from(of.pos).unwrap_or(usize::MAX).min(content.len());
                 let data = &content.as_bytes()[start..];
                 let n = data.len().min(buf.len());
                 buf[..n].copy_from_slice(&data[..n]);
                 n
             }
         };
-        of.pos += n as u64;
+        of.pos = of.pos.saturating_add(n as u64);
+        return Ok(n);
+    }
+    if let Some(id) = of.mount {
+        let n = mounts::with_mount(id, |fs| {
+            if let Ok(fresh) = fs.refresh(&of.entry) {
+                of.entry = fresh;
+            }
+            fs.read_file(&of.entry, of.pos, buf).map_err(errno_of)
+        })?;
+        of.pos = of.pos.saturating_add(n as u64);
         return Ok(n);
     }
     let n = with_volume(|fs| {
-        if let Ok(fresh) = fs.refresh(&of.entry) {
+        mapped::reap_orphans(fs);
+        if let Some(obj) = &of.object {
+            of.entry = mapped::fresh_entry(fs, obj)?;
+        } else if let Ok(fresh) = fs.refresh(&of.entry) {
             of.entry = fresh;
         }
         let n = fs.read_file(&of.entry, of.pos, buf).map_err(errno_of)?;
-        mapped::overlay(&of.entry, of.pos, &mut buf[..n]);
+        if let Some(obj) = &of.object {
+            mapped::overlay(obj, of.pos, &mut buf[..n]);
+        }
         Ok(n)
     })?;
     of.pos += n as u64;
@@ -713,25 +1033,55 @@ pub fn write(of: &mut OpenFile, data: &[u8]) -> Result<usize, i64> {
     if of.flags & O_ACCMODE == O_RDONLY {
         return Err(errno::EBADF);
     }
+    if of.crash_dump && crate::scheduler::current_uid().is_some_and(|uid| uid != 0) {
+        return Err(errno::EPERM);
+    }
     if let Some(p) = of.pseudo {
-        // WP6.5: /dev/null и /dev/zero поглощают запись; /proc только читается.
+        // WP6.5: /dev/null и /dev/zero поглощают запись, /dev/full честно
+        // отвечает ENOSPC, /dev/urandom запись игнорирует; /proc — EPERM.
         return match p {
-            Pseudo::Null | Pseudo::Zero => Ok(data.len()),
-            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr => Err(errno::EPERM),
+            Pseudo::Null | Pseudo::Zero | Pseudo::Urandom => Ok(data.len()),
+            Pseudo::Full => Err(errno::ENOSPC),
+            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr | Pseudo::Mounts | Pseudo::Interrupts => Err(errno::EPERM),
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => Err(errno::EPERM),
         };
     }
+    if let Some(id) = of.mount {
+        let n = mounts::with_mount(id, |fs| {
+            if let Ok(fresh) = fs.refresh(&of.entry) {
+                of.entry = fresh;
+            }
+            if of.flags & O_APPEND != 0 {
+                of.pos = u64::from(of.entry.size);
+            }
+            fs.write_file(&mut of.entry, of.pos, data).map_err(errno_of)
+        })?;
+        of.pos = of.pos.saturating_add(n as u64);
+        return Ok(n);
+    }
     let n = with_volume(|fs| {
-        // Размер мог измениться через другой дескриптор — перечитываем запись.
-        if let Ok(fresh) = fs.refresh(&of.entry) {
+        mapped::reap_orphans(fs);
+        // Размер мог измениться через другой дескриптор — перечитываем запись;
+        // detached-объект пишется в удержанную цепочку без записи каталога.
+        if let Some(obj) = &of.object {
+            of.entry = mapped::fresh_entry(fs, obj)?;
+        } else if let Ok(fresh) = fs.refresh(&of.entry) {
             of.entry = fresh;
         }
         if of.flags & O_APPEND != 0 {
             of.pos = u64::from(of.entry.size);
         }
-        let n = fs.write_file(&mut of.entry, of.pos, data).map_err(errno_of)?;
-        mapped::update(&of.entry, of.pos, &data[..n]);
+        let detached = of.object.as_ref().is_some_and(|o| o.is_detached());
+        let n = if detached {
+            fs.write_file_detached(&mut of.entry, of.pos, data)
+        } else {
+            fs.write_file(&mut of.entry, of.pos, data)
+        }.map_err(errno_of)?;
+        if let Some(obj) = &of.object {
+            obj.note(&of.entry);
+            mapped::update(obj, of.pos, &data[..n]);
+        }
         Ok(n)
     })?;
     of.pos += n as u64;
@@ -742,8 +1092,8 @@ pub fn write(of: &mut OpenFile, data: &[u8]) -> Result<usize, i64> {
 pub fn seek(of: &mut OpenFile, offset: i64, whence: u64) -> Result<u64, i64> {
     let base: i64 = match whence {
         SEEK_SET => 0,
-        SEEK_CUR => of.pos as i64,
-        SEEK_END => i64::from(of.entry.size),
+        SEEK_CUR => i64::try_from(of.pos).unwrap_or(i64::MAX),
+        SEEK_END => of.object.as_ref().map_or(i64::from(of.entry.size), |o| o.size() as i64),
         _ => return Err(errno::EINVAL),
     };
     let target = base.checked_add(offset).ok_or(errno::EINVAL)?;
@@ -760,6 +1110,18 @@ pub fn stat(cwd: &str, path: &str) -> Result<DirEntry, i64> {
     if let Some(e) = pseudo_stat(&abs) {
         return Ok(e);
     }
+    if pseudo_namespace(&abs) {
+        return Err(errno::ENOENT);
+    }
+    if let Some((id, inner)) = mounts::route(&abs) {
+        return mounts::with_mount(id, |fs| {
+            let mut entry = fs.lookup(&inner).map_err(errno_of)?;
+            if inner == "/" {
+                entry.name = String::from(abs.rsplit('/').next().unwrap_or("/"));
+            }
+            Ok(entry)
+        });
+    }
     with_volume(|fs| fs.lookup(&abs).map_err(errno_of))
 }
 
@@ -771,6 +1133,8 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
         return Ok(alloc::vec![
             pseudo_entry("null", false, Pseudo::Null.size()),
             pseudo_entry("zero", false, Pseudo::Zero.size()),
+            pseudo_entry("full", false, Pseudo::Full.size()),
+            pseudo_entry("urandom", false, Pseudo::Urandom.size()),
         ]);
     }
     if abs == "/proc" {
@@ -778,9 +1142,23 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
             pseudo_entry("meminfo", false, Pseudo::Meminfo.size()),
             pseudo_entry("tasks", false, Pseudo::Tasks.size()),
             pseudo_entry("kaslr", false, Pseudo::Kaslr.size()),
+            pseudo_entry("interrupts", false, Pseudo::Interrupts.size()),
             #[cfg(feature = "volume-inventory")]
             pseudo_entry("volumes", false, Pseudo::Volumes.size()),
+            pseudo_entry("mounts", false, Pseudo::Mounts.size()),
         ]);
+    }
+    if pseudo_namespace(&abs) {
+        return Err(errno::ENOENT);
+    }
+    if let Some((id, inner)) = mounts::route(&abs) {
+        return mounts::with_mount(id, |fs| {
+            let dir = fs.lookup(&inner).map_err(errno_of)?;
+            if !dir.is_dir() {
+                return Err(errno::ENOTDIR);
+            }
+            fs.read_dir(&dir).map_err(errno_of)
+        });
     }
     with_volume(|fs| {
         let dir = fs.lookup(&abs).map_err(errno_of)?;
@@ -799,22 +1177,50 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
 /// Удаляет файл или пустой каталог.
 pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
     let abs = resolve(cwd, path);
+    if crash_dump_denied(&abs) {
+        return Err(errno::EPERM);
+    }
     #[cfg(feature = "volume-inventory")]
     if is_volumes_path(&abs) { return Err(errno::EPERM); }
+    if pseudo_namespace(&abs) {
+        return Err(errno::EPERM);
+    }
+    if mounts::is_mount_point(&abs) {
+        return Err(errno::EBUSY);
+    }
+    if let Some((id, inner)) = mounts::route(&abs) {
+        return mounts::with_mount(id, |fs| fs.remove(&inner).map_err(errno_of));
+    }
     with_volume(|fs| {
+        mapped::reap_orphans(fs);
         let entry = fs.lookup(&abs).map_err(errno_of)?;
-        if mapped::busy(&entry) {
-            return Err(errno::EBUSY);
+        // 15.5 строка 3: живой открытый объект переживает unlink — имя и
+        // слот освобождаются сразу, цепочка удерживается до последнего
+        // дескриптора/отображения. Без живого объекта — обычное удаление.
+        match mapped::live_object(&entry) {
+            Some(obj) if !entry.is_dir() => {
+                obj.note(&entry);
+                fs.remove_keep_chain(&abs).map_err(errno_of)?;
+                mapped::detach(&obj);
+                Ok(())
+            }
+            _ => fs.remove(&abs).map_err(errno_of),
         }
-        fs.remove(&abs).map_err(errno_of)
     })
 }
 
 /// Создаёт каталог.
 pub fn mkdir(cwd: &str, path: &str) -> Result<(), i64> {
     let abs = resolve(cwd, path);
-    #[cfg(feature = "volume-inventory")]
-    if is_volumes_path(&abs) { return Err(errno::EPERM); }
+    if pseudo_namespace(&abs) {
+        return Err(errno::EPERM);
+    }
+    if mounts::is_mount_point(&abs) {
+        return Err(errno::EEXIST);
+    }
+    if let Some((id, inner)) = mounts::route(&abs) {
+        return mounts::with_mount(id, |fs| fs.create(&inner, true).map(|_| ()).map_err(errno_of));
+    }
     with_volume(|fs| fs.create(&abs, true).map(|_| ()).map_err(errno_of))
 }
 
@@ -823,21 +1229,40 @@ pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
     let abs = resolve(cwd, path);
     if let Some(p) = pseudo_of(&abs) {
         return match p {
-            // /dev/null пуст, а /dev/zero бесконечен: его читают порциями через read.
+            // /dev/null пуст; бесконечные источники (/dev/zero, /dev/full,
+            // /dev/urandom) целиком не читаются — только порциями через
+            // read с явной границей буфера вызывающего.
             Pseudo::Null => Ok(Vec::new()),
-            Pseudo::Zero => Err(errno::EINVAL),
-            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr => Ok(p.content().unwrap_or_default().into_bytes()),
+            Pseudo::Zero | Pseudo::Full | Pseudo::Urandom => Err(errno::EINVAL),
+            Pseudo::Meminfo | Pseudo::Tasks | Pseudo::Kaslr | Pseudo::Mounts | Pseudo::Interrupts => {
+                Ok(p.content().unwrap_or_default().into_bytes())
+            }
             #[cfg(feature = "volume-inventory")]
             Pseudo::Volumes => Ok(proc_volumes().as_bytes().to_vec()),
         };
     }
+    if pseudo_namespace(&abs) {
+        return Err(errno::ENOENT);
+    }
+    if let Some((id, inner)) = mounts::route(&abs) {
+        return mounts::with_mount(id, |fs| {
+            let entry = fs.lookup(&inner).map_err(errno_of)?;
+            if entry.is_dir() {
+                return Err(errno::EISDIR);
+            }
+            fs.read_all(&entry).map_err(errno_of)
+        });
+    }
     with_volume(|fs| {
+        mapped::reap_orphans(fs);
         let entry = fs.lookup(&abs).map_err(errno_of)?;
         if entry.is_dir() {
             return Err(errno::EISDIR);
         }
         let mut data = fs.read_all(&entry).map_err(errno_of)?;
-        mapped::overlay(&entry, 0, &mut data);
+        if let Some(obj) = mapped::live_object(&entry) {
+            mapped::overlay(&obj, 0, &mut data);
+        }
         Ok(data)
     })
 }
@@ -861,11 +1286,58 @@ pub fn volume_info() -> Result<(VolumeStats, String, (u64, u64), (u64, u64)), i6
     })
 }
 
-/// Явная команда sync: кэш FAT и ожидающий завершения барьер носителя,
-/// под одним замком тома. Это не commit протокола сохранения файла.
+/// Монтирует дополнительный том таблицы монтирования. Источник среза
+/// строки 13 — `ram` (свежий FAT16 в памяти); точка обязана существующим
+/// каталогом корневого тома, вложенные монтирования запрещены (`EINVAL`),
+/// занятая точка — `EBUSY`. RAM-том не пишет на диск, поэтому в Live/RAM
+/// разрешён и не нарушает барьер нуля записей корня.
+pub fn mount(cwd: &str, source: &str, point: &str) -> Result<String, i64> {
+    if source != "ram" {
+        return Err(errno::EINVAL);
+    }
+    let abs = resolve(cwd, point);
+    if abs == "/" {
+        return Err(errno::EINVAL);
+    }
+    if pseudo_namespace(&abs) {
+        return Err(errno::EPERM);
+    }
+    if mounts::is_mount_point(&abs) {
+        return Err(errno::EBUSY);
+    }
+    if mounts::route(&abs).is_some() {
+        return Err(errno::EINVAL);
+    }
+    let entry = stat("/", &abs)?;
+    if !entry.is_dir() {
+        return Err(errno::ENOTDIR);
+    }
+    mounts::mount_ram(&abs)
+}
+
+/// Безопасное размонтирование дополнительного тома (`EBUSY` при открытых
+/// файлах; sync и чистая метка до снятия из таблицы).
+pub fn unmount(cwd: &str, point: &str) -> Result<(), i64> {
+    let abs = resolve(cwd, point);
+    mounts::unmount(&abs)
+}
+
+/// Дополнительные тома таблицы: `(точка, источник, метка)`.
+pub fn mount_list() -> Vec<(String, String, String)> {
+    mounts::list()
+}
+
+/// Самотест строки 13 для `ktest mounts`.
+pub fn mounts_self_test() -> Result<String, String> {
+    mounts::self_test()
+}
+
+/// Явная команда sync: кэш FAT корня и дополнительных томов и ожидающий
+/// завершения барьер носителя корня. Это не commit протокола файла.
 pub fn sync() -> Result<(), i64> {
+    mounts::sync_all()?;
     if live_ram() {
-        // Нечего сбрасывать: записи отклонялись, кэш чист по построению.
+        // Корень не сбрасываем: записи отклонялись, кэш чист по построению.
         return Err(errno::EROFS);
     }
     with_volume(|fs| fs.sync_durable().map_err(|e| match e {
@@ -874,19 +1346,40 @@ pub fn sync() -> Result<(), i64> {
     }))
 }
 
-/// WP6.7: проверка тома; возвращает (освобождено кластеров, перекрёстных ссылок).
-pub fn fsck() -> Result<(u32, u32), i64> {
+/// WP6.7 + строка 13: проверка и ремонт тома с полным отчётом
+/// (потерянные, перекрёстные ссылки, ремонты каталогов).
+pub fn fsck() -> Result<fat::FsckReport, i64> {
     if live_ram() {
-        // fsck ремонтирует записью; в Live/RAM честный отказ.
+        // fsck ремонтирует записью; в Live/RAM честный отказ для корня.
         return Err(errno::EROFS);
     }
-    with_volume(|fs| fs.fsck().map_err(errno_of))
+    // Цепочка живого detached-объекта недостижима из каталога: fsck принял
+    // бы её за потерянную и освободил из-под открытого файла (строка 3).
+    if mapped::has_live_detached() {
+        return Err(errno::EBUSY);
+    }
+    with_volume(|fs| {
+        mapped::reap_orphans(fs);
+        fs.fsck_report().map_err(errno_of)
+    })
+}
+
+/// `fsck <точка>`: ремонт дополнительного тома таблицы монтирования.
+/// RAM-том диска не трогает, поэтому в Live/RAM разрешён.
+pub fn fsck_at(cwd: &str, point: &str) -> Result<fat::FsckReport, i64> {
+    let abs = resolve(cwd, point);
+    if !mounts::is_mount_point(&abs) {
+        return Err(errno::EINVAL);
+    }
+    let (id, _) = mounts::route(&abs).ok_or(errno::ENOENT)?;
+    mounts::with_mount(id, |fs| fs.fsck_report().map_err(errno_of))
 }
 
 /// Отсоединяет смонтированный FAT от обычного ввода-вывода и
 /// подтверждает оба барьера. Неуспех оставляет том в карантине;
 /// повтор этой же команды запускает сохранённый close, но не открывает том.
 pub fn shutdown() -> Result<(), ShutdownError> {
+    mounts::shutdown_all();
     if live_ram() {
         // Clean-метку не пишем: том не трогали, закрывать нечего.
         crate::log_warn!(
@@ -895,5 +1388,11 @@ pub fn shutdown() -> Result<(), ShutdownError> {
         );
         return Ok(());
     }
+    // Умершие detached-цепочки освобождаем до закрытия тома; живые
+    // отображения по-прежнему блокируют close (has_live_file_pages).
+    let _ = with_volume(|fs| {
+        mapped::reap_orphans(fs);
+        Ok(())
+    });
     root_volume::close_root(&VOLUME, mapped::has_live_file_pages)
 }

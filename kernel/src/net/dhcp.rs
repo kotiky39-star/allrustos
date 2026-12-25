@@ -1,5 +1,11 @@
 //! WP7.2: DHCP-клиент (RFC 2131) — DISCOVER/OFFER/REQUEST/ACK и продление аренды.
 //!
+//! Строка 14 реестра 15.5: NAK сразу перезапускает выбор адреса (раньше
+//! клиент зависал в Init до таймаута), из опции 6 берутся два DNS-сервера
+//! (основной и резервный), продление по T1 логируется отдельно. Ограничения:
+//! DECLINE/проверки конфликта адреса нет, при NAK/истечении аренды старый
+//! конфиг не сбрасывается до нового ACK, второй маршрутизатор не берётся.
+//!
 //! Сервер QEMU user-mode (slirp) слушает порт 67, клиент — 68. До аренды
 //! источник адреса 0.0.0.0, получатель 255.255.255.255 (флаг broadcast в
 //! BOOTP); после аренды продление идёт unicast серверу-арендодателю по T1,
@@ -11,14 +17,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::sync::SpinLock;
 use crate::time;
 
+use abi::net::{DHCP_MAGIC as MAGIC, parse_dhcp_reply};
+
 use super::{Config, DEFAULT_CONFIG, Ipv4, udp};
 
 /// Порт DHCP-сервера.
 pub const SERVER_PORT: u16 = 67;
 /// Порт DHCP-клиента.
 pub const CLIENT_PORT: u16 = 68;
-
-const MAGIC: u32 = 0x6382_5363;
 
 const DHCPDISCOVER: u8 = 1;
 const DHCPOFFER: u8 = 2;
@@ -49,6 +55,7 @@ struct State {
     netmask: Ipv4,
     router: Ipv4,
     dns: Ipv4,
+    dns2: Ipv4,
     lease_ms: u64,
     t1_ms: u64,
     t2_ms: u64,
@@ -66,6 +73,7 @@ impl State {
             netmask: DEFAULT_CONFIG.netmask,
             router: NO_IP,
             dns: NO_IP,
+            dns2: NO_IP,
             lease_ms: 0,
             t1_ms: 0,
             t2_ms: 0,
@@ -85,11 +93,6 @@ fn new_xid() -> u32 {
 /// Число единиц в маске (24 для 255.255.255.0).
 fn prefix(mask: Ipv4) -> u32 {
     mask.iter().map(|b| u32::from(b.count_ones())).sum()
-}
-
-/// Четыре байта адреса из опции.
-fn opt_ip(v: &[u8]) -> Ipv4 {
-    v[..4].try_into().unwrap_or(NO_IP)
 }
 
 /// Собирает BOOTP-запрос с опциями DHCP.
@@ -238,55 +241,26 @@ pub fn tick() {
 
 /// Разбирает ответ сервера (OFFER/ACK/NAK) с порта 67.
 pub fn handle(data: &[u8]) {
-    // BOOTP: 236 байт фиксированного заголовка + cookie.
-    if data.len() < 240 || data[0] != 2 {
-        return;
-    }
-    if u32::from_be_bytes([data[236], data[237], data[238], data[239]]) != MAGIC {
-        return;
-    }
-    let xid = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-    let yiaddr: Ipv4 = data[16..20].try_into().unwrap_or(NO_IP);
-
-    let mut msg_type = 0u8;
-    let mut server = NO_IP;
-    let mut netmask = NO_IP;
-    let mut router = NO_IP;
-    let mut dns = NO_IP;
-    let mut lease = 0u32;
-    let mut t1 = 0u32;
-    let mut t2 = 0u32;
-    let mut i = 240;
-    while i < data.len() {
-        let code = data[i];
-        i += 1;
-        if code == 255 {
-            break;
-        }
-        if code == 0 {
-            continue;
-        }
-        let Some(&len) = data.get(i) else { break };
-        let len = usize::from(len);
-        i += 1;
-        let Some(v) = data.get(i..i + len) else { break };
-        i += len;
-        match code {
-            53 if len >= 1 => msg_type = v[0],
-            54 if len == 4 => server = opt_ip(v),
-            1 if len == 4 => netmask = opt_ip(v),
-            3 if len >= 4 => router = opt_ip(v),
-            6 if len >= 4 => dns = opt_ip(v),
-            51 if len == 4 => lease = u32::from_be_bytes(opt_ip(v)),
-            58 if len == 4 => t1 = u32::from_be_bytes(opt_ip(v)),
-            59 if len == 4 => t2 = u32::from_be_bytes(opt_ip(v)),
-            _ => {}
-        }
-    }
+    // Разбор BOOTP/опций — общий abi::net (хост-тесты и фаззер, 15.5/9);
+    // здесь только фазовая машина аренды.
+    let Some(reply) = parse_dhcp_reply(data) else { return };
+    let xid = reply.xid;
+    let yiaddr = reply.yiaddr;
+    let msg_type = reply.msg_type;
+    let server = reply.server;
+    let netmask = reply.netmask;
+    let router = reply.router;
+    let dns = reply.dns;
+    let dns2 = reply.dns2;
+    let lease = reply.lease_s;
+    let t1 = reply.t1_s;
+    let t2 = reply.t2_s;
 
     let now = time::uptime_ms();
     let mut request: Option<Action> = None;
     let mut applied: Option<Config> = None;
+    let mut renewed = false;
+    let mut naked = false;
     {
         let mut st = STATE.lock();
         if st.xid != xid {
@@ -304,6 +278,7 @@ pub fn handle(data: &[u8]) {
                 }
                 if dns != NO_IP {
                     st.dns = dns;
+                    st.dns2 = dns2;
                 }
                 let lease_ms = if lease > 0 { u64::from(lease) * 1000 } else { 3600_000 };
                 st.lease_ms = lease_ms;
@@ -314,6 +289,7 @@ pub fn handle(data: &[u8]) {
                 request = Some(Action::Request(xid, yiaddr, server));
             }
             DHCPACK if matches!(st.phase, Phase::Requesting | Phase::Renewing) => {
+                renewed = st.phase == Phase::Renewing;
                 // В renewing ACK может не нести yiaddr — берём известный адрес.
                 let ip = if yiaddr != NO_IP { yiaddr } else { st.offered };
                 st.offered = ip;
@@ -327,6 +303,7 @@ pub fn handle(data: &[u8]) {
                 }
                 if dns != NO_IP {
                     st.dns = dns;
+                    st.dns2 = dns2;
                 }
                 if lease > 0 {
                     let lease_ms = u64::from(lease) * 1000;
@@ -339,20 +316,35 @@ pub fn handle(data: &[u8]) {
                     netmask: st.netmask,
                     gateway: if st.router != NO_IP { st.router } else { DEFAULT_CONFIG.gateway },
                     dns: if st.dns != NO_IP { st.dns } else { DEFAULT_CONFIG.dns },
+                    dns2: st.dns2,
                 });
             }
-            DHCPNAK => st.phase = Phase::Init,
+            DHCPNAK => {
+                // Отказ: не зависать в Init (configure/tick оттуда не
+                // повторяются), а сразу начинать выбор заново с новым xid.
+                // Старый конфиг до нового ACK не сбрасывается (ограничение).
+                st.xid = new_xid();
+                st.phase = Phase::Selecting;
+                st.last_send = now;
+                naked = true;
+                request = Some(Action::Discover(st.xid));
+            }
             _ => {}
         }
+    }
+    if naked {
+        crate::log_warn!("dhcp: NAK, rediscovering");
     }
     if let Some(c) = applied {
         super::set_config(c);
         crate::log_ok!(
-            "dhcp: lease {}/{} gw {} dns {}",
+            "dhcp: lease{} {}/{} gw {} dns {} dns2 {}",
+            if renewed { " renewed" } else { "" },
             super::ip_str(c.ip),
             prefix(c.netmask),
             super::ip_str(c.gateway),
-            super::ip_str(c.dns)
+            super::ip_str(c.dns),
+            super::ip_str(c.dns2)
         );
     }
     if let Some(a) = request {

@@ -103,6 +103,26 @@ static ABAR: AtomicU32 = AtomicU32::new(0);
 static PORT: AtomicU32 = AtomicU32::new(0);
 static SECTORS: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
+/// 15.5 row12: счётчики команд для `storage` (доказательство многосекторности).
+static STAT_CMDS: AtomicU64 = AtomicU64::new(0);
+static STAT_READ_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_WRITE_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_MAX_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static STAT_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub struct Stats { pub cmds: u64, pub read_sectors: u64, pub write_sectors: u64,
+    pub max_sectors: u64, pub flushes: u64, pub errors: u64, pub irq_waits: u64,
+    pub irqs: u64, pub sectors: u64, pub port: u32 }
+pub fn stats() -> Stats { Stats {
+    cmds: STAT_CMDS.load(Ordering::Relaxed),
+    read_sectors: STAT_READ_SECTORS.load(Ordering::Relaxed),
+    write_sectors: STAT_WRITE_SECTORS.load(Ordering::Relaxed),
+    max_sectors: STAT_MAX_SECTORS.load(Ordering::Relaxed),
+    flushes: STAT_FLUSHES.load(Ordering::Relaxed),
+    errors: STAT_ERRORS.load(Ordering::Relaxed),
+    irq_waits: irq_waits(), irqs: irq_count(),
+    sectors: SECTORS.load(Ordering::Relaxed), port: PORT.load(Ordering::Relaxed) } }
 
 /// DMA-кадры, размещаются лениво при первом использовании.
 struct Dma {
@@ -365,7 +385,27 @@ fn issue(
         fill_cmd(hdr, reg.ct_phys, write, entries as u32);
     }
     slot.issue(port);
-    run(&p, port)?;
+    STAT_CMDS.fetch_add(1, Ordering::Relaxed);
+    STAT_MAX_SECTORS.fetch_max(sectors as u64, Ordering::Relaxed);
+    match command {
+        CMD_READ_DMA_EXT => { STAT_READ_SECTORS.fetch_add(sectors as u64, Ordering::Relaxed); }
+        CMD_WRITE_DMA_EXT => { STAT_WRITE_SECTORS.fetch_add(sectors as u64, Ordering::Relaxed); }
+        CMD_FLUSH_CACHE_EXT => { STAT_FLUSHES.fetch_add(1, Ordering::Relaxed); }
+        _ => {}
+    }
+    if let Err(e) = run(&p, port) {
+        STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
+        // 15.5 row12: TFES может оставить PxCI выставленным и слот во
+        // владении устройства; без восстановления каждая следующая команда
+        // падала бы на reusable() и диск оставался отравленным после одной
+        // ошибки (проверено out-of-range чтением). Перезапуск порта
+        // (ST/FRE цикл port_start) бросает команду и возвращает владение.
+        if !slot_idle(&p) && port_start(port, reg) {
+            crate::log_warn!("ahci: port {} recovered after command error", port);
+            slot.completed();
+        }
+        return Err(e);
+    }
     // Completion confirms that DMA no longer owns the slot. Fault/timeout
     // deliberately leaves ownership in DmaSlot for the next operation to test.
     slot.completed();

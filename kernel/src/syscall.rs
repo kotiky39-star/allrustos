@@ -44,8 +44,60 @@ fn finish_read(result: SysResult) -> SysResult {
     }
 }
 
-/// Проверяет, что [ptr, ptr+len) — отображённая память пользователя (и доступна на запись, если `write`).
+/// Проверяет, что [ptr, ptr+len) — память пользователя, доступная для
+/// чтения (и записи, если `write`). 15.5 строка 18: страница не обязана
+/// быть резидентной — demand/файловая VMA с нужными правами и COW-страница
+/// на запись допустимы, копию обслужит fault-in в окне копирования
+/// (exceptions.rs); раньше буфер в ленивой или COW-странице получал
+/// `-EFAULT`, хотя ring 3 мог бы к нему обратиться. Проверка не заменяет
+/// перехват #PF при самой копии: соседний поток может снять страницу
+/// между проверкой и копией, тогда копия вернёт `-EFAULT`.
 fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
+    if len == 0 {
+        return Ok(());
+    }
+    let end = ptr.checked_add(len).ok_or(errno::EFAULT)?;
+    if ptr < USER_MIN_ADDR || end > USER_END_ADDR {
+        return Err(errno::EFAULT);
+    }
+    let mut missing: Vec<u64> = Vec::new();
+    let mut page = ptr & !0xFFF;
+    while page < end {
+        match paging::translate(page) {
+            Some((_, f)) if f & flags::USER != 0 => {
+                if write && f & flags::WRITABLE == 0 && f & flags::COW == 0 {
+                    // Резидентная RO-страница: допустима, только если VMA
+                    // разрешает запись (mprotect соседа мог отстать от
+                    // PTE) — копию рассудит #PF/fixup.
+                    missing.push(page);
+                }
+            }
+            _ => missing.push(page),
+        }
+        page += 0x1000;
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    // Не резидентные / RO страницы сверяем с VMA одним захватом SCHED.
+    // Вызывающий под уже взятым SCHED сюда не попадает: create_new_file
+    // использует check_user_present (все страницы резидентны).
+    scheduler::with_current(|t| {
+        for page in missing {
+            let ok = t.vmas.find(page).is_some_and(|v| {
+                v.prot != 0 && (!write || v.prot & abi::sys::mman::PROT_WRITE != 0)
+            });
+            if !ok {
+                return Err(errno::EFAULT);
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Строгий вариант для копий под взятым SCHED (create_new_file): все
+/// страницы резидентны и доступны ring 3 прямо сейчас, fault-in запрещён.
+fn check_user_present(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
     if len == 0 {
         return Ok(());
     }
@@ -64,23 +116,44 @@ fn check_user(ptr: u64, len: u64, write: bool) -> Result<(), i64> {
     Ok(())
 }
 
+/// Одна копия ядро↔пользователь с перехватом #PF (15.5 строка 18).
+/// Диапазон пользователя уже ограничен окном check_user; остаток > 0 —
+/// страница недоступна, вызывающий получает `-EFAULT`.
+fn copy_user_raw(dst: *mut u8, src: *const u8, len: usize) -> Result<(), i64> {
+    if len == 0 {
+        return Ok(());
+    }
+    let prev = scheduler::with_current(|t| {
+        let prev = t.copy_faultin;
+        t.copy_faultin = true;
+        prev
+    });
+    let remaining = cpu::with_user_access(|| {
+        // SAFETY: одна сторона — проверенный диапазон пользователя, другая —
+        // буфер ядра, не перекрываются; доступ открыт окном STAC/CLAC
+        // (WP10.1); #PF перехватывается fixup_copy_user/fault-in.
+        unsafe { cpu::copy_user_bytes(dst, src, len) }
+    });
+    scheduler::with_current(|t| t.copy_faultin = prev);
+    if remaining == 0 {
+        Ok(())
+    } else {
+        Err(errno::EFAULT)
+    }
+}
+
 /// Копирует данные пользователя в буфер ядра.
 fn copy_from_user(ptr: u64, len: usize) -> Result<Vec<u8>, i64> {
     check_user(ptr, len as u64, false)?;
     let mut data = vec![0u8; len];
-    // SAFETY: диапазон проверен check_user (отображён, доступен ring 3) в текущем
-    // адресном пространстве; доступ к нему открыт окном STAC/CLAC (WP10.1);
-    // однопоточный процесс не может снять отображение во время вызова.
-    cpu::with_user_access(|| unsafe { core::ptr::copy_nonoverlapping(ptr as *const u8, data.as_mut_ptr(), len) });
+    copy_user_raw(data.as_mut_ptr(), ptr as *const u8, len)?;
     Ok(data)
 }
 
 /// Копирует данные ядра в память пользователя.
 fn copy_to_user(ptr: u64, data: &[u8]) -> Result<(), i64> {
     check_user(ptr, data.len() as u64, true)?;
-    // SAFETY: см. copy_from_user; дополнительно проверено право записи.
-    cpu::with_user_access(|| unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len()) });
-    Ok(())
+    copy_user_raw(ptr as *mut u8, data.as_ptr(), data.len())
 }
 
 /// Строка UTF-8 из памяти пользователя (указатель + длина).
@@ -134,6 +207,52 @@ fn sys_setgid(gid: u64) -> SysResult {
         t.gid = gid;
         Ok(0)
     })
+}
+
+/// 15.5 строка 6: `setpgid(pid, pgid)` (0 — вызывающий/собственная группа).
+fn sys_setpgid(pid: u64, pgid: u64) -> SysResult {
+    let pid = Pid::try_from(pid).map_err(|_| errno::EINVAL)?;
+    let pgid = Pid::try_from(pgid).map_err(|_| errno::EINVAL)?;
+    scheduler::setpgid(scheduler::current_pid(), pid, pgid).map(|_| 0)
+}
+
+/// 15.5 строка 6: `getpgid(pid)` (0 — вызывающий, он же `getpgrp()`).
+fn sys_getpgid(pid: u64) -> SysResult {
+    let pid = if pid == 0 { scheduler::current_pid() } else { Pid::try_from(pid).map_err(|_| errno::EINVAL)? };
+    scheduler::task_pgid(pid).map(u64::from).ok_or(errno::ESRCH)
+}
+
+/// 15.5 строка 6: дескриптор терминала — стандартный поток tty.
+fn is_tty_fd(fd: u64) -> bool {
+    matches!(handle_kind(fd), Some(Kind::Input | Kind::Output))
+}
+
+/// 15.5 строка 6: `tcgetpgrp(fd)` — группа переднего плана tty.
+fn sys_tcgetpgrp(fd: u64) -> SysResult {
+    if !is_tty_fd(fd) {
+        return Err(errno::ENOTTY);
+    }
+    Ok(u64::from(scheduler::foreground_pgid()))
+}
+
+/// 15.5 строка 6: `tcsetpgrp(fd, pgid)` — группа становится передним
+/// планом tty. Из фоновой группы сначала SIGTTOU-gate (по умолчанию
+/// остановка всей группы до fg; заблокированный/игнорируемый — пропуск,
+/// обработчик — доставка и пропуск).
+fn sys_tcsetpgrp(fd: u64, pgid: u64) -> SysResult {
+    if !is_tty_fd(fd) {
+        return Err(errno::ENOTTY);
+    }
+    let pgid = Pid::try_from(pgid).map_err(|_| errno::EINVAL)?;
+    if pgid == 0 || scheduler::group_members(pgid).is_empty() {
+        return Err(errno::EINVAL);
+    }
+    tty::gate(abi::sys::signals::SIGTTOU)?;
+    if scheduler::set_foreground_group(pgid) {
+        Ok(0)
+    } else {
+        Err(errno::EINVAL)
+    }
 }
 
 /// Точка входа из `trap_dispatch` (вектор 0x80).
@@ -200,7 +319,12 @@ pub fn dispatch(frame: &mut TrapFrame) {
             Ok(true) => finish_read(sys_read(frame.rdi, frame.rsi, frame.rdx)),
             Err(e) => Err(e),
         },
-        SYS_SIGSEND => process::signal(a1 as Pid, a2 as u32).map(|_| 0),
+        // 15.5 строка 6: цель может быть группой (0 / -pgid / -1).
+        SYS_SIGSEND => process::signal_target(a1 as i64, a2 as u32).map(|_| 0),
+        SYS_SETPGID => sys_setpgid(a1, a2),
+        SYS_GETPGID => sys_getpgid(a1),
+        SYS_TCGETPGRP => sys_tcgetpgrp(a1),
+        SYS_TCSETPGRP => sys_tcsetpgrp(a1, a2),
         SYS_MMAP => sys_mmap(frame, a1, a2, a3, a4),
         SYS_MUNMAP => sys_munmap(a1, a2),
         SYS_MPROTECT => sys_mprotect(a1, a2, a3),
@@ -210,6 +334,9 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_UNLOAD_SO => sys_unload_so(a1),
         SYS_SO_NEXT_FINI => Ok(scheduler::with_current(|t| crate::ld::next_fini(&mut t.libs))),
         SYS_SO_FINISH_UNLOAD => sys_finish_unload(),
+        SYS_SO_RESOLVE_PLT => sys_so_resolve_plt(a1, a2, a3),
+        SYS_SO_NEXT_IRELATIVE => sys_so_next_irelative(a1),
+        SYS_SO_STORE_IRELATIVE => sys_so_store_irelative(a1, a2),
         SYS_PIPE => sys_pipe(a1),
         SYS_DUP2 => sys_dup2(a1, a2),
         SYS_NOTIFY => sys_notify(a1, a2),
@@ -218,6 +345,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_FUTEX_WAKE => sys_futex_wake(a1, a2),
         SYS_THREAD_EXIT => sys_thread_exit(),
         SYS_SET_MEM_LIMIT => sys_set_mem_limit(a1),
+        SYS_MEM_INFO => sys_mem_info(a1),
+        SYS_CPU_AFFINITY => sys_cpu_affinity(a1, a2, a3),
         SYS_POLL => sys_poll(a1, a2, a3),
         SYS_MSYNC => sys_msync(a1, a2),
         SYS_CONNECT => sys_connect(a1, a2),
@@ -353,7 +482,17 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
                             break;
                         }
                     }
-                    Err(e) if done == 0 => return Err(e),
+                    Err(e) if done == 0 => {
+                        // 15.5 строка 6: запись в канал без читателей —
+                        // SIGPIPE + EPIPE. По умолчанию процесс умрёт на
+                        // доставке (128+13); обработчик/игнор/блокировка
+                        // оставляют только EPIPE. Частичная запись выше
+                        // возвращает короткий счёт без сигнала, как POSIX.
+                        if e == errno::EPIPE {
+                            crate::signal::raise_current(abi::sys::signals::SIGPIPE);
+                        }
+                        return Err(e);
+                    }
                     Err(_) => break,
                 }
             }
@@ -433,7 +572,14 @@ fn sys_waitpid(pid: i64, status_ptr: u64, options: u64) -> SysResult {
     if status_ptr != 0 {
         check_user(status_ptr, 4, true)?;
     }
-    let filter = if pid < 0 { None } else { Some(pid as Pid) };
+    // 15.5 строка 6: POSIX-цель waitpid: >0 потомок, -1 любой,
+    // 0 группа вызывающего, <-1 группа -pid.
+    let filter = match pid {
+        -1 => scheduler::WaitFilter::Any,
+        0 => scheduler::WaitFilter::Group(scheduler::with_current(|t| t.pgid)),
+        p if p > 0 => scheduler::WaitFilter::Pid(p as Pid),
+        p => scheduler::WaitFilter::Group((-p) as Pid),
+    };
     match process::waitpid(filter, options)? {
         Some((child, status)) => {
             if status_ptr != 0 {
@@ -624,35 +770,70 @@ fn sys_settings_get(key: u64) -> SysResult {
 /// Идентификатор сокета по дескриптору.
 fn socket_id(fd: u64) -> Result<u32, i64> {
     scheduler::with_current(|t| match t.files.get(fd) {
-        Some(Handle::Socket(id)) => Ok(*id),
+        Some(Handle::Socket(end)) => Ok(end.id()),
         _ => Err(errno::EBADF),
     })
 }
 
-/// Закрывает файл или сокет.
+/// Закрывает дескриптор. Сокет/канал закрывает Drop обёртки вне замка
+/// планировщика; дубликаты того же сокета продолжают жить (15.5 строка 6).
 fn sys_close(fd: u64) -> SysResult {
     let handle = scheduler::with_current(|t| t.files.take(fd))?;
-    match handle {
-        Handle::Socket(id) => crate::net::socket::close(id),
-        Handle::Stream(id) => crate::net::tcp::close(id),
-        _ => {}
-    }
+    drop(handle);
     Ok(0)
 }
 
 fn sys_socket(domain: u64, ty: u64, _proto: u64) -> SysResult {
-    if domain != abi::sys::socket::AF_INET {
-        return Err(errno::EINVAL);
-    }
+    // 15.5 row15: AF_INET6 — те же UDP/TCP, адрес через SockAddr6*.
+    let v6 = match domain {
+        abi::sys::socket::AF_INET => false,
+        abi::sys::socket::AF_INET6 => true,
+        _ => return Err(errno::EINVAL),
+    };
     if ty == abi::sys::socket::SOCK_STREAM {
-        let id = crate::net::tcp::open().ok_or(errno::EMFILE)?;
-        return scheduler::with_current(|t| t.files.insert(Handle::Stream(id)));
+        let id = crate::net::tcp::open_family(v6).ok_or(errno::EMFILE)?;
+        return scheduler::with_current(|t| t.files.insert(Handle::Stream(crate::net::tcp::StreamEnd::new(id))));
     }
     if ty != abi::sys::socket::SOCK_DGRAM {
         return Err(errno::EINVAL);
     }
-    let id = crate::net::socket::open().ok_or(errno::EMFILE)?;
-    scheduler::with_current(|t| t.files.insert(Handle::Socket(id)))
+    let id = crate::net::socket::open_family(v6).ok_or(errno::EMFILE)?;
+    scheduler::with_current(|t| t.files.insert(Handle::Socket(crate::net::socket::SocketEnd::new(id))))
+}
+
+/// Адрес получателя: AF_INET — упакованный u64, AF_INET6 — указатель на
+/// `SockAddr6` (16 байт адреса + порт).
+fn dst_addr(v6: bool, packed: u64) -> Result<(crate::net::IpAddr, u16), i64> {
+    if v6 {
+        let raw = copy_from_user(packed, core::mem::size_of::<abi::sys::socket::SockAddr6>())?;
+        let mut addr = [0u8; 16];
+        addr.copy_from_slice(&raw[..16]);
+        let port = u16::from_le_bytes([raw[16], raw[17]]);
+        Ok((crate::net::IpAddr::V6(addr), port))
+    } else {
+        let (ip, port) = unpack_addr(packed);
+        Ok((crate::net::IpAddr::V4(ip), port))
+    }
+}
+
+/// Пишет адрес источника в формате семейства сокета.
+fn write_src(v6: bool, src_ptr: u64, ip: crate::net::IpAddr, port: u16) -> Result<(), i64> {
+    if src_ptr == 0 {
+        return Ok(());
+    }
+    match (v6, ip) {
+        (true, crate::net::IpAddr::V6(addr)) => {
+            let mut out = alloc::vec![0u8; core::mem::size_of::<abi::sys::socket::SockAddr6>()];
+            out[..16].copy_from_slice(&addr);
+            out[16..18].copy_from_slice(&port.to_le_bytes());
+            copy_to_user(src_ptr, &out)
+        }
+        (false, crate::net::IpAddr::V4(addr)) => {
+            let packed = u64::from(u32::from_le_bytes(addr)) | (u64::from(port) << 32);
+            copy_to_user(src_ptr, &packed.to_le_bytes())
+        }
+        _ => Err(errno::EINVAL),
+    }
 }
 
 fn sys_bind(fd: u64, port: u64) -> SysResult {
@@ -668,18 +849,20 @@ fn sys_bind(fd: u64, port: u64) -> SysResult {
 fn sys_sendto(fd: u64, ptr: u64, len: u64, packed: u64) -> SysResult {
     let id = socket_id(fd)?;
     let len = (len as usize).min(65_507);
-    let dst_ip = [packed as u8, (packed >> 8) as u8, (packed >> 16) as u8, (packed >> 24) as u8];
-    let dst_port = (packed >> 32) as u16;
+    let v6 = crate::net::socket::is_v6(id).ok_or(errno::EBADF)?;
+    let (dst_ip, dst_port) = dst_addr(v6, packed)?;
     let data = copy_from_user(ptr, len)?;
-    crate::net::socket::send(id, dst_ip, dst_port, &data).map(|n| n as u64)
+    crate::net::socket::send_addr(id, dst_ip, dst_port, &data).map(|n| n as u64)
 }
 
 fn sys_recvfrom(fd: u64, ptr: u64, len: u64, src_ptr: u64) -> SysResult {
     let id = socket_id(fd)?;
     let len = (len as usize).min(65_507);
     check_user(ptr, len as u64, true)?;
+    let v6 = crate::net::socket::is_v6(id).ok_or(errno::EBADF)?;
     if src_ptr != 0 {
-        check_user(src_ptr, 8, true)?;
+        let n = if v6 { core::mem::size_of::<abi::sys::socket::SockAddr6>() as u64 } else { 8 };
+        check_user(src_ptr, n, true)?;
     }
     let key = crate::net::socket::wait_key(id).ok_or(errno::EBADF)?;
     // WP7.5: до 2 секунд ждём датаграмму во сне на счётчике слота, а не опросом.
@@ -691,10 +874,7 @@ fn sys_recvfrom(fd: u64, ptr: u64, len: u64, src_ptr: u64) -> SysResult {
         if let Some((ip, port, data)) = crate::net::socket::recv(id) {
             let n = data.len().min(len);
             copy_to_user(ptr, &data[..n])?;
-            if src_ptr != 0 {
-                let packed = u64::from(u32::from_le_bytes(ip)) | (u64::from(port) << 32);
-                copy_to_user(src_ptr, &packed.to_le_bytes())?;
-            }
+            write_src(v6, src_ptr, ip, port)?;
             return Ok(n as u64);
         }
         if scheduler::current_interrupted() {
@@ -712,7 +892,7 @@ fn sys_recvfrom(fd: u64, ptr: u64, len: u64, src_ptr: u64) -> SysResult {
 /// Идентификатор TCP-соединения по дескриптору.
 fn stream_id(fd: u64) -> Result<u32, i64> {
     scheduler::with_current(|t| match t.files.get(fd) {
-        Some(Handle::Stream(id)) => Ok(*id),
+        Some(Handle::Stream(end)) => Ok(end.id()),
         _ => Err(errno::EBADF),
     })
 }
@@ -726,7 +906,8 @@ fn unpack_addr(packed: u64) -> ([u8; 4], u16) {
 /// `connect(fd, packed)`: SYN и сон до установления соединения (или ошибки).
 fn sys_connect(fd: u64, packed: u64) -> SysResult {
     let id = stream_id(fd)?;
-    let (ip, port) = unpack_addr(packed);
+    let v6 = crate::net::tcp::is_v6(id).ok_or(errno::EBADF)?;
+    let (ip, port) = dst_addr(v6, packed)?;
     crate::net::tcp::connect(id, ip, port)?;
     let key = crate::net::tcp::wait_key(id).ok_or(errno::EBADF)?;
     let deadline = time::ticks() + time::ms_to_ticks(crate::net::tcp::CONNECT_TIMEOUT_MS);
@@ -762,8 +943,10 @@ fn sys_listen(fd: u64, backlog: u64) -> SysResult {
 /// `accept(fd, src_ptr)`: новый дескриптор принятого соединения.
 fn sys_accept(fd: u64, src_ptr: u64) -> SysResult {
     let id = stream_id(fd)?;
+    let v6 = crate::net::tcp::is_v6(id).ok_or(errno::EBADF)?;
     if src_ptr != 0 {
-        check_user(src_ptr, 8, true)?;
+        let n = if v6 { core::mem::size_of::<abi::sys::socket::SockAddr6>() as u64 } else { 8 };
+        check_user(src_ptr, n, true)?;
     }
     let key = crate::net::tcp::wait_key(id).ok_or(errno::EBADF)?;
     let deadline = time::ticks() + time::ms_to_ticks(crate::net::tcp::CONNECT_TIMEOUT_MS);
@@ -771,11 +954,8 @@ fn sys_accept(fd: u64, src_ptr: u64) -> SysResult {
         let seen = crate::net::tcp::generation(id);
         match crate::net::tcp::accept(id) {
             Ok((child, ip, port)) => {
-                if src_ptr != 0 {
-                    let packed = u64::from(u32::from_le_bytes(ip)) | (u64::from(port) << 32);
-                    copy_to_user(src_ptr, &packed.to_le_bytes())?;
-                }
-                return scheduler::with_current(|t| t.files.insert(Handle::Stream(child)));
+                write_src(v6, src_ptr, ip, port)?;
+                return scheduler::with_current(|t| t.files.insert(Handle::Stream(crate::net::tcp::StreamEnd::new(child))));
             }
             Err(e) if e == errno::EAGAIN => {}
             Err(e) => return Err(e),
@@ -795,7 +975,15 @@ fn sys_send(fd: u64, ptr: u64, len: u64) -> SysResult {
     let id = stream_id(fd)?;
     let len = (len as usize).min(crate::net::tcp::MAX_SEND);
     let data = copy_from_user(ptr, len)?;
-    crate::net::tcp::send(id, &data).map(|n| n as u64)
+    match crate::net::tcp::send(id, &data) {
+        Ok(n) => Ok(n as u64),
+        Err(e) => {
+            if e == errno::EPIPE {
+                crate::signal::raise_current(abi::sys::signals::SIGPIPE);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// `recv(fd, ptr, len)` — 0 при EOF, `EAGAIN` по таймауту.
@@ -841,7 +1029,7 @@ enum PollTarget {
 impl PollTarget {
     /// Готовность сейчас: биты POLLIN/POLLOUT/POLLERR.
     fn revents(&self) -> i16 {
-        use abi::sys::poll::{POLLERR, POLLIN, POLLOUT};
+        use abi::sys::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
         match self {
             PollTarget::Stdin => {
                 if crate::tty::readable() {
@@ -852,6 +1040,9 @@ impl PollTarget {
             }
             PollTarget::Output | PollTarget::File => POLLOUT | POLLIN,
             PollTarget::Socket(id) => {
+                if !crate::net::socket::exists(*id) {
+                    return POLLERR;
+                }
                 let mut r = POLLOUT;
                 if crate::net::socket::has_data(*id) {
                     r |= POLLIN;
@@ -866,6 +1057,9 @@ impl PollTarget {
                 if crate::net::tcp::writable(*id) {
                     r |= POLLOUT;
                 }
+                if crate::net::tcp::hung_up(*id) {
+                    r |= POLLHUP;
+                }
                 r
             }
             PollTarget::Pipe(pipe, write) => {
@@ -877,10 +1071,15 @@ impl PollTarget {
                     } else {
                         0
                     }
-                } else if pipe.readable() {
-                    POLLIN
                 } else {
-                    0
+                    let mut r = 0;
+                    if pipe.readable() {
+                        r |= POLLIN;
+                    }
+                    if !pipe.has_writers() {
+                        r |= POLLHUP;
+                    }
+                    r
                 }
             }
         }
@@ -889,6 +1088,8 @@ impl PollTarget {
     /// Ключ очереди ожидания (нет — событие разбудит только таймер).
     fn wait_key(&self) -> Option<u64> {
         match self {
+            // 15.5 row15: клавиатура будит poll(stdin) по ключу tty.
+            PollTarget::Stdin => Some(crate::tty::wait_key()),
             PollTarget::Socket(id) => crate::net::socket::wait_key(*id),
             PollTarget::Stream(id) => crate::net::tcp::wait_key(*id),
             PollTarget::Pipe(pipe, _) => Some(Arc::as_ptr(pipe) as u64),
@@ -900,7 +1101,7 @@ impl PollTarget {
 /// WP7.5: `poll(fds_ptr, nfds, timeout_ms) -> число готовых дескрипторов`.
 /// Ждёт во сне (очередь сокета/канала + дедлайн таймера), а не опросом.
 fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: u64) -> SysResult {
-    use abi::sys::poll::{PollFd, POLLERR, POLLNVAL};
+    use abi::sys::poll::{PollFd, POLLERR, POLLHUP, POLLNVAL};
     let n = (nfds as usize).min(64);
     let timeout = timeout_ms as i64;
     if n == 0 {
@@ -929,8 +1130,8 @@ fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: u64) -> SysResult {
                 Some(Handle::Stdin) => Some(PollTarget::Stdin),
                 Some(Handle::Stdout | Handle::Stderr) => Some(PollTarget::Output),
                 Some(Handle::File(_)) => Some(PollTarget::File),
-                Some(Handle::Socket(id)) => Some(PollTarget::Socket(*id)),
-                Some(Handle::Stream(id)) => Some(PollTarget::Stream(*id)),
+                Some(Handle::Socket(end)) => Some(PollTarget::Socket(end.id())),
+                Some(Handle::Stream(end)) => Some(PollTarget::Stream(end.id())),
                 Some(Handle::Pipe(end)) => {
                     let (pipe, write) = end.channel();
                     Some(PollTarget::Pipe(pipe, write))
@@ -948,17 +1149,26 @@ fn sys_poll(fds_ptr: u64, nfds: u64, timeout_ms: u64) -> SysResult {
                 None if e.fd < 0 => 0,
                 None => POLLNVAL,
             };
-            e.revents = rev & (e.events | POLLERR | POLLNVAL);
+            e.revents = rev & (e.events | POLLERR | POLLHUP | POLLNVAL);
             if e.revents != 0 {
                 ready += 1;
             }
         }
-        if ready > 0 || timeout == 0 || time::ticks() >= deadline || scheduler::current_interrupted() {
+        if ready > 0 || timeout == 0 || time::ticks() >= deadline {
             break ready;
         }
-        let key = targets.iter().flatten().find_map(PollTarget::wait_key).unwrap_or(0);
-        scheduler::wait_on_timeout(key, deadline, || {
-            targets.iter().flatten().all(|t| t.revents() == 0)
+        if scheduler::current_interrupted() {
+            return Err(errno::EINTR);
+        }
+        // 15.5 row15: ждём по ВСЕМ ключам, а не по первому: ввод и два
+        // разных сокета будят ожидающего независимо.
+        let keys: Vec<u64> = targets.iter().flatten().filter_map(PollTarget::wait_key).collect();
+        scheduler::wait_on_timeout_multi(&keys, deadline, || {
+            // Готовность с учётом маски events: сырой POLLOUT сокета при
+            // запрошенном только POLLIN не должен превращать сон в спин.
+            fds.iter().zip(&targets).all(|(e, t)| {
+                t.as_ref().is_none_or(|t| t.revents() & (e.events | POLLERR | POLLHUP) == 0)
+            })
         });
     };
     let mut out = Vec::with_capacity(fds.len() * entry as usize);
@@ -996,6 +1206,26 @@ fn user_pages(addr: u64, len: u64) -> Result<u64, i64> {
 /// и освобождается `munmap`/выходом. Раньше снимался PRESENT — фрейм терялся
 /// (обход таблиц видит только присутствующие страницы), а вернуть права было
 /// нельзя. Бит NX — только если процессор его поддерживает (`paging::nx`).
+/// 15.5 строка 18 (W^X): допустимые права mmap/mprotect — только
+/// READ/WRITE/EXEC и никогда WRITE+EXEC одновременно.
+fn valid_prot(prot: u64) -> Result<(), i64> {
+    use abi::sys::mman::*;
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0
+        || (prot & PROT_WRITE != 0 && prot & PROT_EXEC != 0)
+    {
+        return Err(errno::EINVAL);
+    }
+    Ok(())
+}
+
+/// 15.5 строка 18: диапазон задевает guard-страницу стека текущего
+/// процесса — операция запрещена (EPERM у вызывающих).
+fn guard_overlap(addr: u64, len: u64) -> bool {
+    scheduler::with_current(|t| {
+        t.vmas.areas.iter().any(|v| v.guard && v.start < addr + len && addr < v.end)
+    })
+}
+
 pub fn prot_bits(prot: u64) -> (u64, u64) {
     use abi::sys::mman::*;
     let mut set = flags::PRESENT;
@@ -1017,25 +1247,23 @@ pub fn prot_bits(prot: u64) -> (u64, u64) {
     }
     (set, clear)
 }
+/// Текущее адресное пространство (потоки делят одно).
+fn current_space() -> Result<Arc<paging::AddressSpace>, i64> {
+    scheduler::with_current(|t| t.space.clone()).ok_or(errno::EINVAL)
+}
 
-/// Снимает страницы [addr, addr + len) текущего процесса и вырезает их из VMA.
+/// Снимает страницы [addr, addr + len) и вырезает их из VMA всех потоков
+/// пространства. Вызывающий держит mm-мьютекс пространства.
 /// WP5.7: после снятия всех страниц освобождает опустевшие таблицы PT/PD/PDPT.
 /// WP5.4: shared-файловые страницы сначала записываются обратно в файл.
-fn unmap_range(addr: u64, len: u64) -> Result<(), i64> {
+fn unmap_range(space: &Arc<paging::AddressSpace>, addr: u64, len: u64) -> Result<(), i64> {
     flush_shared_range(addr, len, false)?;
     for v in (addr..addr + len).step_by(CHUNK) {
-        scheduler::with_current(|t| {
-            let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
-            space.unmap(v);
-            Ok::<_, i64>(())
-        })?;
+        space.unmap(v);
     }
-    scheduler::with_current(|t| {
-        let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
-        space.free_empty_tables(addr, addr + len);
-        t.vmas.carve(addr, addr + len);
-        Ok(())
-    })
+    space.free_empty_tables(addr, addr + len);
+    scheduler::with_sibling_vmas(space, |vmas| vmas.carve(addr, addr + len));
+    Ok(())
 }
 
 /// Ссылки берём под SCHED, весь ввод-вывод выполняем после освобождения замка.
@@ -1046,6 +1274,13 @@ fn flush_shared_range(addr: u64, len: u64, explicit: bool) -> Result<(), i64> {
 
 /// Прототип: `mmap(addr, len, prot, flags, fd, offset)`.
 /// Аргументы: rdi=addr, rsi=len, rdx=prot, r10=flags, r8=fd, r9=offset.
+///
+/// 15.5 строка 3: операция сериализована mm-мьютексом пространства, поэтому
+/// потоки одного процесса могут mmap/munmap/mprotect при живых соседях;
+/// VMA-правка broadcast-ится копиям всех потоков. Страницы файла целиком за
+/// EOF не отображаются: доступ — SIGBUS, рост файла поднимает их по #PF.
+/// Псевдофайлы (`/dev`, `/proc`) не отображаются вовсе — `ENODEV`, без
+/// фиктивных данных (для нулей есть MAP_ANONYMOUS).
 fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> SysResult {
     use abi::sys::mman::*;
     let fd_arg = frame.r8;
@@ -1053,11 +1288,11 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
     if len == 0 || len > 0x4000_0000 {
         return Err(errno::EINVAL);
     }
+    valid_prot(prot)?;
     let page: u64 = 4096;
     let aligned_len = (len + page - 1) & !(page - 1);
 
     let is_anon = flags & MAP_ANONYMOUS != 0;
-
     let shared = flags & MAP_SHARED != 0;
     if shared == (flags & MAP_PRIVATE != 0)
         || (!is_anon && (offset & (page - 1) != 0 || offset.checked_add(aligned_len).is_none()))
@@ -1065,11 +1300,17 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
         return Err(errno::EINVAL);
     }
 
+    let space = current_space()?;
+    let _mm = space.mm.lock();
+
     // Выбираем адрес. MAP_FIXED — только внутри пространства пользователя;
     // подсказка вне его игнорируется (иначе addr + len в find_free переполнялся).
     let fixed = flags & MAP_FIXED != 0 && addr != 0;
     if fixed {
         user_pages(addr & !(page - 1), aligned_len)?;
+        if guard_overlap(addr & !(page - 1), aligned_len) {
+            return Err(errno::EPERM);
+        }
     }
     let hint = if user_pages(addr & !(page - 1), aligned_len).is_ok() { addr } else { 0 };
     // WP10.2: без явной подсказки адрес случаен в окне mmap
@@ -1079,30 +1320,59 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
     // адрес выбрал вызывающий (семантика подсказки прежняя).
     let virt = scheduler::with_current(|t| {
         if fixed {
-            Some(addr & !(page - 1))
-        } else if hint != 0 {
-            t.vmas.find_free(aligned_len, hint, 0x0000_7FFF_FFFF_F000)
-        } else {
-            let window = abi::aslr::MMAP_WINDOW;
-            let mut placed = None;
-            for _ in 0..32 {
-                let Some(base) = crate::aslr::pick_base(window, aligned_len) else { break };
-                if !t.vmas.overlaps(base, base + aligned_len) {
-                    placed = Some(base);
-                    break;
+            return Some(addr & !(page - 1));
+        }
+        // 15.5/2: кандидат обязан не пересекаться не только с VMA, но и с
+        // уже отображёнными страницами вне VMA (сегменты ET_EXEC, блоки
+        // TLS): раньше подсказка на стек/текст давала lazy-VMA поверх живых
+        // страниц, и munmap снимал чужое отображение. Стек теперь VMA-резерв,
+        // остальные ловит проверка present-страниц с поиском дальше.
+        let space = t.space.as_deref();
+        let present_in = |base: u64| -> Option<u64> {
+            let space = space?;
+            (0..aligned_len / page)
+                .map(|i| base + i * page)
+                .find(|&v| space.translate(v).is_some())
+        };
+        if hint != 0 {
+            let mut search = hint;
+            for _ in 0..1024 {
+                let base = t.vmas.find_free(aligned_len, search, 0x0000_7FFF_FFFF_F000)?;
+                match present_in(base) {
+                    None => return Some(base),
+                    Some(p) => search = p + page,
                 }
             }
-            placed.or_else(|| t.vmas.find_free(aligned_len, window.0, window.1))
+            None
+        } else {
+            let window = abi::aslr::MMAP_WINDOW;
+            for _ in 0..32 {
+                let Some(base) = crate::aslr::pick_base(window, aligned_len) else { break };
+                if !t.vmas.overlaps(base, base + aligned_len) && present_in(base).is_none() {
+                    return Some(base);
+                }
+            }
+            let mut search = window.0;
+            for _ in 0..1024 {
+                let base = t.vmas.find_free(aligned_len, search, window.1)?;
+                match present_in(base) {
+                    None => return Some(base),
+                    Some(p) => search = p + page,
+                }
+            }
+            None
         }
     })
     .ok_or(errno::ENOMEM)?;
-    // Нельзя изменять таблицы, когда ими владеет ещё один поток.
-    if !scheduler::with_current(|t| t.space.as_mut().and_then(Arc::get_mut).is_some()) {
-        return Err(errno::EBUSY);
-    }
-    let mut pages = Vec::new();
+    let mut pages: Vec<Option<Arc<vfs::mapped::FilePage>>> = Vec::new();
     let mut read_only = false;
     let mut private_file = None;
+    let mut backing = None;
+    // MAP_PRIVATE на дополнительном томе: backing-объекта нет (строки
+    // 3+13), снимок читается через клон дескриптора тома, а страницы
+    // целиком за EOF не отображаются (доступ — SIGSEGV, не SIGBUS:
+    // подъём после роста файла работает только на корне).
+    let mut mount_private_past_eof: Option<u64> = None;
     let lazy = is_anon && flags & MAP_POPULATE == 0 && !shared;
     if !lazy && !fixed && !scheduler::memory_allow((aligned_len / page) as usize) {
         return Err(errno::ENOMEM);
@@ -1110,31 +1380,48 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
     if !is_anon {
         use open_flags::{O_ACCMODE, O_RDONLY, O_RDWR};
         with_file(fd_arg, |f| {
+            // 15.5 строка 11: унаследованный fd дампа не mmap-ится не-root.
+            if f.crash_dump && scheduler::current_uid().is_some_and(|uid| uid != 0) {
+                return Err(errno::EPERM);
+            }
             let mode = f.flags & O_ACCMODE;
             if mode != O_RDONLY && mode != O_RDWR {
                 return Err(errno::EBADF);
             }
+            if f.pseudo.is_some() {
+                return Err(errno::ENODEV);
+            }
+            if shared && f.mount.is_some() {
+                // MAP_SHARED файловые страницы живут только на корне:
+                // файл дополнительного тома честно получает EINVAL,
+                // MAP_PRIVATE снимком работает на любом томе.
+                return Err(errno::EINVAL);
+            }
+            let object = f.object.clone();
             if shared {
-                if f.pseudo.is_some() {
-                    return Err(errno::EINVAL);
-                }
+                let object = object.clone().ok_or(errno::EINVAL)?;
                 read_only = mode == O_RDONLY;
                 if read_only && prot & PROT_WRITE != 0 {
                     return Err(errno::EPERM);
                 }
-                pages = vfs::mapped::acquire(&f.entry, offset, aligned_len)?;
+                pages = vfs::mapped::acquire(&object, offset, aligned_len)?;
             } else {
                 // Частное смещение: mmap никогда не двигает позицию fd.
                 let mut file = f.clone();
                 file.pos = offset;
                 private_file = Some(file);
+                if f.mount.is_some() {
+                    mount_private_past_eof =
+                        Some(vfs::mapped::first_page_past_eof(u64::from(f.entry.size)));
+                }
             }
+            backing = object.map(|object| crate::vma::FileBacking { object, offset, shared });
             Ok(())
         })?;
     }
     // Закрепляем файловые страницы до удаления прежнего отображения.
     if fixed {
-        unmap_range(virt, aligned_len)?;
+        unmap_range(&space, virt, aligned_len)?;
         if !lazy && !scheduler::memory_allow((aligned_len / page) as usize) {
             return Err(errno::ENOMEM);
         }
@@ -1147,46 +1434,54 @@ fn sys_mmap(frame: &TrapFrame, addr: u64, len: u64, prot: u64, flags: u64) -> Sy
 
     // Анонимные MAP_SHARED заполняются до fork. Файловые общие
     // страницы уже загружены и могут одновременно иметь другие PTE.
+    // Страницы за EOF (None у shared, снимок за EOF у private) PTE не получают.
     if !lazy {
         for i in 0..aligned_len / page {
             let v = virt + i * page;
-            let result = if let Some(fp) = pages.get(i as usize) {
-                scheduler::with_current(|t| {
-                    let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
-                    space.map_shared(v, fp, pg_flags).map_err(|_| errno::ENOMEM)
-                })
+            let file_off = offset + i * page;
+            let past_eof = backing.as_ref().is_some_and(|b| {
+                file_off >= vfs::mapped::first_page_past_eof(b.object.size())
+            }) || mount_private_past_eof.is_some_and(|past| file_off >= past);
+            let result = if past_eof {
+                // Снимок private всё равно продвигаем по страницам диапазона.
+                if let Some(file) = private_file.as_mut() {
+                    file.pos = file_off + page;
+                }
+                Ok(())
+            } else if let Some(Some(fp)) = pages.get(i as usize) {
+                space.map_shared(v, fp, pg_flags).map_err(|_| errno::ENOMEM)
             } else {
-                map_private_page(v, pg_flags, private_file.as_mut())
+                map_private_page(&space, v, pg_flags, private_file.as_mut())
             };
             if let Err(e) = result {
                 // Откат не должен сбрасывать в файл незавершённое отображение.
-                scheduler::with_current(|t| {
-                    if let Some(space) = t.space.as_mut().and_then(Arc::get_mut) {
-                        for prev in (virt..v).step_by(CHUNK) {
-                            space.unmap(prev);
-                        }
-                        space.free_empty_tables(virt, v + page);
-                    }
-                });
+                for prev in (virt..v).step_by(CHUNK) {
+                    space.unmap(prev);
+                }
+                space.free_empty_tables(virt, v + page);
                 return Err(e);
             }
-            if pg_clear & flags::USER != 0 {
-                scheduler::with_current(|t| {
-                    if let Some(space) = t.space.as_mut().and_then(Arc::get_mut) {
-                        space.update_flags(v, 0, flags::USER);
-                    }
-                });
+            if !past_eof && pg_clear & flags::USER != 0 {
+                space.update_flags(v, 0, flags::USER);
             }
         }
     }
-    let vma = Vma { start: virt, end: virt + aligned_len, prot, lazy, shared, pages, read_only };
-    scheduler::with_current(|t| t.vmas.insert(vma));
+    let vma = Vma { start: virt, end: virt + aligned_len, prot, lazy, shared, pages, read_only, stack: false, guard: false, backing: backing.clone() };
+    scheduler::with_sibling_vmas(&space, |vmas| vmas.insert(vma.clone()));
+    // Усечение могло пройти между acquire и вставкой VMA: его zap нас не
+    // видел, но размер объекта уже новый — снимаем страницы за EOF сами.
+    // Обратный порядок (усечение после вставки) ловит zap усекающего.
+    if let Some(b) = &backing {
+        if b.shared {
+            scheduler::zap_mapped(b.object.id, vfs::mapped::first_page_past_eof(b.object.size()));
+        }
+    }
     Ok(virt)
 }
 
 /// Новый кадр без файлового кэша. Анонимные MAP_SHARED разделят его
 /// при fork. Файловая MAP_PRIVATE получает независимый снимок данных.
-fn map_private_page(v: u64, pg_flags: u64, file: Option<&mut vfs::OpenFile>) -> Result<(), i64> {
+fn map_private_page(space: &paging::AddressSpace, v: u64, pg_flags: u64, file: Option<&mut vfs::OpenFile>) -> Result<(), i64> {
     use crate::memory::frame;
     let phys = frame::alloc_zeroed().ok_or(errno::ENOMEM)?;
     if let Some(file) = file {
@@ -1197,10 +1492,7 @@ fn map_private_page(v: u64, pg_flags: u64, file: Option<&mut vfs::OpenFile>) -> 
             return Err(e);
         }
     }
-    let result = scheduler::with_current(|t| {
-        let space = t.space.as_mut().and_then(Arc::get_mut).ok_or(errno::EBUSY)?;
-        space.map(v, phys, pg_flags).map_err(|_| errno::ENOMEM)
-    });
+    let result = space.map(v, phys, pg_flags).map_err(|_| errno::ENOMEM);
     if result.is_err() {
         frame::free(phys);
     }
@@ -1209,9 +1501,15 @@ fn map_private_page(v: u64, pg_flags: u64, file: Option<&mut vfs::OpenFile>) -> 
 
 fn sys_munmap(addr: u64, len: u64) -> SysResult {
     // Снимаются любые отображения диапазона (в том числе вне VMA); области,
-    // задетые частично, обрезаются (WP5.3).
+    // задетые частично, обрезаются (WP5.3). Guard-страница стека — нет
+    // (15.5 строка 18).
     let aligned_len = user_pages(addr, len)?;
-    unmap_range(addr, aligned_len)?;
+    if guard_overlap(addr, aligned_len) {
+        return Err(errno::EPERM);
+    }
+    let space = current_space()?;
+    let _mm = space.mm.lock();
+    unmap_range(&space, addr, aligned_len)?;
     Ok(0)
 }
 
@@ -1225,12 +1523,19 @@ fn sys_msync(addr: u64, len: u64) -> SysResult {
 
 fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
     let page: u64 = 4096;
+    valid_prot(prot)?;
     let aligned_len = user_pages(addr, len)?;
+    if guard_overlap(addr, aligned_len) {
+        return Err(errno::EPERM);
+    }
     let (pg_set, pg_clear) = prot_bits(prot);
+    let space = current_space()?;
+    let _mm = space.mm.lock();
     // WP5.3: сначала весь диапазон обязан быть отображён — иначе ENOMEM без
     // частичных изменений (раньше права менялись до первой дыры). WP5.2: для
     // lazy-VMA достаточно наличия самой VMA — страница отобразится по #PF с
-    // правами из vma.prot, которые меняет vmas.protect ниже.
+    // правами из vma.prot, которые меняет protect ниже. Страница за EOF
+    // тоже только VMA: PTE у неё нет, права применит #PF при росте файла.
     for i in 0..(aligned_len / page) {
         let v = addr + i * page;
         scheduler::with_current(|t| {
@@ -1238,21 +1543,37 @@ fn sys_mprotect(addr: u64, len: u64, prot: u64) -> SysResult {
             if vma.read_only && prot & mman::PROT_WRITE != 0 {
                 return Err(errno::EPERM);
             }
-            if t.space.as_mut().and_then(Arc::get_mut).is_none() {
-                return Err(errno::EBUSY);
-            }
             Ok(())
         })?;
     }
     for i in 0..(aligned_len / page) {
         let v = addr + i * page;
-        scheduler::with_current(|t| {
-            if let Some(space) = t.space.as_mut().and_then(|arc| Arc::get_mut(arc)) {
-                space.update_flags(v, pg_set, pg_clear);
-            }
+        // 15.5/2: mprotect не должен ломать COW-изоляцию. Раньше возврат
+        // PROT_WRITE после fork ставил WRITABLE на общий фрейм (ref>1), и
+        // запись шла в страницу родителя/потомка напрямую. Теперь такая
+        // страница остаётся RO+COW: запись разрешит COW-фолт приватной
+        // копией. Снятие записи COW-бит убирает, иначе фолт вернул бы
+        // writable вопреки новому RO. Строка 3: пространство общее у
+        // потоков, работаем через &space под mm-замком, не Arc::get_mut.
+        let shared = scheduler::with_current(|t| {
+            t.vmas.find(v).is_some_and(|vma| vma.shared)
         });
+        let (mut set, mut clear) = (pg_set, pg_clear);
+        if let Some((phys, page_flags)) = space.translate(v) {
+            let phys = phys & !(page - 1);
+            let cow_shared = !shared
+                && (page_flags & flags::COW != 0
+                    || crate::memory::frame::ref_count(phys) > 1);
+            if prot & mman::PROT_WRITE != 0 && cow_shared {
+                set = (set & !flags::WRITABLE) | flags::COW;
+                clear &= !flags::COW;
+            } else {
+                clear |= flags::COW;
+            }
+        }
+        space.update_flags(v, set, clear);
     }
-    scheduler::with_current(|t| t.vmas.protect(addr, addr + aligned_len, prot));
+    scheduler::with_sibling_vmas(&space, |vmas| vmas.protect(addr, addr + aligned_len, prot));
     Ok(0)
 }
 
@@ -1324,23 +1645,25 @@ fn sys_load_so(path_ptr: u64, path_len: u64) -> SysResult {
     for lib in &summaries {
         if lib.needed.is_empty() {
             crate::println!(
-                "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s)",
-                lib.path,
-                lib.start,
-                lib.end,
-                lib.pages,
-                lib.relocs,
-                lib.relro_pages
-            );
-        } else {
-            crate::println!(
-                "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s); needs {}",
+                "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s), {} binding",
                 lib.path,
                 lib.start,
                 lib.end,
                 lib.pages,
                 lib.relocs,
                 lib.relro_pages,
+                if lib.bind_now { "now" } else { "lazy" }
+            );
+        } else {
+            crate::println!(
+                "ld: {} at {:#x}-{:#x}: {} pages, {} relocations, {} RELRO page(s), {} binding; needs {}",
+                lib.path,
+                lib.start,
+                lib.end,
+                lib.pages,
+                lib.relocs,
+                lib.relro_pages,
+                if lib.bind_now { "now" } else { "lazy" },
                 lib.needed.join(", ")
             );
         }
@@ -1458,6 +1781,57 @@ fn collect_so(
     Ok(())
 }
 
+/// 15.5 строка 7: `so_resolve_plt(base, index, out) -> 0` — запрос
+/// страницы-резолвера ленивого PLT при первом вызове через PLT. В `out`
+/// пишутся [resolved, slot]; слот заполняет резолвер в ring 3. Буфер
+/// проверяется до разрешения; чужая база/индекс — EINVAL, отсутствующий
+/// сильный символ — ENOEXEC (резолвер завершит процесс ud2).
+fn sys_so_resolve_plt(base: u64, index: u64, out: u64) -> SysResult {
+    check_user(out, 16, true)?;
+    let (resolved, slot) = scheduler::with_current(|t| {
+        let space = t.space.as_deref().ok_or(errno::EINVAL)?;
+        // Адрес страницы __tls_get_addr — для PLT-вызова её самой.
+        let tls_helper = t.tls_state.lock().helper_addr();
+        crate::ld::resolve_plt(&t.libs, space, base, index, tls_helper)
+    })
+    .inspect_err(|e| {
+        crate::println!("ld: lazy PLT resolve failed base={base:#x} index={index} errno={e}");
+    })?;
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&resolved.to_le_bytes());
+    buf[8..].copy_from_slice(&slot.to_le_bytes());
+    copy_to_user(out, &buf)?;
+    Ok(0)
+}
+
+/// 15.5 строка 7: `so_next_irelative(out) -> 1 | 0` — следующий IFUNC-слот
+/// [slot, resolver] для обёртки load_so / трамплина PIE. Буфер проверяется
+/// до снятия из очереди: битый указатель очередь не теряет.
+fn sys_so_next_irelative(out: u64) -> SysResult {
+    check_user(out, 16, true)?;
+    let Some((slot, resolver)) =
+        scheduler::with_current(|t| crate::ld::next_irelative(&mut t.libs))
+    else {
+        return Ok(0);
+    };
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&slot.to_le_bytes());
+    buf[8..].copy_from_slice(&resolver.to_le_bytes());
+    copy_to_user(out, &buf)?;
+    Ok(1)
+}
+
+/// 15.5 строка 7: `so_store_irelative(slot, value) -> 0` — запись
+/// результата IFUNC-резолвера в выданный слот. Пишет ядро: при `-z now`
+/// слот лежит в read-only RELRO. Слот/значение валидирует загрузчик.
+fn sys_so_store_irelative(slot: u64, value: u64) -> SysResult {
+    scheduler::with_current(|t| {
+        let space = t.space.clone().ok_or(errno::EINVAL)?;
+        crate::ld::store_irelative(&mut t.libs, &space, slot, value)
+    })?;
+    Ok(0)
+}
+
 /// `dlsym(base, name) -> addr`: адрес экспорта; base = 0 — поиск во всех библиотеках.
 fn sys_dlsym(handle: u64, name_ptr: u64, name_len: u64) -> SysResult {
     let name = user_string(name_ptr, name_len)?;
@@ -1521,12 +1895,8 @@ fn sys_dup2(old: u64, new: u64) -> SysResult {
         let handle = t.files.get(old).ok_or(errno::EBADF)?.clone();
         t.files.set(new, handle)
     })?;
-    if let Some(Handle::Socket(id)) = &replaced {
-        crate::net::socket::close(*id);
-    }
-    if let Some(Handle::Stream(id)) = &replaced {
-        crate::net::tcp::close(*id);
-    }
+    // Прежний дескриптор закрывает Drop вне замка; если это был дубликат
+    // того же сокета/канала, счётчик ссылок просто уменьшится.
     drop(replaced);
     Ok(new)
 }
@@ -1599,4 +1969,58 @@ fn sys_thread_exit() -> SysResult {
 /// 0 — снять лимит. Меньше уже занятых страниц задать нельзя (`ENOMEM`).
 fn sys_set_mem_limit(pages: u64) -> SysResult {
     scheduler::set_mem_limit(pages as usize).map(|_| 0)
+}
+
+/// 15.5 строка 4 (WP5.8): `mem_info(out_ptr)` — три u64 LE:
+/// [rss_pages, rss_peak_pages, mem_limit_pages] текущей задачи.
+/// Буфер проверяется до записи: при `-EFAULT` ничего не пишется.
+fn sys_mem_info(out: u64) -> SysResult {
+    check_user(out, 24, true)?;
+    let (rss, peak, limit) = scheduler::mem_info();
+    let mut buf = [0u8; 24];
+    buf[0..8].copy_from_slice(&(rss as u64).to_le_bytes());
+    buf[8..16].copy_from_slice(&(peak as u64).to_le_bytes());
+    buf[16..24].copy_from_slice(&(limit as u64).to_le_bytes());
+    copy_to_user(out, &buf)?;
+    Ok(0)
+}
+
+/// 15.5 строка 16 (WP8.2): `cpu_affinity(pid, op, mask_ptr)` — userland
+/// доступ к привязке задачи к CPU (раньше только shell-команда ядра).
+/// Маска — четыре u64 LE (256 слотов). GET пишет текущую маску; SET
+/// читает, применяет с пересечением с онлайн-CPU и пишет применённую
+/// обратно. Права SET: своя задача, задача своего uid или root.
+fn sys_cpu_affinity(pid: u64, op: u64, mask_ptr: u64) -> SysResult {
+    if op != affinity::GET && op != affinity::SET {
+        return Err(errno::EINVAL);
+    }
+    let pid: Pid = if pid == 0 {
+        scheduler::current_pid()
+    } else {
+        Pid::try_from(pid).map_err(|_| errno::EINVAL)?
+    };
+    // Буфер проверяем до любых изменений: при EFAULT ничего не применено.
+    check_user(mask_ptr, 32, true)?;
+    let current = scheduler::affinity(pid).ok_or(errno::ESRCH)?;
+    let applied = if op == affinity::GET {
+        current
+    } else {
+        let caller_uid = scheduler::with_current(|t| t.uid);
+        let target_uid = scheduler::task_uid(pid).ok_or(errno::ESRCH)?;
+        if pid != scheduler::current_pid() && caller_uid != 0 && caller_uid != target_uid {
+            return Err(errno::EPERM);
+        }
+        let bytes = copy_from_user(mask_ptr, 32)?;
+        let mut words = [0u64; 4];
+        for (i, word) in words.iter_mut().enumerate() {
+            *word = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        scheduler::set_affinity(pid, scheduler::CpuSet::from_words(words))?
+    };
+    let mut buf = [0u8; 32];
+    for (i, word) in applied.words().iter().enumerate() {
+        buf[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    copy_to_user(mask_ptr, &buf)?;
+    Ok(0)
 }

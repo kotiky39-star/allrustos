@@ -11,6 +11,11 @@ pub const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 pub const ELFCLASS64: u8 = 2;
 pub const ELFDATA2LSB: u8 = 1;
 pub const EV_CURRENT: u8 = 1;
+/// 15.5 строка 7: поддерживаемые EI_OSABI — System V (0, пишет rust-lld)
+/// и GNU/Linux (3). Чужая ABI (FreeBSD, Solaris и т.д.) — честный отказ
+/// разбора, а не молчаливый запуск образа с чужой семантикой.
+pub const ELFOSABI_NONE: u8 = 0;
+pub const ELFOSABI_GNU: u8 = 3;
 pub const ET_EXEC: u16 = 2;
 pub const ET_DYN: u16 = 3;
 pub const EM_X86_64: u16 = 62;
@@ -75,6 +80,8 @@ pub enum ElfError {
     NotExecutable,
     NotSharedObject,
     WrongMachine,
+    /// EI_OSABI / e_flags / e_ehsize вне поддерживаемого профиля x86_64.
+    UnsupportedAbi,
     BadProgramHeaders,
     SegmentOutOfFile,
     BadSegment,
@@ -92,6 +99,7 @@ impl ElfError {
             ElfError::NotExecutable => "not an ET_EXEC/ET_DYN executable",
             ElfError::NotSharedObject => "not an ET_DYN shared object",
             ElfError::WrongMachine => "not x86_64",
+            ElfError::UnsupportedAbi => "unsupported ELF ABI (OSABI/flags)",
             ElfError::BadProgramHeaders => "bad program header table",
             ElfError::SegmentOutOfFile => "segment outside of file",
             ElfError::BadSegment => "inconsistent segment sizes",
@@ -169,6 +177,18 @@ impl<'a> ElfFile<'a> {
         }
         if header.e_machine != EM_X86_64 {
             return Err(ElfError::WrongMachine);
+        }
+        // 15.5 строка 7: неподдерживаемый ABI диагностируется, а не
+        // игнорируется: чужой EI_OSABI, ненулевые e_flags (у x86_64 флагов
+        // нет), e_version/e_ehsize не по спецификации ELF64.
+        if header.ident[7] != ELFOSABI_NONE && header.ident[7] != ELFOSABI_GNU {
+            return Err(ElfError::UnsupportedAbi);
+        }
+        if header.e_version != u32::from(EV_CURRENT)
+            || header.e_flags != 0
+            || header.e_ehsize as usize != size_of::<Elf64Header>()
+        {
+            return Err(ElfError::UnsupportedAbi);
         }
         if header.e_phentsize as usize != size_of::<Elf64ProgramHeader>() {
             return Err(ElfError::BadProgramHeaders);
@@ -307,6 +327,9 @@ pub const DT_NULL: i64 = 0;
 /// WP9.5: зависимость от другого разделяемого объекта (имя в `.dynstr`).
 pub const DT_NEEDED: i64 = 1;
 pub const DT_PLTRELSZ: i64 = 2;
+/// Адрес .got.plt: GOT[1] — дескриптор библиотеки, GOT[2] — резолвер
+/// ленивого связывания (15.5 строка 7).
+pub const DT_PLTGOT: i64 = 3;
 pub const DT_HASH: i64 = 4;
 pub const DT_STRTAB: i64 = 5;
 pub const DT_SYMTAB: i64 = 6;
@@ -316,9 +339,31 @@ pub const DT_RELAENT: i64 = 9;
 pub const DT_STRSZ: i64 = 10;
 pub const DT_SYMENT: i64 = 11;
 pub const DT_SONAME: i64 = 14;
+/// Поиск зависимостей по путям из файла не поддерживается (только /lib по
+/// простому имени): DT_RPATH/DT_RUNPATH — честный ENOEXEC загрузчика.
+pub const DT_RPATH: i64 = 15;
+pub const DT_RUNPATH: i64 = 29;
 pub const DT_REL: i64 = 17;
 pub const DT_PLTREL: i64 = 20;
 pub const DT_JMPREL: i64 = 23;
+/// 15.5 строка 7: немедленное связывание PLT (`-z now` без флагов):
+/// все JUMP_SLOT разрешаются при загрузке, отсутствующий сильный символ —
+/// отказ загрузки, а не сюрприз при первом вызове.
+pub const DT_BIND_NOW: i64 = 24;
+/// Preinit-массив главного образа не поддерживается (конструкторы —
+/// DT_INIT/INIT_ARRAY): честный отказ вместо молчаливого пропуска.
+pub const DT_PREINIT_ARRAY: i64 = 32;
+pub const DT_PREINIT_ARRAYSZ: i64 = 33;
+/// Упакованные релокации RELR не поддерживаются: отказ, а не пропуск
+/// (пропуск оставил бы битые указатели в образе).
+pub const DT_RELR: i64 = 36;
+pub const DT_RELRSZ: i64 = 35;
+pub const DT_RELRENT: i64 = 37;
+/// Версионные символы не поддерживаются: отказ вместо связывания по
+/// имени без учёта версии.
+pub const DT_VERSYM: i64 = 0x6fff_fff0;
+pub const DT_VERDEF: i64 = 0x6fff_fffc;
+pub const DT_VERNEED: i64 = 0x6fff_fffe;
 /// WP11.1.1: конструктор библиотеки (адрес функции в образе).
 pub const DT_INIT: i64 = 12;
 /// WP11.1.1: массив конструкторов и его размер в байтах.
@@ -340,7 +385,82 @@ pub const DT_GNU_HASH: i64 = 0x6fff_fef5;
 pub const DT_DEBUG: i64 = 21;
 /// Флаги компоновки; `DF_BIND_NOW` — немедленное связывание (`-z now`).
 pub const DT_FLAGS: i64 = 30;
+pub const DF_ORIGIN: u64 = 0x1;
+pub const DF_SYMBOLIC: u64 = 0x2;
+pub const DF_TEXTREL: u64 = 0x4;
 pub const DF_BIND_NOW: u64 = 0x8;
+pub const DF_STATIC_TLS: u64 = 0x10;
+/// 15.5 строка 7: биты DT_FLAGS, семантику которых загрузчик честно
+/// выполняет: BIND_NOW — немедленное связывание, STATIC_TLS — модули TLS
+/// и так выделяются статически при загрузке. ORIGIN без RPATH/RUNPATH
+/// безвреден (путей поиска всё равно нет; сами теги отклоняются).
+/// SYMBOLIC (особый порядок поиска) и TEXTREL (релокации в .text, против
+/// W^X) не поддерживаются — ENOEXEC, а не молчаливое игнорирование.
+pub const DF_SUPPORTED: u64 = DF_ORIGIN | DF_BIND_NOW | DF_STATIC_TLS;
+/// Биты DT_FLAGS_1: NOW — немедленное связывание, GLOBAL — символы и так
+/// видны последующим загрузкам, PIE — главный образ, NODUMP — подсказка
+/// дампа. Остальное (NODELETE, NOOPEN, INITFIRST, DIRECT, INTERPOSE,
+/// фильтры и т.д.) меняет семантику, которую загрузчик не выполняет, —
+/// честный ENOEXEC.
+pub const DF_1_NOW: u64 = 0x1;
+pub const DF_1_GLOBAL: u64 = 0x2;
+pub const DF_1_NODELETE: u64 = 0x8;
+pub const DF_1_NOOPEN: u64 = 0x40;
+pub const DF_1_NODUMP: u64 = 0x1000;
+pub const DF_1_PIE: u64 = 0x0800_0000;
+pub const DF_1_SUPPORTED: u64 = DF_1_NOW | DF_1_GLOBAL | DF_1_NODUMP | DF_1_PIE;
+
+/// 15.5 строка 7: немедленное ли связывание PLT у образа: DT_BIND_NOW
+/// либо DF_BIND_NOW, либо DF_1_NOW. Без них — ленивое: JUMP_SLOT
+/// разрешается резолвером при первом вызове через PLT.
+pub fn bind_now(flags: u64, flags_1: u64, bind_now_tag: bool) -> bool {
+    bind_now_tag || flags & DF_BIND_NOW != 0 || flags_1 & DF_1_NOW != 0
+}
+
+/// 15.5 строка 7: все ли биты DT_FLAGS/DT_FLAGS_1 поддерживаются
+/// загрузчиком (см. DF_SUPPORTED/DF_1_SUPPORTED).
+pub fn dynamic_flags_supported(flags: u64, flags_1: u64) -> bool {
+    flags & !DF_SUPPORTED == 0 && flags_1 & !DF_1_SUPPORTED == 0
+}
+
+/// 15.5 строка 7: тег .dynamic, который загрузчик понимает или честно
+/// может пропустить без изменения семантики (SONAME, DEBUG, RELACOUNT —
+/// подсказка порядка RELATIVE, все релокации применяются и без неё).
+/// Всё остальное (RPATH/RUNPATH, версии символов, RELR, фильтры,
+/// preinit, TEXTREL...) — неподдерживаемая семантика: ENOEXEC.
+pub fn dynamic_tag_supported(tag: i64) -> bool {
+    matches!(
+        tag,
+        DT_NULL
+            | DT_NEEDED
+            | DT_PLTRELSZ
+            | DT_PLTGOT
+            | DT_HASH
+            | DT_STRTAB
+            | DT_SYMTAB
+            | DT_RELA
+            | DT_RELASZ
+            | DT_RELAENT
+            | DT_STRSZ
+            | DT_SYMENT
+            | DT_INIT
+            | DT_FINI
+            | DT_SONAME
+            | DT_REL
+            | DT_DEBUG
+            | DT_PLTREL
+            | DT_JMPREL
+            | DT_BIND_NOW
+            | DT_INIT_ARRAY
+            | DT_FINI_ARRAY
+            | DT_INIT_ARRAYSZ
+            | DT_FINI_ARRAYSZ
+            | DT_FLAGS
+            | DT_GNU_HASH
+            | DT_RELACOUNT
+            | DT_FLAGS_1
+    )
+}
 pub const DT_TEXTREL: i64 = 22;
 pub const DT_RELACOUNT: i64 = 0x6fff_fff9;
 pub const DT_FLAGS_1: i64 = 0x6fff_fffb;
@@ -367,6 +487,10 @@ pub const R_X86_64_DTPOFF32: u32 = 21;
 pub const R_X86_64_GOTTPOFF: u32 = 22;
 pub const R_X86_64_TPOFF32: u32 = 23;
 pub const R_X86_64_TLSDESC: u32 = 36;
+/// 15.5 строка 7: IFUNC — слот заполняет результат вызова резолвера
+/// (addend — виртуальный адрес резолвера в образе). Резолвер вызывает
+/// ring 3 (обёртка load_so / трамплин PIE), ядро код ring 3 не исполняет.
+pub const R_X86_64_IRELATIVE: u32 = 37;
 
 /// Неопределённый символ (индекс секции).
 pub const SHN_UNDEF: u16 = 0;
@@ -375,6 +499,16 @@ pub const STB_WEAK: u8 = 2;
 /// Тип символа `STT_TLS`: `st_value` — смещение внутри TLS-сегмента модуля,
 /// а не виртуальный адрес (WP11.1.3).
 pub const STT_TLS: u8 = 6;
+/// 15.5 строка 7: тип символа GNU IFUNC: st_value — адрес резолвера,
+/// а не реализации; релокации на такой символ — IRELATIVE-очередь.
+pub const STT_GNU_IFUNC: u8 = 10;
+/// Видимость символа (младшие 2 бита st_other): hidden/internal не
+/// экспортируются (dlsym и чужие библиотеки их не видят), protected
+/// экспортируется, но собственное определение не перехватывается.
+pub const STV_DEFAULT: u8 = 0;
+pub const STV_INTERNAL: u8 = 1;
+pub const STV_HIDDEN: u8 = 2;
+pub const STV_PROTECTED: u8 = 3;
 
 /// Запись .dynamic (Elf64_Dyn).
 #[repr(C)]
@@ -433,6 +567,20 @@ impl Elf64Sym {
     #[inline]
     pub fn typ(&self) -> u8 {
         self.st_info & 0xF
+    }
+    /// Видимость символа (`STV_*`, младшие 2 бита `st_other`).
+    #[inline]
+    pub fn visibility(&self) -> u8 {
+        self.st_other & 0x3
+    }
+    /// Экспортируется ли символ наружу: определён, не локальный и не
+    /// hidden/internal (15.5 строка 7).
+    #[inline]
+    pub fn is_exported(&self) -> bool {
+        self.is_defined()
+            && self.bind() != STB_LOCAL
+            && self.visibility() != STV_HIDDEN
+            && self.visibility() != STV_INTERNAL
     }
 }
 

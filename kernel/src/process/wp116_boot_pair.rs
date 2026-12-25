@@ -16,14 +16,14 @@ use crate::{
 // SAFETY: the linker keeps this section inside read-only, non-executable .rodata.
 #[unsafe(link_section = ".rodata.wp116_boot_init_elf")]
 #[used]
-static WP116_BOOT_INIT_ELF: [u8; 21520] = *include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
+static WP116_BOOT_INIT_ELF: [u8; 25760] = *include_bytes!(concat!(env!("OUT_DIR"), "/init.elf"));
 
 // SAFETY: this unique ELF-inspection symbol names only the pending statusd data.
 #[unsafe(no_mangle)]
 // SAFETY: no entry points or mutable data are placed in this read-only section.
 #[unsafe(link_section = ".rodata.wp116_boot_statusd_elf")]
 #[used]
-static WP116_BOOT_STATUSD_ELF: [u8; 33696] =
+static WP116_BOOT_STATUSD_ELF: [u8; 33808] =
     *include_bytes!(concat!(env!("OUT_DIR"), "/statusd.elf"));
 
 pub(crate) fn start_gui_init() -> Result<Pid, i64> {
@@ -39,15 +39,18 @@ pub(crate) fn start_gui_init() -> Result<Pid, i64> {
     let mut space = AddressSpace::new_user().map_err(map_err)?;
     // No embedded substitute: load the exact bytes that the mounted FAT
     // actually returned, after comparing them with the read-only pin.
-    let image = load_image(&disk_init, "/bin/init.elf", &mut space)?;
+    let mut image = load_image(&disk_init, "/bin/init.elf", Arc::get_mut(&mut space).expect("fresh space is unique"))?;
     crate::serial::write_str("\nwp116-init-source: mounted FAT /bin/init.elf matches boot pin\n");
-    let (rsp, argc, argv) = setup_stack(&mut space, &args)?;
+    let (rsp, argc, argv, stack_vma, guard_vma) = setup_stack(Arc::get_mut(&mut space).expect("fresh space is unique"), &args)?;
+    image.vmas.insert(stack_vma);
+    image.vmas.insert(guard_vma);
     scheduler::spawn_gui_init(UserTaskSpec {
         name: String::from("init"),
         parent: shell_pid(),
         uid: 0,
         gid: 0,
-        space: Arc::new(space),
+        pgid: None,
+        space,
         frame: user_frame(image.entry, rsp, argc, argv),
         files: FileTable::new_std(),
         cwd: String::from("/"),
@@ -55,6 +58,9 @@ pub(crate) fn start_gui_init() -> Result<Pid, i64> {
         fs_base: image.tls_block.map(|block| block.tp).unwrap_or(0),
         tls_state: image.tls_state,
         tls_block: image.tls_block,
+        clone_stack: None,
+        mem_limit: scheduler::DEFAULT_MEM_LIMIT_PAGES,
+        affinity: scheduler::online_mask(),
         vmas: image.vmas,
         libs: image.libs,
     })
@@ -76,14 +82,17 @@ extern "C" fn statusd_supervisor(_arg: u64) {
         let started = scheduler::start_bound_statusd(|owner, files| {
             let args = [String::from("statusd")];
             let mut space = AddressSpace::new_user().map_err(map_err)?;
-            let image = load_image(&WP116_BOOT_STATUSD_ELF, "/bin/statusd.elf", &mut space)?;
-            let (rsp, argc, argv) = setup_stack(&mut space, &args)?;
+            let mut image = load_image(&WP116_BOOT_STATUSD_ELF, "/bin/statusd.elf", Arc::get_mut(&mut space).expect("fresh space is unique"))?;
+            let (rsp, argc, argv, stack_vma, guard_vma) = setup_stack(Arc::get_mut(&mut space).expect("fresh space is unique"), &args)?;
+            image.vmas.insert(stack_vma);
+            image.vmas.insert(guard_vma);
             Ok(UserTaskSpec {
                 name: String::from("statusd-user"),
                 parent: owner,
                 uid: 0,
                 gid: 0,
-                space: Arc::new(space),
+        pgid: None,
+                space,
                 frame: user_frame(image.entry, rsp, argc, argv),
                 files,
                 cwd: String::from("/"),
@@ -91,6 +100,9 @@ extern "C" fn statusd_supervisor(_arg: u64) {
                 fs_base: image.tls_block.map(|block| block.tp).unwrap_or(0),
                 tls_state: image.tls_state,
                 tls_block: image.tls_block,
+                clone_stack: None,
+                mem_limit: scheduler::DEFAULT_MEM_LIMIT_PAGES,
+                affinity: scheduler::online_mask(),
                 vmas: image.vmas,
                 libs: image.libs,
             })

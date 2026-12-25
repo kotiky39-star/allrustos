@@ -12,7 +12,8 @@
 //! `SCHED` нельзя (его `Drop` будит ждущих и берёт `SCHED`).
 //!
 //! Семантика POSIX: чтение пустого канала без писателей — 0 (EOF); запись
-//! без читателей — `EPIPE` (сигнала SIGPIPE нет); блокирующая запись пишет
+//! без читателей — `EPIPE` (15.5 строка 6: syscall-слой добавляет SIGPIPE
+//! писателю); блокирующая запись пишет
 //! всё; сигнал или kill прерывают ожидание (`EINTR`, если ничего не передано).
 
 use alloc::collections::VecDeque;
@@ -58,6 +59,11 @@ impl Pipe {
     /// WP7.5: остались ли читатели (для POLLERR на конце записи).
     pub fn has_readers(&self) -> bool {
         self.state.lock().readers > 0
+    }
+
+    /// 15.5 row15: остались ли писатели (для POLLHUP на конце чтения).
+    pub fn has_writers(&self) -> bool {
+        self.state.lock().writers > 0
     }
 }
 

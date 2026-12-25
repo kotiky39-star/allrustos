@@ -41,6 +41,12 @@ pub const VECTOR_AHCI: u8 = 0x46;
 pub const VECTOR_E1000: u8 = 0x47;
 /// WP13.2.5: MSI контроллера xHCI (interrupter 0).
 pub const VECTOR_XHCI: u8 = 0x48;
+/// 15.5 row12: MSI контроллера NVMe (IO CQ 1, IV 0).
+pub const VECTOR_NVME: u8 = 0x49;
+/// 15.5 row12: MSI-X virtio-blk (legacy queue 0, запись таблицы 0).
+pub const VECTOR_VIRTIO_BLK: u8 = 0x4b;
+/// Последний внешний вектор (размер per-CPU счётчиков).
+pub const VECTOR_LAST: u8 = VECTOR_VIRTIO_BLK;
 /// Delivery receipts belong to logical slots, never to the low bits of an APIC ID.
 const RESCHED_SLOTS: usize = crate::arch::percpu::CPU_SLOTS;
 static RESCHED_SEEN: [AtomicU64; RESCHED_SLOTS] = [const { AtomicU64::new(0) }; RESCHED_SLOTS];
@@ -208,6 +214,17 @@ pub fn dispatch(frame: &mut TrapFrame) {
                 crate::xhci::on_irq();
                 apic::eoi();
             }
+            // 15.5 row12: MSI NVMe / MSI-X virtio-blk — без замков и печати.
+            VECTOR_NVME => {
+                count_irq(VECTOR_NVME);
+                crate::nvme::on_irq();
+                apic::eoi();
+            }
+            VECTOR_VIRTIO_BLK => {
+                count_irq(VECTOR_VIRTIO_BLK);
+                crate::virtio::on_irq();
+                apic::eoi();
+            }
             VECTOR_RESCHED => on_resched_ipi(),
         v if v == abi::sys::SYSCALL_VECTOR => crate::syscall::dispatch(frame),
         other => {
@@ -291,4 +308,226 @@ pub fn self_test_ipi() -> bool {
         core::hint::spin_loop();
     }
     false
+}
+
+// =============================================================================
+// 15.5 строка 16: маршруты IRQ видны, проверяемы и переназначаемы.
+// Один снимок для shell-команды `irq` и `/proc/interrupts`: назначение
+// (APIC ID), логический CPU назначения и счётчик доставок именно этого
+// вектора именно на этом CPU — не суммарный счётчик чужих прерываний.
+// =============================================================================
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write as _;
+
+/// Один маршрут внешнего прерывания.
+pub struct RouteInfo {
+    /// `irq` (IOAPIC), `msi` или `msi-x`.
+    pub kind: &'static str,
+    /// Имя: номер ISA IRQ или устройство (`ahci`/`e1000`/`xhci`).
+    pub name: String,
+    pub vector: u8,
+    /// APIC ID назначения.
+    pub dest: u32,
+    /// Логический слот CPU назначения, если он онлайн.
+    pub cpu: Option<u32>,
+    /// Доставок этого вектора на CPU назначения.
+    pub handled: u64,
+}
+
+/// Онлайн CPU: (логический слот, APIC ID), BSP первым.
+pub fn online_cpus() -> Vec<(u32, u32)> {
+    let mut cpus = Vec::new();
+    crate::arch::percpu::for_each_cpu(|pc| cpus.push((pc.cpu_id, pc.apic_id())));
+    cpus
+}
+
+fn receipt(dest: u32, vector: u8) -> (Option<u32>, u64) {
+    let mut out = (None, 0);
+    crate::arch::percpu::for_each_cpu(|pc| {
+        if pc.apic_id() == dest {
+            out = (
+                Some(pc.cpu_id),
+                pc.irq_vectors[(vector - IRQ_BASE) as usize].load(Ordering::Relaxed),
+            );
+        }
+    });
+    out
+}
+
+/// Все маршруты: ISA IRQ через IOAPIC и включённые MSI/MSI-X устройства.
+pub fn routes() -> Vec<RouteInfo> {
+    let mut out = Vec::new();
+    if apic::ioapic_active() {
+        for irq in 0..16u8 {
+            if let Some(dest) = apic::irq_dest(irq) {
+                let vector = IRQ_BASE + irq;
+                let (cpu, handled) = receipt(dest, vector);
+                out.push(RouteInfo {
+                    kind: "irq",
+                    name: format!("{irq}"),
+                    vector,
+                    dest,
+                    cpu,
+                    handled,
+                });
+            }
+        }
+    }
+    for route in msi::ROUTES {
+        if let Some(dest) = route.destination() {
+            let (cpu, handled) = receipt(dest, route.vector);
+            out.push(RouteInfo {
+                kind: route.kind(),
+                name: String::from(route.name),
+                vector: route.vector,
+                dest,
+                cpu,
+                handled,
+            });
+        }
+    }
+    out
+}
+
+/// Человекочитаемый снимок для shell `irq` (формат строк сохранён).
+pub fn routes_text() -> String {
+    let mut s = String::new();
+    if apic::ioapic_active() {
+        let _ = writeln!(s, "irq: IOAPIC routing (irq -> apic id):");
+    } else {
+        let _ = writeln!(s, "irq: IOAPIC inactive (8259A virtual wire)");
+    }
+    for r in routes() {
+        match r.cpu {
+            Some(cpu) if r.kind == "irq" => {
+                let _ = writeln!(
+                    s,
+                    "  irq {:>2} -> apic {} vector {:#x} cpu {} handled {}",
+                    r.name, r.dest, r.vector, cpu, r.handled
+                );
+            }
+            Some(cpu) => {
+                let _ = writeln!(
+                    s,
+                    "  {} {} -> apic {} vector {:#x} cpu {} handled {}",
+                    r.kind, r.name, r.dest, r.vector, cpu, r.handled
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    s,
+                    "  {} {} -> apic {} vector {:#x} has no online receipt",
+                    r.kind, r.name, r.dest, r.vector
+                );
+            }
+        }
+    }
+    let _ = writeln!(s, "irq: external NMIs {}", crate::smp::EXTERNAL_NMIS.load(Ordering::Relaxed));
+    let _ = writeln!(s, "irq: per-CPU external IRQs:");
+    crate::arch::percpu::for_each_cpu(|pc| {
+        let _ = writeln!(
+            s,
+            "  cpu {}: {} irqs (last vector {:#x})",
+            pc.cpu_id,
+            pc.irqs.load(Ordering::Relaxed),
+            pc.last_irq.load(Ordering::Relaxed)
+        );
+    });
+    s
+}
+
+/// Машинночитаемый снимок `/proc/interrupts`:
+/// `kind name vector dest_apic cpu handled` и итоги по CPU.
+pub fn proc_interrupts() -> String {
+    let mut s = String::from("# kind name vector dest_apic cpu handled\n");
+    for r in routes() {
+        let cpu = r.cpu.map_or(-1i64, i64::from);
+        let _ = writeln!(
+            s,
+            "{} {} {:#x} {} {} {}",
+            r.kind, r.name, r.vector, r.dest, cpu, r.handled
+        );
+    }
+    crate::arch::percpu::for_each_cpu(|pc| {
+        let _ = writeln!(
+            s,
+            "cpu {} irqs {} last_vector {:#x}",
+            pc.cpu_id,
+            pc.irqs.load(Ordering::Relaxed),
+            pc.last_irq.load(Ordering::Relaxed)
+        );
+    });
+    s
+}
+
+/// Переназначает маршрут `name` (`ahci`/`e1000`/`xhci` или `irq<N>`) на
+/// логический CPU `slot` с проверкой чтением обратно в железе.
+/// IRQ0 (таймер) не двигаем: он закреплён за BSP распределением WP8.4.
+pub fn retarget(name: &str, slot: u32) -> Result<String, &'static str> {
+    let dest = online_cpus()
+        .iter()
+        .find(|(s, _)| *s == slot)
+        .map(|(_, apic)| *apic)
+        .ok_or("cpu slot is not online")?;
+    if dest >= 255 {
+        return Err("destination APIC id does not fit MSI/IOAPIC field");
+    }
+    if let Some(num) = name.strip_prefix("irq") {
+        let irq: u8 = num.parse().map_err(|_| "usage: irq set <ahci|e1000|xhci|irqN> <cpu>")?;
+        if irq == IRQ_PIT {
+            return Err("irq0 timer stays on BSP");
+        }
+        if !apic::ioapic_active() || apic::irq_dest(irq).is_none() {
+            return Err("irq is not routed through IOAPIC");
+        }
+        if !apic::ioapic_set_dest(irq, dest) {
+            return Err("IOAPIC did not accept new destination");
+        }
+        return Ok(format!(
+            "irq: irq {} -> apic {} vector {:#x} cpu {}",
+            irq,
+            dest,
+            IRQ_BASE + irq,
+            slot
+        ));
+    }
+    let route = msi::ROUTES
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or("usage: irq set <ahci|e1000|xhci|irqN> <cpu>")?;
+    if !route.is_enabled() {
+        return Err("route is not enabled (device absent or no MSI)");
+    }
+    if !route.retarget(dest) {
+        return Err("device did not accept new destination");
+    }
+    Ok(format!(
+        "irq: {} {} -> apic {} vector {:#x} cpu {}",
+        route.kind(),
+        route.name,
+        dest,
+        route.vector,
+        slot
+    ))
+}
+
+/// Балансировка маршрутов по онлайн CPU (та же политика, что при
+/// подъёме AP: ISA IRQ round-robin по AP кроме таймера, MSI/MSI-X
+/// устройства по AP по порядку). Возвращает число ISA-линий на AP.
+pub fn balance() -> Result<String, &'static str> {
+    let cpus = online_cpus();
+    if cpus.len() < 2 {
+        return Err("need at least 2 online CPUs to balance IRQ routes");
+    }
+    let ids: Vec<u32> = cpus.iter().map(|(_, apic)| *apic).collect();
+    let moved = apic::ioapic_distribute(&ids);
+    msi::distribute(&ids[1..]);
+    Ok(format!(
+        "irq: balanced across {} CPUs ({} ISA IRQs on APs, MSI/MSI-X redistributed)",
+        cpus.len(),
+        moved
+    ))
 }

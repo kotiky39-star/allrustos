@@ -281,6 +281,12 @@ fn main(args: userland::Args) -> i32 {
         ok = false;
     }
 
+    if row3() {
+        println!("  15.5 row3 unlink/truncate/SIGBUS/threads: OK");
+    } else {
+        ok = false;
+    }
+
     if ok {
         println!("MMAPTEST: ALL OK");
         0
@@ -297,7 +303,7 @@ fn independent_maps() -> bool {
     use userland::{open, close, read, write, seek, mmap, munmap, msync, mprotect, unlink};
     use userland::open_flags::*;
     use userland::seek::{SEEK_SET, SEEK_END};
-    use userland::errno::{EBUSY, EINVAL, EPERM};
+    use userland::errno::{EINVAL, EPERM};
     const FILE: &str = "/twomaps.bin";
     const PAGE: u64 = 4096;
     let rw = PROT_READ | PROT_WRITE;
@@ -350,7 +356,9 @@ fn independent_maps() -> bool {
     let base = base as u64;
     let second = base + PAGE;
     let mut ok = expect("unaligned file offset rejected", mmap(0, PAGE, rw, MAP_SHARED, fd, 1) == -EINVAL);
-    ok &= expect("whole page past EOF rejected", mmap(0, PAGE, rw, MAP_SHARED, fd, PAGE * 2) == -EINVAL);
+    // 15.5 строка 3: целая страница за EOF отображается, доступ — SIGBUS (row3).
+    let past = mmap(0, PAGE, rw, MAP_SHARED, fd, PAGE * 2);
+    ok &= expect("whole page past EOF maps", past > 0 && munmap(past as u64, PAGE) == 0);
     ok &= expect("map does not move fd", seek(fd, 0, userland::seek::SEEK_CUR) == 4099);
     // SAFETY: обе страницы RW, хвост последней страницы доступен до её границы.
     unsafe {
@@ -375,7 +383,8 @@ fn independent_maps() -> bool {
         return expect("independent alias and private snapshot", false);
     }
     ok &= expect("alias cannot gain write", mprotect(alias as u64, PAGE, rw) == -EPERM);
-    ok &= expect("file busy while mapped", unlink(FILE) == -EBUSY && open(FILE, O_TRUNC | O_RDWR) == -EBUSY);
+    // 15.5 строка 3: unlink/truncate отображённого файла больше не EBUSY —
+    // отдельный сценарий row3() ниже, здесь файл доживает до конца проверки.
     // SAFETY: независимая копия доступна на запись, alias и second на чтение.
     unsafe {
         (private as *mut u8).write_volatile(b'P');
@@ -540,5 +549,332 @@ fn vma_split() -> bool {
     let kept = unsafe { core::ptr::read_volatile((q + page) as *const u64) } == 77;
     ok &= expect("content kept across PROT_NONE", kept);
     userland::munmap(q, 2 * page);
+    ok
+}
+
+// ─── 15.5 строка 3: unlink/truncate открытых отображений, SIGBUS за EOF,
+// псевдофайлы, общая карта потоков ─────────────────────────────────────────
+
+extern "C" fn on_sigbus(_sig: u64) {
+    userland::exit(42);
+}
+
+/// Потомок читает байт по адресу; 42 — SIGBUS, 139 — SIGSEGV, 0 — прочитал.
+fn child_read_code(addr: u64) -> i32 {
+    child_code(|| {
+        userland::sigaction(abi::sys::signals::SIGBUS, on_sigbus as *const () as u64, 0, 0);
+        // SAFETY: намеренное чтение; ожидается SIGBUS или успешное чтение.
+        unsafe { core::ptr::read_volatile(addr as *const u8) };
+    })
+}
+
+fn row3() -> bool {
+    use userland::{open, close, read, write, seek, mmap, munmap, msync, unlink};
+    use userland::open_flags::*;
+    use userland::seek::SEEK_SET;
+    use userland::errno::{ENODEV, ENOENT};
+    const PAGE: u64 = 4096;
+    let rw = PROT_READ | PROT_WRITE;
+    let mut ok = true;
+
+    // Псевдофайлы не отображаются: ENODEV и shared, и private, без фиктивных данных.
+    for path in ["/dev/zero", "/dev/null", "/proc/meminfo"] {
+        let fd = open(path, O_RDONLY);
+        if fd < 0 {
+            ok &= expect("open pseudo", false);
+            continue;
+        }
+        let fd = fd as u64;
+        ok &= expect("pseudo shared mmap ENODEV", mmap(0, PAGE, PROT_READ, MAP_SHARED, fd, 0) == -ENODEV);
+        ok &= expect("pseudo private mmap ENODEV", mmap(0, PAGE, PROT_READ, MAP_PRIVATE, fd, 0) == -ENODEV);
+        close(fd);
+    }
+    if ok {
+        println!("  pseudo mmap ENODEV: OK");
+    }
+
+    // unlink открытого отображённого файла: объект живёт, имя свободно.
+    let fd = open("/orphan.bin", O_CREAT | O_TRUNC | O_RDWR);
+    if fd < 0 {
+        return expect("create orphan", false);
+    }
+    let fd = fd as u64;
+    let mut seed = [b'A'; 8192];
+    seed[4096] = b'B';
+    ok &= expect("seed orphan", write(fd, &seed) == 8192);
+    let base = mmap(0, 2 * PAGE, rw, MAP_SHARED, fd, 0);
+    if base <= 0 {
+        return expect("mmap orphan", false);
+    }
+    let base = base as u64;
+    ok &= expect("unlink mapped file", unlink("/orphan.bin") == 0);
+    ok &= expect("unlinked name gone", open("/orphan.bin", O_RDONLY) == -ENOENT);
+    // SAFETY: отображение живо после unlink, обе страницы RW.
+    unsafe {
+        ok &= expect("orphan map readable", (base as *const u8).read_volatile() == b'A'
+            && ((base + PAGE) as *const u8).read_volatile() == b'B');
+        (base as *mut u8).write_volatile(b'Y');
+    }
+    let mut buf = [0u8; 4];
+    ok &= expect("orphan fd sees map write", seek(fd, 0, SEEK_SET) == 0
+        && read(fd, &mut buf) == 4 && buf[0] == b'Y');
+    ok &= expect("orphan fd write", seek(fd, 4096, SEEK_SET) == 4096 && write(fd, b"Z") == 1);
+    // SAFETY: вторая страница отображения RW.
+    ok &= expect("orphan map sees fd write", unsafe { ((base + PAGE) as *const u8).read_volatile() } == b'Z');
+    // Новое имя — новый объект: старый msync его не портит.
+    let nfd = open("/orphan.bin", O_CREAT | O_RDWR);
+    if nfd < 0 {
+        return expect("recreate orphan name", false);
+    }
+    let nfd = nfd as u64;
+    ok &= expect("write new file", write(nfd, b"new!") == 4);
+    ok &= expect("orphan msync", msync(base, 2 * PAGE) == 0);
+    let mut nbuf = [0u8; 4];
+    ok &= expect("new file intact after orphan msync", seek(nfd, 0, SEEK_SET) == 0
+        && read(nfd, &mut nbuf) == 4 && &nbuf == b"new!");
+    ok &= expect("munmap orphan", munmap(base, 2 * PAGE) == 0);
+    close(fd);
+    close(nfd);
+    ok &= expect("unlink recreated", unlink("/orphan.bin") == 0);
+    if ok {
+        println!("  unlink mapped keeps object: OK");
+    }
+
+    // mmap за EOF разрешён, доступ за EOF — SIGBUS (shared и private).
+    let fd = open("/trunc.bin", O_CREAT | O_TRUNC | O_RDWR);
+    if fd < 0 {
+        return expect("create trunc", false);
+    }
+    let fd = fd as u64;
+    ok &= expect("seed trunc", write(fd, &[b'C'; 8192]) == 8192);
+    let base = mmap(0, 3 * PAGE, rw, MAP_SHARED, fd, 0);
+    if base <= 0 {
+        return expect("mmap past EOF allowed", false);
+    }
+    let base = base as u64;
+    ok &= expect("shared past EOF SIGBUS", child_read_code(base + 2 * PAGE) == 42);
+    let priv_map = mmap(0, 3 * PAGE, rw, MAP_PRIVATE, fd, 0);
+    if priv_map <= 0 {
+        return expect("private mmap past EOF allowed", false);
+    }
+    ok &= expect("private past EOF SIGBUS", child_read_code(priv_map as u64 + 2 * PAGE) == 42);
+    ok &= expect("munmap private past EOF", munmap(priv_map as u64, 3 * PAGE) == 0);
+
+    // truncate открытого отображённого файла: доступ за новым EOF — SIGBUS,
+    // рост файла поднимает страницы обратно с новыми данными.
+    let tfd = open("/trunc.bin", O_TRUNC | O_RDWR);
+    ok &= expect("truncate mapped file", tfd >= 0);
+    if tfd >= 0 {
+        close(tfd as u64);
+    }
+    ok &= expect("after truncate SIGBUS", child_read_code(base) == 42);
+    ok &= expect("regrow trunc", seek(fd, 0, SEEK_SET) == 0 && write(fd, &[b'D'; 8192]) == 8192);
+    // SAFETY: файл снова 8192 байт, страницы поднимаются по #PF.
+    unsafe {
+        ok &= expect("regrown map readable", (base as *const u8).read_volatile() == b'D'
+            && ((base + PAGE) as *const u8).read_volatile() == b'D');
+        (base as *mut u8).write_volatile(b'E');
+    }
+    ok &= expect("msync regrown", msync(base, 2 * PAGE) == 0);
+    ok &= expect("regrown write persisted", seek(fd, 0, SEEK_SET) == 0
+        && read(fd, &mut buf) == 4 && buf[0] == b'E');
+    ok &= expect("still past EOF SIGBUS", child_read_code(base + 2 * PAGE) == 42);
+    ok &= expect("munmap trunc", munmap(base, 3 * PAGE) == 0);
+    close(fd);
+    ok &= expect("unlink trunc", unlink("/trunc.bin") == 0);
+    if ok {
+        println!("  truncate mapped + SIGBUS + regrow: OK");
+    }
+
+    ok &= row3_threads();
+    ok
+}
+
+// Потоки: свой стек на поток (clone стек не выделяет), запуск сериализован
+// флагом started, дальше потоки работают параллельно.
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+static THR_TOP: AtomicU64 = AtomicU64::new(0);
+static THR_ENTRY: AtomicU64 = AtomicU64::new(0);
+static THR_SLOT: AtomicU32 = AtomicU32::new(0);
+static THR_STARTED: AtomicU32 = AtomicU32::new(0);
+static THR_DONE: AtomicU32 = AtomicU32::new(0);
+static THR_FAIL: AtomicU32 = AtomicU32::new(0);
+static THR_FILE_ADDR: AtomicU64 = AtomicU64::new(0);
+static THR_PHASE: AtomicU32 = AtomicU32::new(0);
+static THR_SHARED_BASE: AtomicU64 = AtomicU64::new(0);
+
+fn spawn_thread(entry: extern "C" fn(), slot: u32, stack_top: u64) -> bool {
+    THR_TOP.store(stack_top, Ordering::SeqCst);
+    THR_ENTRY.store(entry as *const () as u64, Ordering::SeqCst);
+    THR_SLOT.store(slot, Ordering::SeqCst);
+    let before = THR_STARTED.load(Ordering::SeqCst);
+    match userland::clone() {
+        0 => {
+            let top = THR_TOP.load(Ordering::SeqCst);
+            let entry = THR_ENTRY.load(Ordering::SeqCst);
+            // SAFETY: стек потока выделен родителем mmap-ом и жив весь тест;
+            // entry завершается thread_exit и не возвращается.
+            unsafe {
+                core::arch::asm!(
+                    "mov rsp, {top}",
+                    "call {entry}",
+                    "ud2",
+                    top = in(reg) top,
+                    entry = in(reg) entry,
+                    options(noreturn)
+                );
+            }
+        }
+        pid if pid > 0 => {
+            for _ in 0..5000 {
+                if THR_STARTED.load(Ordering::SeqCst) > before {
+                    return true;
+                }
+                userland::sleep_ms(1);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+extern "C" fn load_thread() {
+    let slot = THR_SLOT.load(Ordering::SeqCst);
+    THR_STARTED.fetch_add(1, Ordering::SeqCst);
+    let rw = PROT_READ | PROT_WRITE;
+    for i in 0..40u64 {
+        let p = userland::mmap(0, 8192, rw, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
+        if p <= 0 {
+            THR_FAIL.fetch_add(1, Ordering::SeqCst);
+            break;
+        }
+        // SAFETY: две страницы только что отображены RW этим потоком.
+        unsafe { (p as *mut u8).write_volatile((slot as u8) ^ (i as u8)) };
+        if userland::mprotect(p as u64, 4096, PROT_READ) != 0
+            || userland::munmap(p as u64, 8192) != 0
+        {
+            THR_FAIL.fetch_add(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    // Запись в общее файловое отображение родителя — свой байт на поток.
+    let base = THR_SHARED_BASE.load(Ordering::SeqCst);
+    if base != 0 {
+        // SAFETY: родитель держит отображение RW весь тест потоков.
+        unsafe { ((base + u64::from(slot)) as *mut u8).write_volatile(b'0' + slot as u8) };
+    }
+    THR_DONE.fetch_add(1, Ordering::SeqCst);
+    userland::futex_wake(&THR_DONE as *const AtomicU32 as u64, 1);
+    userland::thread_exit();
+}
+
+extern "C" fn file_thread() {
+    THR_STARTED.fetch_add(1, Ordering::SeqCst);
+    let fd = userland::open("/thr.bin", userland::open_flags::O_RDWR);
+    if fd < 0 {
+        THR_FAIL.fetch_add(1, Ordering::SeqCst);
+        THR_PHASE.store(2, Ordering::SeqCst);
+        userland::thread_exit();
+    }
+    let p = userland::mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, 0);
+    userland::close(fd as u64);
+    if p <= 0 {
+        THR_FAIL.fetch_add(1, Ordering::SeqCst);
+        THR_PHASE.store(2, Ordering::SeqCst);
+        userland::thread_exit();
+    }
+    // SAFETY: страница файла отображена RW этим потоком.
+    unsafe { (p as *mut u8).write_volatile(b'T') };
+    THR_FILE_ADDR.store(p as u64, Ordering::SeqCst);
+    THR_PHASE.store(1, Ordering::SeqCst);
+    while THR_PHASE.load(Ordering::SeqCst) == 1 {
+        userland::sleep_ms(1);
+    }
+    if userland::munmap(p as u64, 4096) != 0 {
+        THR_FAIL.fetch_add(1, Ordering::SeqCst);
+    }
+    THR_PHASE.store(3, Ordering::SeqCst);
+    userland::thread_exit();
+}
+
+fn row3_threads() -> bool {
+    use userland::open_flags::*;
+    let rw = PROT_READ | PROT_WRITE;
+    let mut ok = true;
+    let fd = userland::open("/thr.bin", O_CREAT | O_TRUNC | O_RDWR);
+    if fd < 0 {
+        return expect("create thr", false);
+    }
+    let fd = fd as u64;
+    ok &= expect("seed thr", userland::write(fd, &[b'.'; 4096]) == 4096);
+    let base = userland::mmap(0, 4096, rw, MAP_SHARED, fd, 0);
+    if base <= 0 {
+        return expect("mmap thr", false);
+    }
+    let base = base as u64;
+    THR_SHARED_BASE.store(base, Ordering::SeqCst);
+
+    // Стеки потоков — анонимные отображения родителя.
+    let mut tops = [0u64; 4];
+    for top in &mut tops {
+        let stack = userland::mmap(0, 65536, rw, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
+        if stack <= 0 {
+            return expect("thread stack mmap", false);
+        }
+        *top = (stack as u64 + 65536) & !15;
+    }
+    // Поток сам отображает файл; родитель видит запись по тому же адресу.
+    ok &= expect("spawn file thread", spawn_thread(file_thread, 0, tops[0]));
+    for _ in 0..5000 {
+        if THR_PHASE.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        userland::sleep_ms(1);
+    }
+    let thr_addr = THR_FILE_ADDR.load(Ordering::SeqCst);
+    // SAFETY: поток держит отображение до фазы 2, адрес общий для процесса.
+    let thr_byte = if thr_addr != 0 { unsafe { (thr_addr as *const u8).read_volatile() } } else { 0 };
+    ok &= expect("parent sees thread mmap write", thr_byte == b'T');
+    THR_PHASE.store(2, Ordering::SeqCst);
+    for _ in 0..5000 {
+        if THR_PHASE.load(Ordering::SeqCst) == 3 {
+            break;
+        }
+        userland::sleep_ms(1);
+    }
+    ok &= expect("thread munmap done", THR_PHASE.load(Ordering::SeqCst) == 3);
+
+    // Параллельная нагрузка: 4 потока mmap/mprotect/munmap + родитель.
+    THR_DONE.store(0, Ordering::SeqCst);
+    for slot in 0..4u32 {
+        ok &= expect("spawn load thread", spawn_thread(load_thread, slot, tops[slot as usize]));
+    }
+    for i in 0..40u64 {
+        let p = userland::mmap(0, 8192, rw, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
+        if p <= 0 || userland::munmap(p as u64, 8192) != 0 {
+            ok &= expect("parent parallel mmap", false);
+            break;
+        }
+        let _ = i;
+    }
+    for _ in 0..10000 {
+        if THR_DONE.load(Ordering::SeqCst) >= 4 {
+            break;
+        }
+        userland::sleep_ms(1);
+    }
+    ok &= expect("all load threads done", THR_DONE.load(Ordering::SeqCst) == 4);
+    ok &= expect("no thread failures", THR_FAIL.load(Ordering::SeqCst) == 0);
+    // SAFETY: общее отображение родителя RW, потоки писали байты 0..4.
+    let bytes_ok = unsafe {
+        (0..4u64).all(|i| ((base + i) as *const u8).read_volatile() == b'0' + i as u8)
+    };
+    ok &= expect("thread writes in shared map", bytes_ok);
+    ok &= expect("parent munmap after threads", userland::munmap(base, 4096) == 0);
+    userland::close(fd);
+    ok &= expect("unlink thr", userland::unlink("/thr.bin") == 0);
+    if ok {
+        println!("  threads shared map + parallel mmap: OK");
+    }
     ok
 }

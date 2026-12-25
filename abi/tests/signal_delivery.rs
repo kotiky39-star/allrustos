@@ -139,7 +139,10 @@ fn nodefer_nests_until_bound_then_preserves_pending() {
 fn explicit_mask_overrides_nodefer_and_unknown_flags_are_rejected() {
     let mut f = frame();
     set_action(SIGUSR1, HANDLER, bit(SIGUSR1), SA_NODEFER).unwrap();
-    assert!(set_action(SIGUSR1, HANDLER, 0, SA_NODEFER | 1).is_err());
+    // 15.5 строка 6: SA_NOCLDSTOP (1) теперь известен; SA_SIGINFO (4) — нет.
+    assert!(set_action(SIGUSR1, HANDLER, 0, SA_NODEFER | SA_NOCLDSTOP).is_ok());
+    set_action(SIGUSR1, HANDLER, bit(SIGUSR1), SA_NODEFER).unwrap();
+    assert!(set_action(SIGUSR1, HANDLER, 0, SA_NODEFER | 0x4).is_err());
     send(1, SIGUSR1).unwrap();
     deliver(&mut f);
     send(1, SIGUSR1).unwrap();
@@ -221,4 +224,43 @@ fn caught_sigtstp_runs_handler() {
     deliver(&mut f);
     assert_eq!((f.rip, f.rdi), (HANDLER, u64::from(SIGTSTP)));
     scheduler::with_current(|t| assert_eq!(t.stopped_with, 0));
+}
+
+#[test]
+fn resethand_resets_handler_before_delivery() {
+    // 15.5 строка 6: SA_RESETHAND — после доставки действие снова SIG_DFL.
+    let mut f = frame();
+    set_action(SIGUSR1, HANDLER, 0, SA_RESETHAND).unwrap();
+    send(1, SIGUSR1).unwrap();
+    deliver(&mut f);
+    assert_eq!(f.rip, HANDLER);
+    scheduler::with_current(|t| {
+        assert_eq!(t.actions[(SIGUSR1 - 1) as usize].handler, SIG_DFL);
+    });
+    sigreturn(&mut f).unwrap();
+    assert!(!has_handler(SIGUSR1));
+}
+
+#[test]
+fn default_ttin_ttou_stop_instead_of_exiting() {
+    // 15.5 строка 6: SIGTTIN/SIGTTOU по умолчанию — остановка, не выход.
+    for sig in [SIGTTIN, SIGTTOU] {
+        let mut f = frame();
+        scheduler::with_current(|t| t.stopped_with = 0);
+        send(1, sig).unwrap();
+        deliver(&mut f);
+        scheduler::with_current(|t| assert_eq!(t.stopped_with, sig));
+    }
+}
+
+#[test]
+fn disposition_reports_blocked_ignored_handler_default() {
+    // 15.5 строка 6: tty-gate различает четыре исхода SIGTTIN.
+    assert_eq!(disposition(SIGTTIN), Disposition::Default);
+    set_action(SIGTTIN, SIG_IGN, 0, 0).unwrap();
+    assert_eq!(disposition(SIGTTIN), Disposition::Ignored);
+    set_action(SIGTTIN, HANDLER, 0, 0).unwrap();
+    assert_eq!(disposition(SIGTTIN), Disposition::Handler);
+    set_mask(0, bit(SIGTTIN)).unwrap();
+    assert_eq!(disposition(SIGTTIN), Disposition::Blocked);
 }

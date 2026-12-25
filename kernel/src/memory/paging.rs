@@ -7,7 +7,8 @@
 //!   любые будущие отображения ядра (куча, стеки) сразу видны во всех
 //!   адресных пространствах процессов, которые копируют эти 256 записей.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use abi::boot::{BootInfo, HHDM_BASE, efi_memory_type};
 
@@ -330,7 +331,7 @@ pub fn smap_self_test() -> Result<&'static str, &'static str> {
         return Err("CPU has no SMAP (QEMU: -cpu qemu64,+smap)");
     }
     const VA: u64 = 0x0010_0000;
-    let mut space = AddressSpace::new_user().map_err(|_| "out of memory")?;
+    let space = AddressSpace::new_user().map_err(|_| "out of memory")?;
     space.alloc_and_map(VA, PRESENT | USER | WRITABLE | nx()).map_err(|_| "out of memory")?;
     let irq = cpu::irq_save();
     let old = cpu::read_cr3();
@@ -357,17 +358,49 @@ pub fn smap_self_test() -> Result<&'static str, &'static str> {
 /// Нижняя половина принадлежит процессу; верхняя (256 записей PML4) общая с ядром.
 pub struct AddressSpace {
     pml4: u64,
+    /// 15.5 строка 3: сериализует правки таблиц между потоками одного
+    /// пространства и zap при усечении файла из чужой задачи. Лист: под ним
+    /// только таблицы/фреймы/TLB, диска и SCHED нет.
+    lock: SpinLock<()>,
+    /// Пространство разделяют потоки: правки прав обязаны сбрасывать TLB
+    /// и на соседнем CPU, а не только локально.
+    shared: AtomicBool,
+    /// 15.5 строка 3: сериализует mmap/munmap/mprotect потоков (выбор
+    /// адреса, VMA, PTE — одна операция). Mutex уступает CPU; порядок:
+    /// mm -> vfs -> scheduler -> lock таблиц. Zap mm не берёт.
+    pub mm: crate::sync::Mutex<()>,
+    /// Сериализует COW-копирование одной страницы потоками (без диска).
+    pub cow: SpinLock<()>,
 }
 
 impl AddressSpace {
     /// Новое пустое пространство с отображённым ядром.
-    pub fn new_user() -> Result<Self, MapError> {
+    ///
+    /// 15.5 строка 17: возвращается сразу `Arc`, а объект строится в
+    /// куче по полям. При 256 слотах каждый `SpinLock` — 16 КиБ MCS-
+    /// узлов, и `AddressSpace` по значению (32 КиБ) переполнял стек
+    /// ядра 64 КиБ на пути spawn (double fault в prepare_image).
+    /// Пул MCS-узлов строки 16 уменьшит замки, но heap-конструкция
+    /// останется корректной и без него.
+    pub fn new_user() -> Result<Arc<Self>, MapError> {
+        let mut space = Arc::<Self>::new_uninit();
         let pml4 = frame::alloc_zeroed().ok_or(MapError::OutOfMemory)?;
         let kernel = kernel_pml4();
         for index in 256..512 {
             write_entry(pml4, index, read_entry(kernel, index));
         }
-        Ok(AddressSpace { pml4 })
+        // SAFETY: Arc только что выделен и ни с кем не разделяется;
+        // каждое поле пишется ровно один раз до assume_init, паникующих
+        // операций между записями нет.
+        unsafe {
+            let raw = Arc::get_mut(&mut space).expect("fresh Arc is unique").as_mut_ptr();
+            core::ptr::addr_of_mut!((*raw).pml4).write(pml4);
+            core::ptr::addr_of_mut!((*raw).lock).write(SpinLock::new("address-space", ()));
+            core::ptr::addr_of_mut!((*raw).shared).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*raw).mm).write(crate::sync::Mutex::new("mm", ()));
+            core::ptr::addr_of_mut!((*raw).cow).write(SpinLock::new("cow", ()));
+            Ok(space.assume_init())
+        }
     }
 
     /// Физический адрес PML4 (значение для CR3).
@@ -380,11 +413,12 @@ impl AddressSpace {
     }
 
     /// Отображает страницу.
-    pub fn map(&mut self, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+    pub fn map(&self, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
         self.map_inner(virt, phys, flags)
     }
 
     fn map_inner(&self, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+        let _guard = self.lock.lock();
         map_in(self.pml4, virt, phys, flags)?;
         // WP5.1: новый фрейм при отображении — счётчик = 1 (эксклюзивное владение)
         frame::set_ref(phys, 1);
@@ -412,7 +446,8 @@ impl AddressSpace {
 
     /// Дополнительная PTE для живой файловой страницы. Начальный
     /// счётчик принадлежит FilePage, перезаписывать его через map нельзя.
-    pub fn map_shared(&mut self, virt: u64, page: &crate::vfs::mapped::FilePage, flags: u64) -> Result<(), MapError> {
+    pub fn map_shared(&self, virt: u64, page: &crate::vfs::mapped::FilePage, flags: u64) -> Result<(), MapError> {
+        let _guard = self.lock.lock();
         map_in(self.pml4, virt, page.phys, flags)?;
         frame::ref_inc(page.phys);
         if self.is_active() {
@@ -423,22 +458,27 @@ impl AddressSpace {
 
     /// WP5.1: заменяет отображение существующей страницы (для COW fault handler).
     /// Перезаписывает PTE без ошибки AlreadyMapped; старый фрейм НЕ освобождает
-    /// (вызывающий сам управляет счётчиком).
-    pub fn remap(&mut self, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+    /// (вызывающий сам управляет счётчиком). `&self`: фолт может прийти в
+    /// потоке разделяемого пространства (15.5/2, раньше здесь была паника
+    /// Arc::get_mut); таблицы сериализует замок пространства (строка 3).
+    pub fn remap(&self, virt: u64, phys: u64, flags: u64) -> Result<(), MapError> {
+        let _guard = self.lock.lock();
         let pdpt = next_table(self.pml4, (virt >> 39) & 0x1FF, true)?;
         let pd = next_table(pdpt, (virt >> 30) & 0x1FF, true)?;
         let pt = next_table(pd, (virt >> 21) & 0x1FF, true)?;
         let index = (virt >> 12) & 0x1FF;
         write_entry(pt, index, (phys & ADDR_MASK) | flags | PRESENT);
         frame::set_ref(phys, 1);
-        if self.is_active() {
-            cpu::invlpg(virt);
+        // 15.5/2+3: другой поток того же пространства на другом CPU мог
+        // закэшировать старую PTE — нужен shootdown, не локальный invlpg.
+        if self.is_active() || self.shared.load(Ordering::Acquire) {
+            crate::tlb::invalidate(virt);
         }
         Ok(())
     }
 
     /// Выделяет обнулённый фрейм и отображает его по `virt`.
-    pub fn alloc_and_map(&mut self, virt: u64, flags: u64) -> Result<u64, MapError> {
+    pub fn alloc_and_map(&self, virt: u64, flags: u64) -> Result<u64, MapError> {
         let phys = frame::alloc_zeroed().ok_or(MapError::OutOfMemory)?;
         if let Err(e) = self.map(virt, phys, flags) {
             frame::free(phys);
@@ -448,7 +488,9 @@ impl AddressSpace {
     }
 
     /// Меняет флаги отображённой 4-КиБ страницы: ставит `set`, снимает `clear`.
-    pub fn update_flags(&mut self, virt: u64, set: u64, clear: u64) -> bool {
+    /// `&self` по той же причине, что и `remap`: demand-фолт потока.
+    pub fn update_flags(&self, virt: u64, set: u64, clear: u64) -> bool {
+        let _guard = self.lock.lock();
         let mut table = self.pml4;
         for shift in [39u64, 30, 21] {
             let value = read_entry(table, (virt >> shift) & 0x1FF);
@@ -463,15 +505,15 @@ impl AddressSpace {
             return false;
         }
         write_entry(table, index, (value | set) & !clear);
-        if self.is_active() {
-            cpu::invlpg(virt);
+        if self.is_active() || self.shared.load(Ordering::Acquire) {
+            crate::tlb::invalidate(virt);
         }
         true
     }
 
     /// Снимает страницу и освобождает фрейм (WP5.1: через free_cow — если счётчик > 1,
     /// физически не освобождает, только уменьшает ссылку).
-    pub fn unmap(&mut self, virt: u64) -> Option<u64> {
+    pub fn unmap(&self, virt: u64) -> Option<u64> {
         self.unmap_inner(virt)
     }
 
@@ -484,8 +526,9 @@ impl AddressSpace {
     }
 
     fn unmap_inner(&self, virt: u64) -> Option<u64> {
+        let _guard = self.lock.lock();
         let phys = unmap_in(self.pml4, virt)?;
-        if self.is_active() {
+        if self.is_active() || self.shared.load(Ordering::Acquire) {
             crate::tlb::invalidate(virt);
         }
         frame::free_cow(phys);
@@ -495,7 +538,8 @@ impl AddressSpace {
     /// WP5.7: освобождает пустые таблицы PT/PD/PDPT после munmap.
     /// Вызывается после снятия всех страниц диапазона — возвращает фреймы таблиц,
     /// которые стали полностью пустыми (все 512 записей = 0).
-    pub fn free_empty_tables(&mut self, start: u64, end: u64) {
+    pub fn free_empty_tables(&self, start: u64, end: u64) {
+        let _guard = self.lock.lock();
         let page = 0x20_0000u64; // 2 MiB — размер, покрываемый одной PT
         let mut addr = crate::memory::align_down(start, page);
         while addr < end {
@@ -531,7 +575,7 @@ impl AddressSpace {
             }
             // PT пуста — снимаем её из PD и освобождаем
             write_entry(pd, l2_idx, 0);
-            if self.is_active() {
+            if self.is_active() || self.shared.load(Ordering::Acquire) {
                 crate::tlb::invalidate(addr);
             }
             frame::free(pt);
@@ -541,7 +585,7 @@ impl AddressSpace {
                 continue;
             }
             write_entry(pdpt, l3_idx, 0);
-            if self.is_active() {
+            if self.is_active() || self.shared.load(Ordering::Acquire) {
                 crate::tlb::invalidate(addr);
             }
             frame::free(pd);
@@ -551,7 +595,7 @@ impl AddressSpace {
                 continue;
             }
             write_entry(self.pml4, l4_idx, 0);
-            if self.is_active() {
+            if self.is_active() || self.shared.load(Ordering::Acquire) {
                 crate::tlb::invalidate(addr);
             }
             frame::free(pdpt);
@@ -561,16 +605,22 @@ impl AddressSpace {
 
     /// WP5.2: выделяет и отображает обнулённый фрейм по `virt` (demand paging).
     /// Если страница уже отображена — возвращает false (уже есть, другая ошибка).
-    pub fn demand_page(&mut self, virt: u64, flags: u64) -> bool {
+    pub fn demand_page(&self, virt: u64, flags: u64) -> bool {
         // Фрейм выделяется ДО отображения: раньше при отказе аллокатора
         // `unwrap_or(0)` отображался нулевой фрейм вместо отказа.
         let Some(phys) = frame::alloc_zeroed() else { return false };
-        match self.map(virt, phys, flags) {
-            Ok(()) => true,
-            Err(e) => {
-                if e != MapError::AlreadyMapped {
-                    frame::free(phys);
+        match self.map_inner(virt, phys, flags) {
+            Ok(()) => {
+                if self.is_active() {
+                    crate::tlb::invalidate(virt);
                 }
+                true
+            }
+            Err(_) => {
+                // 15.5/2: при AlreadyMapped (гонка потоков одного
+                // пространства) фрейм раньше утекал — он никуда не
+                // отображён, освобождаем при любой ошибке.
+                frame::free(phys);
                 false
             }
         }
@@ -578,11 +628,29 @@ impl AddressSpace {
 
     /// Перевод адреса в этом пространстве.
     pub fn translate(&self, virt: u64) -> Option<(u64, u64)> {
+        let _guard = self.lock.lock();
         translate_in(self.pml4, virt)
+    }
+
+    /// Отмечает пространство разделяемым потоками (clone).
+    pub fn mark_shared(&self) {
+        self.shared.store(true, Ordering::Release);
+    }
+
+    /// 15.5 строка 3: снимает PTE из чужой задачи (zap за EOF при
+    /// усечении): TLB сбрасывается безусловно — пространство может быть
+    /// активно на соседнем CPU, а не на этом.
+    pub fn unmap_remote(&self, virt: u64) -> Option<u64> {
+        let _guard = self.lock.lock();
+        let phys = unmap_in(self.pml4, virt)?;
+        crate::tlb::invalidate(virt);
+        frame::free_cow(phys);
+        Some(phys)
     }
 
     /// Обходит все пользовательские листовые записи: f(virt, entry).
     fn for_each_user_page(&self, mut f: impl FnMut(u64, u64)) {
+        let _guard = self.lock.lock();
         for i in 0..256u64 {
             let l4 = read_entry(self.pml4, i);
             if l4 & PRESENT == 0 {
@@ -632,7 +700,7 @@ impl AddressSpace {
     /// даёт `SIGSEGV`. Раньше COW ставился всем, и потомок мог писать в RO-страницу.
     /// WP5.1-fix: PTE родителя тоже переводятся в read-only + COW, иначе запись
     /// родителя шла в общий фрейм и была видна потомку (изоляция нарушалась).
-    pub fn clone_cow(&self, is_shared: impl Fn(u64) -> bool) -> Result<AddressSpace, MapError> {
+    pub fn clone_cow(&self, is_shared: impl Fn(u64) -> bool) -> Result<Arc<AddressSpace>, MapError> {
         use crate::memory::frame;
         let child = AddressSpace::new_user()?;
         let mut result = Ok(());
@@ -680,7 +748,9 @@ impl AddressSpace {
         let index = (virt >> 12) & 0x1FF;
         write_entry(table, index, (phys & ADDR_MASK) | flags | PRESENT);
         if self.is_active() {
-            cpu::invlpg(virt);
+            // 15.5/2: поток родителя на другом CPU с writable TLB-записью
+            // писал бы в общий фрейм мимо COW — shootdown обязателен.
+            crate::tlb::invalidate(virt);
         }
     }
 }

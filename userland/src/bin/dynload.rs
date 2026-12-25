@@ -13,6 +13,11 @@
 //! `__tls_get_addr`, DTPMOD/DTPOFF по своему и чужому символу), блок потока
 //! при `clone` (шаблоны, изоляция), COW при `fork`, `dlsym` TLS-переменной
 //! и негативы битого `PT_TLS` (`libtlsbad1/2.so` — ENOEXEC).
+//! 15.5 строка 7: ленивое связывание PLT (первый вызов в потомке и в
+//! родителе, сохранение аргументов, COW GOT), режимы lazy/now на
+//! отсутствующем сильном символе, слабые символы (неопределённые — нули,
+//! определённое уступает сильному зависимости), IFUNC/IRELATIVE до
+//! конструкторов, неподдерживаемый ABI — ENOEXEC, hidden не экспортируется.
 //! WP11.1.4: `DT_FINI`/`FINI_ARRAY` и выгрузка: fini при выходе через
 //! обёртку `exit` (потомок), каскад libfinib→libfinia с маркерами порядка
 //! (зависимые раньше зависимостей, FINI_ARRAY обратный, DT_FINI последним,
@@ -468,6 +473,163 @@ fn main(args: userland::Args) -> i32 {
     ok &= check("load_so(broken PT_TLS align)", userland::load_so("/lib/libtlsbad2.so"), -errno::ENOEXEC);
     ok &= check("load_so(broken PT_TLS filesz) again", userland::load_so("/lib/libtlsbad1.so"), -errno::ENOEXEC);
     ok &= check("tls_get() after broken PT_TLS", tls_get_fn() as i64, 44);
+
+    // 15.5 строка 7: ленивое связывание, слабые символы, IFUNC и честная
+    // диагностика неподдерживаемого ABI.
+    let liblazy = userland::load_so("/lib/liblazy.so");
+    if liblazy <= 0 {
+        println!("  FAIL: load_so(/lib/liblazy.so) = {} ({})", liblazy, userland::error_text(liblazy));
+        println!("DYNLOAD: FAIL");
+        return 1;
+    }
+    let liblazy = liblazy as u64;
+    println!("  load_so(/lib/liblazy.so) = {:#x} (-z lazy, liba via DT_NEEDED)", liblazy);
+    let (Some(lazy_answer), Some(lazy_sum6), Some(lazy_weak), Some(lazy_override)) = (
+        sym(liblazy, "lazy_answer"),
+        sym(liblazy, "lazy_sum6"),
+        sym(liblazy, "lazy_weak_missing"),
+        sym(liblazy, "lazy_weak_override"),
+    ) else {
+        println!("DYNLOAD: FAIL");
+        return 1;
+    };
+    // SAFETY: адреса получены от dlsym для функций с этими сигнатурами.
+    let lazy_answer_fn = unsafe { core::mem::transmute::<usize, IncFn>(lazy_answer as usize) };
+    // SAFETY: см. выше.
+    let lazy_sum6_fn: extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64 = unsafe { core::mem::transmute(lazy_sum6 as usize) };
+    // SAFETY: см. выше.
+    let lazy_weak_fn = unsafe { core::mem::transmute::<usize, IncFn>(lazy_weak as usize) };
+    // SAFETY: см. выше.
+    let lazy_override_fn = unsafe { core::mem::transmute::<usize, IncFn>(lazy_override as usize) };
+    // Первый вызов через ленивый PLT — в потомке: резолвер пишет GOT-слот
+    // COW-копии потомка, аргументные регистры сохранены (сумма 21).
+    let pid = userland::fork();
+    if pid == 0 {
+        userland::exit(lazy_sum6_fn(1, 2, 3, 4, 5, 6) as i32);
+    }
+    match userland::wait(pid) {
+        Ok((_, code)) => ok &= check("lazy PLT first call in fork child (args preserved)", code as i64, 21),
+        Err(e) => {
+            println!("  FAIL: fork/wait lazy = {}", e);
+            ok = false;
+        }
+    }
+    // Слот родителя потомок не тронул: первый вызов родителя тоже идёт
+    // через резолвер и даёт тот же результат, второй — по заполненному GOT.
+    ok &= check("lazy_sum6() first call parent (lazy PLT)", lazy_sum6_fn(1, 2, 3, 4, 5, 6), 21);
+    ok &= check("lazy_answer() via liba (lazy PLT)", lazy_answer_fn() as i64, 42);
+    ok &= check("lazy_answer() again (filled GOT)", lazy_answer_fn() as i64, 42);
+    ok &= check("weak missing fn+data pointers are null", lazy_weak_fn() as i64, 3);
+    ok &= check("weak defined yields to strong liba", lazy_override_fn() as i64, 42);
+    ok &= check("unload liblazy", userland::unload_so(liblazy), 0);
+    ok &= check("libb_answer() after unload liblazy", answer_fn() as i64, 42);
+
+    // Режимы связывания на отсутствующем сильном символе: -z now обязан
+    // отказать при загрузке, -z lazy загружается и работает, пока символ
+    // не вызовут; вызов в потомке завершается фолтом резолвера.
+    ok &= check("load_so(now missing symbol)", userland::load_so("/lib/libnowmissing.so"), -errno::ENOEXEC);
+    let lazymissing = userland::load_so("/lib/liblazymissing.so");
+    ok &= check("load_so(lazy missing symbol) loads", (lazymissing > 0) as i64, 1);
+    if lazymissing > 0 {
+        let lazymissing = lazymissing as u64;
+        let (Some(bind_answer), Some(bind_call)) =
+            (sym(lazymissing, "bind_answer"), sym(lazymissing, "bind_call_missing"))
+        else {
+            println!("DYNLOAD: FAIL");
+            return 1;
+        };
+        // SAFETY: адреса получены от dlsym для функций с этими сигнатурами.
+        let bind_answer_fn = unsafe { core::mem::transmute::<usize, IncFn>(bind_answer as usize) };
+        // SAFETY: см. выше.
+        let bind_call_fn = unsafe { core::mem::transmute::<usize, IncFn>(bind_call as usize) };
+        ok &= check("lazy missing: bind_answer() without missing symbol", bind_answer_fn() as i64, 42);
+        let pid = userland::fork();
+        if pid == 0 {
+            userland::exit(bind_call_fn() as i32);
+        }
+        match userland::wait(pid) {
+            Ok((_, code)) => {
+                ok &= check("lazy missing: call in child faults", code as i64, EXIT_FAULT as i64)
+            }
+            Err(e) => {
+                println!("  FAIL: fork/wait lazy missing = {}", e);
+                ok = false;
+            }
+        }
+        ok &= check("lazy missing: parent alive after child fault", bind_answer_fn() as i64, 42);
+        ok &= check("unload liblazymissing", userland::unload_so(lazymissing), 0);
+    }
+
+    // IFUNC/IRELATIVE: резолвер вызван обёрткой load_so до конструкторов,
+    // по одному разу на слот (PLT + указатель в данных).
+    let libifunc = userland::load_so("/lib/libifunc.so");
+    if libifunc <= 0 {
+        println!("  FAIL: load_so(/lib/libifunc.so) = {} ({})", libifunc, userland::error_text(libifunc));
+        println!("DYNLOAD: FAIL");
+        return 1;
+    }
+    let libifunc = libifunc as u64;
+    let (Some(ifunc_probe), Some(ifunc_ptr), Some(ifunc_count), Some(ifunc_seen), Some(ifunc_impl)) = (
+        sym(libifunc, "ifunc_probe"),
+        sym(libifunc, "ifunc_ptr"),
+        sym(libifunc, "ifunc_resolved_count"),
+        sym(libifunc, "ifunc_ctor_seen"),
+        sym(libifunc, "ifunc_impl"),
+    ) else {
+        println!("DYNLOAD: FAIL");
+        return 1;
+    };
+    // SAFETY: адреса получены от dlsym для функций с этими сигнатурами.
+    let ifunc_probe_fn = unsafe { core::mem::transmute::<usize, IncFn>(ifunc_probe as usize) };
+    // SAFETY: см. выше.
+    let ifunc_ptr_fn = unsafe { core::mem::transmute::<usize, IncFn>(ifunc_ptr as usize) };
+    // SAFETY: см. выше.
+    let ifunc_count_fn = unsafe { core::mem::transmute::<usize, IncFn>(ifunc_count as usize) };
+    // SAFETY: см. выше.
+    let ifunc_seen_fn = unsafe { core::mem::transmute::<usize, IncFn>(ifunc_seen as usize) };
+    ok &= check("ifunc_probe() via IRELATIVE slot", ifunc_probe_fn() as i64, 42);
+    ok &= check("ifunc_ptr() == dlsym(ifunc_impl)", (ifunc_ptr_fn() == ifunc_impl) as i64, 1);
+    ok &= check("ifunc resolver called once per slot", ifunc_count_fn() as i64, 2);
+    ok &= check("ifunc resolved before ctor", ifunc_seen_fn() as i64, 42);
+    ok &= check("ifunc_probe() again", ifunc_probe_fn() as i64, 42);
+    ok &= check("ifunc resolver not called again", ifunc_count_fn() as i64, 2);
+    ok &= check("unload libifunc", userland::unload_so(libifunc), 0);
+
+    // Неподдерживаемый ABI диагностируется ENOEXEC при загрузке, а не
+    // компонуется молча неверно; живые библиотеки продолжают работать.
+    for (mode, path) in [
+        ("osabi", "/lib/libbadabi-osabi.so"),
+        ("flags1 NODELETE", "/lib/libbadabi-flags1.so"),
+        ("symbolic", "/lib/libbadabi-symbolic.so"),
+        ("verneed", "/lib/libbadabi-verneed.so"),
+        ("textrel", "/lib/libbadabi-textrel.so"),
+        ("relr", "/lib/libbadabi-relr.so"),
+        ("rpath", "/lib/libbadabi-rpath.so"),
+        ("execstack", "/lib/libbadabi-execstack.so"),
+    ] {
+        ok &= check(
+            &alloc::format!("load_so(unsupported ABI {mode})"),
+            userland::load_so(path),
+            -errno::ENOEXEC,
+        );
+    }
+    ok &= check("libb_answer() after unsupported ABI loads", answer_fn() as i64, 42);
+    // Hidden-символ не экспортируется: библиотека грузится и работает,
+    // но dlsym по hidden-имени — ESRCH.
+    let hidden = userland::load_so("/lib/libbadabi-hidden.so");
+    ok &= check("load_so(hidden symbol lib) loads", (hidden > 0) as i64, 1);
+    if hidden > 0 {
+        let hidden = hidden as u64;
+        ok &= check("dlsym(hidden cos_add)", userland::dlsym(hidden, "cos_add"), -errno::ESRCH);
+        let Some(twice_hidden) = sym(hidden, "cos_twice_add") else {
+            println!("DYNLOAD: FAIL");
+            return 1;
+        };
+        // SAFETY: адрес получен от dlsym для функции с этой сигнатурой.
+        let twice_hidden_fn = unsafe { core::mem::transmute::<usize, BinFn>(twice_hidden as usize) };
+        ok &= check("hidden lib cos_twice_add(20, 1)", twice_hidden_fn(20, 1), 42);
+        ok &= check("unload hidden lib", userland::unload_so(hidden), 0);
+    }
 
     // WP11.1.4: fini при выходе. Потомок грузит libfinia и выходит через
     // обёртку exit: FINI_ARRAY (array2, array1), рекурсия из DT_FINI —

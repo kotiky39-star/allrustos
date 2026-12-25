@@ -57,9 +57,13 @@ pub struct PerCpu {
     pub irqs: AtomicU64,
     /// WP8.4: последний обработанный внешний IRQ.
     pub last_irq: AtomicU32,
+    /// 15.5 строка 18: этот CPU копирует память пользователя под уже
+    /// взятым SCHED (create_new_file): #PF копии сразу уходит в fixup,
+    /// fault-in запрещён (обработчики берут SCHED — был бы дедлок).
+    pub copy_no_faultin: AtomicBool,
 }
 
-const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_XHCI - crate::interrupts::IRQ_BASE + 1) as usize;
+const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_LAST - crate::interrupts::IRQ_BASE + 1) as usize;
 
 impl PerCpu {
     const fn new(cpu_id: u32) -> Self {
@@ -81,13 +85,19 @@ impl PerCpu {
             irq_vectors: [const { AtomicU64::new(0) }; IRQ_SLOTS],
             irqs: AtomicU64::new(0),
             last_irq: AtomicU32::new(0),
+            copy_no_faultin: AtomicBool::new(false),
             }
             }
             }
-#[cfg(feature = "wp86-scale")]
+/// 15.5 строка 17 (WP8.6–8.8): штатный профиль больше не ограничен
+/// 32 слотами — та же вместимость 256 логических слотов, что раньше
+/// давала только квалификационная сборка `wp86-scale` (фича сохранена
+/// как no-op для совместимости команд утренней матрицы). Это предел
+/// слотов, а не обещание железа: допуск CPU по-прежнему режут режим
+/// APIC (`accepts_destination`: xAPIC — ID < 255) и адресат внешних
+/// IRQ без interrupt remapping (IOAPIC/MSI — 8 бит, dest < 255;
+/// BSP с APIC ID >= 255 не стартует AP вовсе, см. `smp::admit`).
 pub const CPU_SLOTS: usize = abi::cpuset::CAPACITY;
-#[cfg(not(feature = "wp86-scale"))]
-pub const CPU_SLOTS: usize = 32;
 
 const fn ap_pool() -> [PerCpu; CPU_SLOTS - 1] {
     let mut pool = [const { PerCpu::new(0) }; CPU_SLOTS - 1];

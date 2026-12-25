@@ -6,6 +6,7 @@
 //! честно отражает именно ядерную кодировку, а не выдумывает различие.
 
 use crate::io::{Error, Result};
+use crate::{errno, wait};
 
 /// Статус завершения, как его отдал `wait`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,4 +94,26 @@ pub fn spawn_wait(path: &str, args: &str) -> Result<(i64, ExitStatus)> {
         });
     }
     wait_status(pid)
+}
+
+/// Неблокирующе пожинает любого завершившегося потомка (WNOHANG):
+/// `Ok(None)` — событий нет или потомков не осталось (ECHILD не ошибка
+/// для цикла пожинания GUI-приложения, открывающего программы).
+/// POSIX-статус waitpid приводится к той же кодировке, что у `wait`:
+/// код выхода как есть, смерть от сигнала — `128 + sig`.
+pub fn try_reap_any() -> Result<Option<(i64, ExitStatus)>> {
+    match crate::waitpid(-1, wait::WNOHANG) {
+        Ok(None) => Ok(None),
+        Ok(Some((pid, status))) if pid > 0 => {
+            let raw = if status & 0x7f != 0 {
+                128 + (status & 0x7f)
+            } else {
+                (status >> 8) & 0xff
+            };
+            Ok(Some((pid, ExitStatus(raw))))
+        }
+        Ok(Some(_)) => Err(Error::InvalidResult),
+        Err(e) if e == -errno::ECHILD => Ok(None),
+        Err(e) => Err(Error::Os(e.checked_neg().ok_or(Error::InvalidResult)?)),
+    }
 }

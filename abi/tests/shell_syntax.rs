@@ -106,5 +106,27 @@ fn distinct_merged_syscall_slots() {
     assert_eq!(abi::sys::SYS_GETGID, 67);
     assert_eq!(abi::sys::SYS_SETUID, 68);
     assert_eq!(abi::sys::SYS_SETGID, 69);
-    assert_eq!(abi::sys::SYSCALL_COUNT, 70);
+    assert_eq!(abi::sys::SYS_MEM_INFO, 70);
+    assert_eq!(abi::sys::SYSCALL_COUNT, 79);
+    assert_eq!(abi::sys::SYS_SETPGID, 71);
+    assert_eq!(abi::sys::SYS_TCSETPGRP, 74);
+    assert_eq!(abi::sys::SYS_CPU_AFFINITY, 75);
+    assert_eq!(abi::sys::SYS_SO_RESOLVE_PLT, 76);
+    assert_eq!(abi::sys::SYS_SO_NEXT_IRELATIVE, 77);
+    assert_eq!(abi::sys::SYS_SO_STORE_IRELATIVE, 78);
+}
+
+#[test]
+fn cpu_affinity_mask_words_roundtrip() {
+    // 15.5 строка 16: маска syscall 75 — четыре слова, слоты за 64 и 32
+    // не теряются (MCS/affinity не привязаны к 32 CPU).
+    let mut mask = abi::cpuset::CpuSet::EMPTY;
+    for slot in [0u32, 31, 32, 63, 64, 255] {
+        mask.insert(slot).unwrap();
+    }
+    let words = mask.words();
+    assert_eq!(words[0], (1 << 0) | (1u64 << 31) | (1u64 << 32) | (1u64 << 63));
+    assert_eq!(words[1], 1);
+    assert_eq!(words[3], 1u64 << 63);
+    assert_eq!(abi::cpuset::CpuSet::from_words(words), mask);
 }

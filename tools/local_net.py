@@ -13,6 +13,15 @@ unix-сокете: кадры Ethernet целиком приходят в это
 
 DNS A-адрес — из TEST-NET-3 (RFC 5737, документационный диапазон): он не
 может прийти из настоящего DNS, поэтому шаг проверяет точный адрес.
+
+Строка 14 реестра 15.5: первый DHCP REQUEST получает NAK (гость обязан
+начать выбор заново), аренда короткая (16 с, T1 8 с — продление видно в
+главной фазе), в опции 6 два DNS-сервера: 10.0.2.3 молчит, 10.0.2.100
+отвечает (резервный путь гостя), первый запрос example.net теряется
+(повтор гостя), example.com имеет и AAAA (2001:db8::123, документационный
+диапазон RFC 3849). Плюс TCP-пир 10.0.2.100:8080: MSS 512, window scale,
+SACK; первый сегмент гостя теряется, ответ гостю идёт с перестановкой
+сегментов, FIN пира ретранслируется для проверки TIME_WAIT гостя.
 """
 import os
 import socket
@@ -33,6 +42,22 @@ LOCAL_DNS_ANSWER = bytes([192, 0, 2, 123])
 LOCAL_DNS_QUESTION = b"\x07example\x03com\x00\x00\x01\x00\x01"  # example.com A IN
 # ID запросов: kernel dns.rs (nslookup) и userland netdemo.
 LOCAL_DNS_QUERY_IDS = (0x434F, 0x1234)
+# Вопрос -> (тип, rdata, допустимые ID): A/AAAA example.com и A example.net
+# (последний — проверка резервного сервера и повтора: первый запрос к нему
+# LocalNet теряет).
+LOCAL_DNS_QUESTIONS = {
+    LOCAL_DNS_QUESTION: (1, LOCAL_DNS_ANSWER, LOCAL_DNS_QUERY_IDS),
+    b"\x07example\x03com\x00\x00\x1c\x00\x01": (
+        28, bytes.fromhex("20010db8000000000000000000000123"), (0x434F,)),
+    b"\x07example\x03net\x00\x00\x01\x00\x01": (
+        1, bytes([192, 0, 2, 124]), (0x434F,)),
+}
+TCP_PORT = 8080
+TCP_PEER_MSS = 512
+TCP_PEER_WSCALE = 1
+TCP_PEER_WINDOW = 2048  # поле окна; эффективное — << TCP_PEER_WSCALE
+TCP_RX_TOTAL = 8192   # сколько байт паттерна ждём от гостя
+TCP_TX_TOTAL = 4096   # сколько байт паттерна шлём гостю с перестановкой
 
 ETH_IPV4 = 0x0800
 ETH_ARP = 0x0806
@@ -52,20 +77,24 @@ def checksum(data):
 
 
 def local_dns_response(query):
-    """Настоящий DNS-ответ на валидный запрос example.com A/IN, иначе None.
+    """Настоящий DNS-ответ на валидный запрос из LOCAL_DNS_QUESTIONS, иначе None.
 
-    Запрос проверяется целиком: известный ID, флаги RD без QR, QDCOUNT=1,
-    остальные счётчики нулевые, вопрос — ровно example.com A/IN без хвоста.
+    Запрос проверяется целиком: известный для вопроса ID, флаги RD без QR,
+    QDCOUNT=1, остальные счётчики нулевые, вопрос — ровно один из известных
+    без хвоста.
     """
-    if len(query) != 12 + len(LOCAL_DNS_QUESTION):
+    if len(query) < 12:
         return None
     query_id, flags, qd, an, ns, ar = (
         int.from_bytes(query[i:i + 2], "big") for i in range(0, 12, 2))
-    if query_id not in LOCAL_DNS_QUERY_IDS:
-        return None
     if flags != 0x0100 or (qd, an, ns, ar) != (1, 0, 0, 0):
         return None
-    if query[12:] != LOCAL_DNS_QUESTION:
+    question = query[12:]
+    entry = LOCAL_DNS_QUESTIONS.get(question)
+    if entry is None:
+        return None
+    rtype, rdata, query_ids = entry
+    if query_id not in query_ids:
         return None
     header = b"".join(
         value.to_bytes(2, "big")
@@ -73,13 +102,13 @@ def local_dns_response(query):
     )
     answer = (
         b"\xc0\x0c"  # compression pointer на имя вопроса
-        + (1).to_bytes(2, "big")  # TYPE A
+        + rtype.to_bytes(2, "big")
         + (1).to_bytes(2, "big")  # CLASS IN
         + (60).to_bytes(4, "big")  # TTL
-        + len(LOCAL_DNS_ANSWER).to_bytes(2, "big")
-        + LOCAL_DNS_ANSWER
+        + len(rdata).to_bytes(2, "big")
+        + rdata
     )
-    return header + LOCAL_DNS_QUESTION + answer
+    return header + question + answer
 
 
 def _frame(dst_mac, src_mac, ethertype, payload):
@@ -144,6 +173,9 @@ class LocalNet:
         self._stop = threading.Event()
         self.qemu_path = None
         self.responder_path = None
+        self._dhcp_nak_sent = False  # первый REQUEST получает NAK (строка 14)
+        self._dns_dropped = False    # первый запрос example.net теряется
+        self.tcp = {}                # состояние/статистика TCP-пира :8080
 
     # -- логика кадров ----------------------------------------------------
 
@@ -162,6 +194,8 @@ class LocalNet:
             reply = self._ipv6_frame(src_mac, payload)
         else:
             reply = None
+        if isinstance(reply, list):
+            return reply
         return [reply] if reply else []
 
     def _arp(self, src_mac, payload):
@@ -202,6 +236,8 @@ class LocalNet:
             return self._icmp(src_mac, src, dst, payload)
         if proto == 17:  # UDP: DHCP и DNS
             return self._udp_frame(src_mac, src, dst, payload)
+        if proto == 6 and dst == DNS_IP:  # TCP-пир строки 14
+            return self._tcp_frame(src_mac, src, payload)
         return None
 
     def _icmp(self, src_mac, src, dst, payload):
@@ -227,6 +263,11 @@ class LocalNet:
         if dst_port == 67:
             return self._dhcp(src_mac, data)
         if dst == DNS_IP and dst_port == DNS_PORT:
+            if (not self._dns_dropped
+                    and data[12:] == b"\x07example\x03net\x00\x00\x01\x00\x01"):
+                # Потеря первого запроса: гость обязан повторить (строка 14).
+                self._dns_dropped = True
+                return None
             response = local_dns_response(data)
             if response is None:
                 self.errors.append(f"invalid DNS query: {data.hex()}")
@@ -270,7 +311,14 @@ class LocalNet:
                 return None
             if options.get(54, GATEWAY_IP) != GATEWAY_IP:
                 return None
-            reply_type = 5
+            if 50 in options and not self._dhcp_nak_sent:
+                # Первый REQUEST (выбор адреса) — отказ: гость обязан
+                # начать заново, а не зависнуть (строка 14). Продление
+                # (ciaddr, без опции 50) NAK не получает.
+                self._dhcp_nak_sent = True
+                reply_type = 6  # DHCPNAK
+            else:
+                reply_type = 5
         else:
             return None
         reply = bytearray(240)
@@ -279,25 +327,201 @@ class LocalNet:
         reply[2] = 6
         reply[4:8] = data[4:8]  # xid
         reply[10:12] = data[10:12]  # flags (broadcast)
-        reply[16:20] = GUEST_IP  # yiaddr
+        reply[16:20] = GUEST_IP if reply_type != 6 else bytes(4)  # yiaddr
         reply[20:24] = GATEWAY_IP  # siaddr
         reply[28:34] = src_mac  # chaddr
         reply[236:240] = bytes.fromhex("63825363")
         for code, value in (
             (53, bytes([reply_type])),
             (54, GATEWAY_IP),
-            (51, (86400).to_bytes(4, "big")),  # аренда
-            (58, (43200).to_bytes(4, "big")),  # T1
-            (59, (75600).to_bytes(4, "big")),  # T2
+            (51, (16).to_bytes(4, "big")),  # короткая аренда (строка 14)
+            (58, (8).to_bytes(4, "big")),  # T1: продление видно в фазе
+            (59, (14).to_bytes(4, "big")),  # T2
             (1, NETMASK),
             (3, GATEWAY_IP),
-            (6, DHCP_DNS_IP),
+            # Основной DNS молчит, резервный отвечает (строка 14).
+            (6, DHCP_DNS_IP + DNS_IP),
         ):
             reply += bytes([code, len(value)]) + value
         reply += b"\xff"
         return _frame(src_mac, GATEWAY_MAC, ETH_IPV4,
                       _ipv4(GATEWAY_IP, b"\xff" * 4, 17,
                             _udp(GATEWAY_IP, b"\xff" * 4, 67, 68, bytes(reply))))
+
+    # -- TCP-пир 10.0.2.100:8080 (строка 14) ------------------------------
+    # Честный собеседник гостя, а не эхо: согласует MSS 512 / window scale /
+    # SACK, теряет первый сегмент данных гостя (гость обязан доставить его
+    # fast retransmit по dupACK+SACK или по RTO), сверяет паттерн 8192 байт,
+    # отвечает 4096 байтами с перестановкой сегментов (гость обязан собрать
+    # их буфером переупорядочивания и подтвердить SACK-ом), затем FIN и его
+    # ретрансмиссия (гость в TIME_WAIT обязан подтвердить ещё раз).
+    # Статистика — self.tcp, смоук проверяет её целиком.
+
+    def _tcp_seg(self, st, seq, ack, flags, options=b"", data=b""):
+        opt = options.ljust((len(options) + 3) // 4 * 4, b"\x01")
+        seg = bytearray(20 + len(opt) + len(data))
+        seg[0:2] = TCP_PORT.to_bytes(2, "big")
+        seg[2:4] = st["guest_port"].to_bytes(2, "big")
+        seg[4:8] = (seq & 0xFFFFFFFF).to_bytes(4, "big")
+        seg[8:12] = (ack & 0xFFFFFFFF).to_bytes(4, "big")
+        seg[12] = ((20 + len(opt)) // 4) << 4
+        seg[13] = flags
+        seg[14:16] = TCP_PEER_WINDOW.to_bytes(2, "big")
+        seg[20:20 + len(opt)] = opt
+        seg[20 + len(opt):] = data
+        pseudo = (DNS_IP + st["guest_ip"] + bytes([0, 6])
+                  + len(seg).to_bytes(2, "big"))
+        seg[16:18] = checksum(pseudo + bytes(seg)).to_bytes(2, "big")
+        return _frame(st["guest_mac"], DNS_MAC, ETH_IPV4,
+                      _ipv4(DNS_IP, st["guest_ip"], 6, bytes(seg)))
+
+    def _tcp_ack(self, st):
+        """Кумулятивный ACK + SACK-блоки по буферу вне порядка."""
+        options = b""
+        if st["buffered"]:
+            blocks = []
+            for seq in sorted(st["buffered"]):
+                end = seq + len(st["buffered"][seq])
+                if blocks and seq <= blocks[-1][1]:
+                    blocks[-1][1] = max(blocks[-1][1], end)
+                else:
+                    blocks.append([seq, end])
+            body = b"".join(a.to_bytes(4, "big") + b.to_bytes(4, "big")
+                            for a, b in blocks[:3])
+            options = bytes([5, 2 + len(body)]) + body
+        ack = st["rcv_nxt"] + (1 if st["fin_acked"] else 0)
+        return self._tcp_seg(st, st["snd_nxt"], ack, 0x10, options)
+
+    def _tcp_frame(self, src_mac, src, payload):
+        if len(payload) < 20:
+            return []
+        src_port, dst_port = (int.from_bytes(payload[i:i + 2], "big")
+                              for i in (0, 2))
+        if dst_port != TCP_PORT:
+            return []
+        seq = int.from_bytes(payload[4:8], "big")
+        ack = int.from_bytes(payload[8:12], "big")
+        off = (payload[12] >> 4) * 4
+        if off < 20 or off > len(payload):
+            return []
+        pseudo = src + DNS_IP + bytes([0, 6]) + len(payload).to_bytes(2, "big")
+        if checksum(pseudo + payload) != 0:
+            self.errors.append("tcp: bad checksum from guest")
+            return []
+        flags = payload[13]
+        data = payload[off:]
+        opts = {}
+        i = 20
+        while i < off:
+            kind = payload[i]
+            if kind == 0:
+                break
+            if kind == 1:
+                i += 1
+                continue
+            if i + 1 >= off:
+                break
+            length = payload[i + 1]
+            if length < 2 or i + length > off:
+                break
+            opts[kind] = payload[i + 2:i + length]
+            i += length
+
+        if flags & 0x02 and not flags & 0x10:  # SYN: новое соединение
+            st = self.tcp = {
+                "guest_mac": src_mac, "guest_ip": src,
+                "guest_port": src_port, "isn": 0x70000000,
+                "rcv_nxt": seq + 1, "snd_nxt": 0x70000001,
+                "buffered": {}, "received": bytearray(),
+                "guest_mss": int.from_bytes(opts.get(2, b"\x00\x00"), "big"),
+                "guest_wscale": opts.get(3, b"\xff")[0],
+                "guest_sack_perm": 4 in opts,
+                "max_seg": 0, "dropped_seq": None, "retransmit_seen": False,
+                "sack_from_guest": False, "pattern_ok": False,
+                "response_sent": False, "fin_seq": None, "fin_acked": False,
+                "peer_fin_seq": None, "fin_ack_count": 0,
+                "timewait_reack": False,
+            }
+            options = (bytes([2, 4]) + TCP_PEER_MSS.to_bytes(2, "big")
+                       + bytes([4, 2, 3, 3, TCP_PEER_WSCALE, 1]))
+            return [self._tcp_seg(st, st["isn"], st["rcv_nxt"], 0x12, options)]
+
+        st = self.tcp
+        if not st or src_port != st["guest_port"] or src != st["guest_ip"]:
+            return []
+        if 5 in opts:  # SACK-блоки гостя по нашему переставленному ответу
+            st["sack_from_guest"] = True
+        replies = []
+
+        if data:
+            st["max_seg"] = max(st["max_seg"], len(data))
+            if st["dropped_seq"] is None and seq == st["rcv_nxt"]:
+                # Первый сегмент данных теряем молча: ни ACK, ни буфера.
+                st["dropped_seq"] = seq
+                return []
+            if seq == st["dropped_seq"]:
+                st["retransmit_seen"] = True
+            # Собираем поток: в порядке — в received, будущие — в буфер.
+            end = seq + len(data)
+            if end > st["rcv_nxt"]:
+                if seq < st["rcv_nxt"]:
+                    data = data[st["rcv_nxt"] - seq:]
+                    seq = st["rcv_nxt"]
+                if seq == st["rcv_nxt"]:
+                    st["received"] += data
+                    st["rcv_nxt"] += len(data)
+                    while st["rcv_nxt"] in st["buffered"]:
+                        chunk = st["buffered"].pop(st["rcv_nxt"])
+                        st["received"] += chunk
+                        st["rcv_nxt"] += len(chunk)
+                else:
+                    st["buffered"].setdefault(seq, data)
+            replies.append(self._tcp_ack(st))
+            if (len(st["received"]) >= TCP_RX_TOTAL
+                    and not st["response_sent"]):
+                st["pattern_ok"] = all(
+                    b == (i * 7 + 3) & 0xFF
+                    for i, b in enumerate(st["received"][:TCP_RX_TOTAL]))
+                if not st["pattern_ok"]:
+                    self.errors.append("tcp: guest pattern mismatch")
+                st["response_sent"] = True
+                pattern = bytes((i * 13 + 5) & 0xFF
+                                for i in range(TCP_TX_TOTAL))
+                # Перестановка: сегменты 2,3,4 раньше 1, дальше по порядку.
+                order = [1, 2, 3, 0, 4, 5, 6, 7]
+                for idx in order:
+                    chunk = pattern[idx * 512:(idx + 1) * 512]
+                    replies.append(self._tcp_seg(
+                        st, st["snd_nxt"] + idx * 512, st["rcv_nxt"],
+                        0x18, b"", chunk))
+                st["snd_nxt"] += TCP_TX_TOTAL
+
+        if flags & 0x01:  # FIN гостя
+            fin_seq = seq + len(data)
+            if fin_seq == st["rcv_nxt"] and not st["fin_acked"]:
+                st["fin_seq"] = fin_seq
+                st["fin_acked"] = True
+                replies.append(self._tcp_ack(st))
+                if st["peer_fin_seq"] is None:
+                    st["peer_fin_seq"] = st["snd_nxt"]
+                    replies.append(self._tcp_seg(
+                        st, st["peer_fin_seq"], st["rcv_nxt"] + 1, 0x11))
+                    st["snd_nxt"] += 1
+            elif st["fin_acked"]:
+                replies.append(self._tcp_ack(st))
+
+        if (flags & 0x10 and st["peer_fin_seq"] is not None
+                and ack == st["peer_fin_seq"] + 1):
+            st["fin_ack_count"] += 1
+            if st["fin_ack_count"] == 1:
+                # Ретрансмиссия нашего FIN: гость в TIME_WAIT обязан
+                # подтвердить её ещё раз, а не молчать/не слать RST.
+                replies.append(self._tcp_seg(
+                    st, st["peer_fin_seq"], st["rcv_nxt"] + 1, 0x11))
+            elif st["fin_ack_count"] >= 2:
+                st["timewait_reack"] = True
+        return replies
+
 
     def _ipv6_frame(self, src_mac, packet):
         if len(packet) < 40 or packet[0] >> 4 != 6 or packet[6] != 58:

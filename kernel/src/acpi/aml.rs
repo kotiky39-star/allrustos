@@ -71,8 +71,12 @@ pub enum ObjectKind {
     /// Поле региона: битовое смещение/ширина и тип доступа
     /// (0=Any, 1=Byte, 2=Word, 3=DWord, 4=QWord, 5=Buffer).
     Field { region: String, bit_offset: u64, bit_width: u64, access: u8 },
-    /// IndexField/BankField: разобраны, исполнение — отказ (WP13.3.4).
-    IndexField { bit_offset: u64, bit_width: u64 },
+    /// IndexField (WP13.3.4): доступ через пару полей index/data
+    /// (пути объектов Field), битовое смещение/ширина и тип доступа.
+    IndexField { index: String, data: String, bit_offset: u64, bit_width: u64, access: u8 },
+    /// BankField (WP13.3.4): перед доступом в регион в поле bank
+    /// пишется bank_value, дальше поле региона как обычное Field.
+    BankField { region: String, bank: String, bank_value: u64, bit_offset: u64, bit_width: u64, access: u8 },
     Mutex,
     Event,
     External { arg_count: u8 },
@@ -608,22 +612,33 @@ impl Parser<'_> {
                 let path = self.define(scope, &name, ObjectKind::Device)?;
                 self.parse_term_list(pkg, &path, depth + 1)
             }
-            // IndexFieldOp
+            // IndexFieldOp: IndexName DataName FieldFlags FieldList
             0x86 => {
                 let pkg = self.pkg_end(end)?;
-                let _index = self.name_string()?;
-                let _data = self.name_string()?;
+                let index_name = self.name_string()?;
+                let index = self.resolve(scope, &index_name);
+                let data_name = self.name_string()?;
+                let data = self.resolve(scope, &data_name);
                 let flags = self.byte()?;
-                self.parse_field_list(pkg, scope, FieldTarget::Index, flags & 0x0F)
+                self.parse_field_list(pkg, scope, FieldTarget::Index { index, data }, flags & 0x0F)
             }
-            // BankFieldOp
+            // BankFieldOp: RegionName BankName BankValue FieldFlags FieldList
             0x87 => {
                 let pkg = self.pkg_end(end)?;
-                let _region = self.name_string()?;
-                let _bank = self.name_string()?;
-                let _value = self.data_object(scope, pkg)?;
+                let region_name = self.name_string()?;
+                let region = self.resolve(scope, &region_name);
+                let bank_name = self.name_string()?;
+                let bank = self.resolve(scope, &bank_name);
+                let value = self.data_object(scope, pkg)?;
+                let bank_value = value.as_integer()
+                    .ok_or(ParseError { offset: at, reason: "bank value not constant integer" })?;
                 let flags = self.byte()?;
-                self.parse_field_list(pkg, scope, FieldTarget::Index, flags & 0x0F)
+                self.parse_field_list(
+                    pkg,
+                    scope,
+                    FieldTarget::Bank { region, bank, bank_value },
+                    flags & 0x0F,
+                )
             }
             // DataRegionOp: имя + три строки-терма, объект не нужен.
             0x88 => {
@@ -685,7 +700,21 @@ impl Parser<'_> {
                             bit_width: bits,
                             access,
                         },
-                        FieldTarget::Index => ObjectKind::IndexField { bit_offset, bit_width: bits },
+                        FieldTarget::Index { index, data } => ObjectKind::IndexField {
+                            index: index.clone(),
+                            data: data.clone(),
+                            bit_offset,
+                            bit_width: bits,
+                            access,
+                        },
+                        FieldTarget::Bank { region, bank, bank_value } => ObjectKind::BankField {
+                            region: region.clone(),
+                            bank: bank.clone(),
+                            bank_value: *bank_value,
+                            bit_offset,
+                            bit_width: bits,
+                            access,
+                        },
                     };
                     self.define(scope, &name, kind)?;
                     bit_offset = bit_offset.checked_add(bits)
@@ -721,7 +750,8 @@ impl Parser<'_> {
 
 enum FieldTarget {
     Region(String),
-    Index,
+    Index { index: String, data: String },
+    Bank { region: String, bank: String, bank_value: u64 },
 }
 
 fn push_seg(path: &mut String, seg: &[u8; 4]) {
@@ -761,7 +791,7 @@ fn base_path(scope: &str, name: &NameString) -> String {
 // документированные no-op одиночного контекста выключения, Index/DerefOf/
 // SizeOf/ToInteger/ToBuffer/ToString/Concat/Mid/CopyObject, CondRefOf,
 // RefOf, ObjectType, FromBCD/ToBCD, FindSet*Bit. Всё остальное
-// (Match, Create*Field, IndexField/BankField исполнение, PCI_Config и
+// (Match, Create*Field, PCI_Config и
 // прочие пространства регионов, Store через Index) — ExecError с
 // позицией, а не паника и не молчаливый пропуск. Бюджет: 200k шагов,
 // глубина вызовов 32 — зацикленный метод прошивки не вешает выключение.
@@ -804,6 +834,11 @@ enum Flow {
     Return(Value),
     Break,
     Continue,
+}
+
+enum IndirectSource {
+    Region { space: u8, offset: u64 },
+    Index { index: String, data: String },
 }
 
 enum Target {
@@ -1095,7 +1130,11 @@ impl Interp<'_> {
                     .ok_or_else(|| exec_err(at, "field store needs integer"))?;
                 self.write_field(ns, path, v, at)
             }
-            ObjectKind::IndexField { .. } => Err(exec_err(at, "index/bank field execution unsupported")),
+            ObjectKind::IndexField { .. } | ObjectKind::BankField { .. } => {
+                let v = value.as_integer()
+                    .ok_or_else(|| exec_err(at, "field store needs integer"))?;
+                self.write_indirect_field(ns, path, v, at)
+            }
             ObjectKind::Method { .. } | ObjectKind::Device | ObjectKind::Scope
             | ObjectKind::Region { .. } | ObjectKind::Mutex | ObjectKind::Event
             | ObjectKind::External { .. } => Err(exec_err(at, "store to non-data object")),
@@ -1125,7 +1164,9 @@ impl Interp<'_> {
             ObjectKind::Package(p) => Ok(Value::Package(p)),
             ObjectKind::Alias(target) => self.read_name(ns, &target, at),
             ObjectKind::Field { .. } => Ok(Value::Integer(self.read_field(ns, path, at)?)),
-            ObjectKind::IndexField { .. } => Err(exec_err(at, "index/bank field execution unsupported")),
+            ObjectKind::IndexField { .. } | ObjectKind::BankField { .. } => {
+                Ok(Value::Integer(self.read_indirect_field(ns, path, at)?))
+            }
             ObjectKind::Method { arg_count: 0, .. } => self.call(ns, path, &[]),
             ObjectKind::Method { .. } => Err(exec_err(at, "method needs arguments")),
             ObjectKind::Device | ObjectKind::Scope | ObjectKind::Region { .. }
@@ -1207,6 +1248,157 @@ impl Interp<'_> {
                 let raw = self.io.read(space, addr, unit as u32)?;
                 let merged = (raw & !(mask << shift)) | (field_bits << shift);
                 self.io.write(space, addr, unit as u32, merged)?;
+            }
+            done += take;
+        }
+        Ok(())
+    }
+
+    /// Источник единиц доступа непрямого поля (WP13.3.4): регион
+    /// напрямую (BankField после записи bank) или пара index/data
+    /// (IndexField: в index пишется байтовое смещение единицы).
+    fn indirect_source(
+        &mut self,
+        ns: &mut Namespace,
+        path: &str,
+        at: usize,
+    ) -> Result<(IndirectSource, u64, u64, u8), ExecError> {
+        match ns.lookup(path).map(|o| o.kind.clone()) {
+            Some(ObjectKind::IndexField { index, data, bit_offset, bit_width, access }) => {
+                if bit_width == 0 || bit_width > 64 {
+                    return Err(exec_err(at, "field width unsupported"));
+                }
+                Ok((IndirectSource::Index { index, data }, bit_offset, bit_width, access))
+            }
+            Some(ObjectKind::BankField { region, bank, bank_value, bit_offset, bit_width, access }) => {
+                if bit_width == 0 || bit_width > 64 {
+                    return Err(exec_err(at, "field width unsupported"));
+                }
+                let (space, offset, length) = match ns.lookup(&region).map(|o| &o.kind) {
+                    Some(ObjectKind::Region { space, offset, length }) => (*space, *offset, *length),
+                    _ => return Err(exec_err(at, "bank field region not found")),
+                };
+                if length > 0 && bit_offset + bit_width > length * 8 {
+                    return Err(exec_err(at, "field past region end"));
+                }
+                // Выбор банка — перед каждым доступом: другой код мог
+                // переключить bank-регистр между операциями.
+                self.write_field(ns, &bank, bank_value, at)?;
+                Ok((IndirectSource::Region { space, offset }, bit_offset, bit_width, access))
+            }
+            _ => Err(exec_err(at, "not an index/bank field")),
+        }
+    }
+
+    fn indirect_unit_read(
+        &mut self,
+        ns: &mut Namespace,
+        source: &IndirectSource,
+        unit_index: u64,
+        unit: u64,
+        at: usize,
+    ) -> Result<u64, ExecError> {
+        match source {
+            IndirectSource::Region { space, offset } => {
+                self.io.read(*space, offset + unit_index * (unit / 8), unit as u32)
+            }
+            IndirectSource::Index { index, data } => {
+                self.index_select(ns, index, data, unit_index, unit, at)?;
+                self.read_field(ns, data, at)
+            }
+        }
+    }
+
+    fn indirect_unit_write(
+        &mut self,
+        ns: &mut Namespace,
+        source: &IndirectSource,
+        unit_index: u64,
+        unit: u64,
+        value: u64,
+        at: usize,
+    ) -> Result<(), ExecError> {
+        match source {
+            IndirectSource::Region { space, offset } => {
+                self.io.write(*space, offset + unit_index * (unit / 8), unit as u32, value)
+            }
+            IndirectSource::Index { index, data } => {
+                self.index_select(ns, index, data, unit_index, unit, at)?;
+                self.write_field(ns, data, value, at)
+            }
+        }
+    }
+
+    /// IndexField: data-поле обязано быть шириной в единицу доступа,
+    /// в index-поле пишется байтовое смещение единицы (проверяется,
+    /// что оно влезает в ширину index-поля, а не молча усекается).
+    fn index_select(
+        &mut self,
+        ns: &mut Namespace,
+        index: &str,
+        data: &str,
+        unit_index: u64,
+        unit: u64,
+        at: usize,
+    ) -> Result<(), ExecError> {
+        let data_width = match ns.lookup(data).map(|o| &o.kind) {
+            Some(ObjectKind::Field { bit_width, .. }) => *bit_width,
+            _ => return Err(exec_err(at, "index data is not a field")),
+        };
+        if data_width != unit {
+            return Err(exec_err(at, "index data field width != access width"));
+        }
+        let index_width = match ns.lookup(index).map(|o| &o.kind) {
+            Some(ObjectKind::Field { bit_width, .. }) => *bit_width,
+            _ => return Err(exec_err(at, "index register is not a field")),
+        };
+        let byte_offset = unit_index * (unit / 8);
+        if index_width < 64 && byte_offset >= (1u64 << index_width) {
+            return Err(exec_err(at, "index offset past index register width"));
+        }
+        self.write_field(ns, index, byte_offset, at)
+    }
+
+    fn read_indirect_field(&mut self, ns: &mut Namespace, path: &str, at: usize) -> Result<u64, ExecError> {
+        let (source, bit_offset, bit_width, access) = self.indirect_source(ns, path, at)?;
+        let unit = u64::from(Self::access_bits(access, bit_width)?);
+        let mut result = 0u64;
+        let mut done = 0u64;
+        while done < bit_width {
+            let pos = bit_offset + done;
+            let shift = pos % unit;
+            let take = (unit - shift).min(bit_width - done);
+            let raw = self.indirect_unit_read(ns, &source, pos / unit, unit, at)?;
+            let mask = if take == 64 { u64::MAX } else { (1u64 << take) - 1 };
+            result |= ((raw >> shift) & mask) << done;
+            done += take;
+        }
+        Ok(result)
+    }
+
+    fn write_indirect_field(
+        &mut self,
+        ns: &mut Namespace,
+        path: &str,
+        value: u64,
+        at: usize,
+    ) -> Result<(), ExecError> {
+        let (source, bit_offset, bit_width, access) = self.indirect_source(ns, path, at)?;
+        let unit = u64::from(Self::access_bits(access, bit_width)?);
+        let mut done = 0u64;
+        while done < bit_width {
+            let pos = bit_offset + done;
+            let shift = pos % unit;
+            let take = (unit - shift).min(bit_width - done);
+            let mask = if take == 64 { u64::MAX } else { (1u64 << take) - 1 };
+            let field_bits = (value >> done) & mask;
+            if take == unit {
+                self.indirect_unit_write(ns, &source, pos / unit, unit, field_bits, at)?;
+            } else {
+                // Preserve: read-modify-write единицы доступа.
+                let raw = self.indirect_unit_read(ns, &source, pos / unit, unit, at)?;
+                let merged = (raw & !(mask << shift)) | (field_bits << shift);
+                self.indirect_unit_write(ns, &source, pos / unit, unit, merged, at)?;
             }
             done += take;
         }

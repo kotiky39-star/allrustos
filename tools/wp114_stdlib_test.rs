@@ -41,6 +41,7 @@ pub mod io {
 
 pub mod errno {
     pub const ENOENT: i64 = 2;
+    pub const ECHILD: i64 = 10;
     pub const ENOMEM: i64 = 12;
     pub const ENOSPC: i64 = 28;
 }
@@ -66,6 +67,19 @@ pub fn wait(pid: i64) -> Result<(i64, i32), i64> {
         42 => Ok((42, 7)),
         43 => Ok((43, 143)),
         _ => Err(-10), // ECHILD
+    }
+}
+
+pub mod wait {
+    pub const WNOHANG: u64 = 1;
+}
+
+pub fn waitpid(pid: i64, options: u64) -> Result<Option<(i64, i32)>, i64> {
+    // POSIX-статус exit(9); живой/пустой случай доказывает гостевой stdlibtest.
+    if pid == -1 && options == wait::WNOHANG {
+        Ok(Some((44, 9 << 8)))
+    } else {
+        Err(-errno::ECHILD)
     }
 }
 
@@ -173,4 +187,12 @@ fn socket_addr_parse_pack_display() {
     let socket = net::UdpSocket::new().unwrap();
     assert_eq!(socket.bind(0), Ok(49152));
     assert_eq!(socket.send_to(b"dns", addr), Ok(3));
+}
+
+#[test]
+fn try_reap_any_decodes_posix_status() {
+    // 15.5 строка 8: WNOHANG-пожинание приводит POSIX-статус к кодировке wait.
+    let (pid, status) = process::try_reap_any().unwrap().unwrap();
+    assert_eq!(pid, 44);
+    assert_eq!(status.code(), Some(9));
 }

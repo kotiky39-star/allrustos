@@ -7,11 +7,13 @@
 //! RX: заранее размещённые буферы (по кадру на дескриптор) в avail-кольце;
 //! устройство пишет кадр и кладёт запись в used-кольцо, драйвер копирует кадр,
 //! возвращает буфер в avail. TX: цепочка «заголовок virtio-net + кадр» с
-//! ожиданием used-индекса. Прерывания не подключаются: задача `netd`
-//! опрашивает очередь (как и у e1000 без MSI).
+//! ожиданием used-индекса. 15.5 row15: прерывания подключены (legacy INTx
+//! через IOAPIC, как запасной путь e1000; MSI у legacy-интерфейса нет):
+//! обработчик читает ISR и будит netd, netd спит до IRQ вместо опроса
+//! каждые 10 мс. Если INTx недоступен, честный откат на опрос netd.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::pci;
 use crate::arch::port::Port;
@@ -41,6 +43,8 @@ const S_DRIVER_OK: u8 = 4;
 
 /// Возможность: устройство задаёт MAC-адрес.
 const F_MAC: u32 = 1 << 5;
+/// Возможность: байт статуса линка в конфигурации.
+const F_STATUS: u32 = 1 << 16;
 
 // Индексы очередей.
 const RXQ: u16 = 0;
@@ -141,6 +145,14 @@ static DMA: AtomicU64 = AtomicU64::new(0);
 static IO_BASE: AtomicU64 = AtomicU64::new(0);
 static MAC: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
+/// 15.5 row15: прерывания, счётчики и линия INTx.
+static IRQS: AtomicU64 = AtomicU64::new(0);
+static IRQ_ON: AtomicBool = AtomicBool::new(false);
+static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
+static RX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static TX_PACKETS: AtomicU64 = AtomicU64::new(0);
+static ERRORS: AtomicU64 = AtomicU64::new(0);
+static HAS_STATUS: AtomicBool = AtomicBool::new(false);
 /// Сериализует доступ к очереди TX.
 static TX: Mutex<()> = Mutex::new("virtio-net-tx", ());
 /// Сериализует RX-очередь.
@@ -260,7 +272,9 @@ pub fn init() -> bool {
     }
     out8(STATUS, S_ACK | S_DRIVER);
     let host = in32(HOST_FEATURES);
-    out32(GUEST_FEATURES, host & F_MAC);
+    let guest = host & (F_MAC | F_STATUS);
+    HAS_STATUS.store(guest & F_STATUS != 0, Ordering::Relaxed);
+    out32(GUEST_FEATURES, guest);
     // MAC из конфигурационного пространства (legacy: смещение 0x14).
     let mut mac = [0u8; 6];
     for (i, b) in mac.iter_mut().enumerate() {
@@ -342,11 +356,14 @@ pub fn transmit(frame: &[u8]) -> bool {
         // SAFETY: used-кольцо выделено под очередь; индекс пишет устройство.
         if unsafe { core::ptr::read_volatile(d.tx.used_idx_ptr()) } == want {
             d.tx.last_used = want;
-            let _ = in8(ISR);
+            // ISR здесь НЕ читаем: это подтверждение прерывания, его делает
+            // обработчик; чтение тут украло бы пробуждение netd по RX.
+            TX_PACKETS.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         core::hint::spin_loop();
     }
+    ERRORS.fetch_add(1, Ordering::Relaxed);
     crate::log_warn!("virtio-net: transmit timeout");
     false
 }
@@ -377,10 +394,95 @@ pub fn poll() -> Vec<Vec<u8>> {
             unsafe {
                 core::ptr::copy_nonoverlapping((hhdm(buf) + NET_HDR as u64) as *const u8, frame.as_mut_ptr(), n);
             }
+            RX_PACKETS.fetch_add(1, Ordering::Relaxed);
             out.push(frame);
         }
         // Возвращаем буфер устройству.
         d.rx.post(id16, RXQ);
     }
     out
+}
+
+/// Ключ ожидания netd — адрес счётчика прерываний.
+pub fn wait_key() -> u64 {
+    &IRQS as *const _ as u64
+}
+
+/// Включены ли прерывания (netd может спать до IRQ).
+pub fn irq_enabled() -> bool {
+    IRQ_ON.load(Ordering::Acquire)
+}
+
+/// Линия INTx (None — прерывания не подключены, netd опрашивает).
+pub fn irq_line() -> Option<u8> {
+    let line = IRQ_LINE.load(Ordering::Acquire);
+    (line != u32::MAX).then_some(line as u8)
+}
+
+/// Принятых прерываний virtio-net.
+pub fn irq_count() -> u64 {
+    IRQS.load(Ordering::Relaxed)
+}
+
+/// Статистика (принято, отправлено, ошибки).
+pub fn stats() -> (u64, u64, u64) {
+    (
+        RX_PACKETS.load(Ordering::Relaxed),
+        TX_PACKETS.load(Ordering::Relaxed),
+        ERRORS.load(Ordering::Relaxed),
+    )
+}
+
+/// Линк: бит 0 статуса конфигурации (если F_STATUS согласован), иначе up.
+pub fn link_up() -> bool {
+    if !READY.load(Ordering::Relaxed) {
+        return false;
+    }
+    if HAS_STATUS.load(Ordering::Relaxed) {
+        in8(CONFIG + 6) & 1 != 0
+    } else {
+        true
+    }
+}
+
+/// Обработчик прерывания (контекст IRQ, без замков и печати): чтение ISR
+/// подтверждает прерывание устройства, счётчик и пробуждение netd.
+pub fn on_irq() {
+    if !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let _ = in8(ISR);
+    IRQS.fetch_add(1, Ordering::Relaxed);
+    crate::scheduler::wake_on(wait_key());
+}
+
+/// Подключает legacy INTx: линия из прошивки, иначе PIRQ-роутер PIIX3 на
+/// свободную ISA-линию 11 (тот же запасной путь, что у e1000 без MSI).
+/// `Err` — netd останется на опросе, сеть работает как раньше.
+pub fn enable_irq() -> Result<u8, &'static str> {
+    if !READY.load(Ordering::Relaxed) {
+        return Err("no virtio-net device");
+    }
+    let dev = pci::find_ids(VIRTIO_VENDOR, VIRTIO_NET).ok_or("no virtio-net device")?;
+    let cfg = pci::read32(dev.bus, dev.dev, dev.func, 0x3C);
+    let pin = ((cfg >> 8) & 0xFF) as u8;
+    if !(1..=4).contains(&pin) {
+        return Err("no interrupt pin");
+    }
+    let mut line = (cfg & 0xFF) as u8;
+    if line == 0 || line == 0xFF {
+        line = 11;
+        let isa = pci::find_ids(0x8086, 0x7000).ok_or("no PIIX3 ISA bridge")?;
+        let value = u32::from_le_bytes([0x80 | line, 0x80 | line, 0x80 | line, 0x80 | line]);
+        pci::write32(isa.bus, isa.dev, isa.func, 0x60, value);
+    }
+    // Разрешить INTx: снять Interrupt Disable, включить I/O space.
+    let cmd = pci::read32(dev.bus, dev.dev, dev.func, 0x04);
+    pci::write32(dev.bus, dev.dev, dev.func, 0x04, (cmd & !(1 << 10)) | 1);
+    // Avail-флаги очередей уже 0 (кольца занулены): прерывания не подавлены.
+    let _ = in8(ISR); // сбросить старые причины до размаскировки
+    IRQ_LINE.store(u32::from(line), Ordering::Release);
+    IRQ_ON.store(true, Ordering::Release);
+    crate::interrupts::unmask_irq(line);
+    Ok(line)
 }

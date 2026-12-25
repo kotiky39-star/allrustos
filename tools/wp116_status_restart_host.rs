@@ -69,7 +69,7 @@ fn pkt(sec:u8)->Packet {
 fn deliver(gate:&mut Gate<KernelPeers>,stamp:(Ticket,u32),mut user:UserPeers,packet:Packet)->Arc<Pipe> {
     let peers=gate.peers(stamp).unwrap();
     let (channel,_)=user.snapshot.channel();
-    assert!(channel.writable() && channel.has_readers() && !channel.readable());
+    assert!(channel.writable() && channel.has_readers() && channel.has_writers() && !channel.readable());
     let FrameTry::Moved(wake,false)=peers.feed.as_ref().unwrap().service_try_write(&packet.snapshot)
         else { panic!("record not accepted by real kernel pipe"); };
     pipe::wake_service_frame(wake);

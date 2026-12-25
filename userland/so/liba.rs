@@ -46,3 +46,9 @@ pub extern "C" fn liba_ctor_count() -> u64 {
 pub extern "C" fn liba_dt_init_seen() -> u64 {
     LIBA_DT_INIT_SEEN.load(Ordering::Relaxed)
 }
+
+/// 15.5 строка 7: сильное определение для слабого символа liblazy.so:
+/// слабое собственное определение зависимой библиотеки (5) обязано
+/// уступить этому (42) при разрешении её GOT-доступа.
+#[unsafe(no_mangle)]
+pub static LIBA_WEAK_OVERRIDE: AtomicU64 = AtomicU64::new(42);

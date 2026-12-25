@@ -173,6 +173,12 @@ pub struct BootInfo {
 /// `qah.live=1` или файлу-маркеру `\QAH-LIVE` на загрузочном томе.
 pub const BOOT_FLAG_LIVE_RAM: u64 = 1 << 0;
 
+/// 15.5 строка 1: ядро загружено Legacy BIOS-загрузчиком (`legacy-stub`),
+/// а не UEFI stub-ом. Контракт BootInfo тот же; отличия: карта памяти
+/// синтезирована из E820 в те же EFI-дескрипторы, фреймбуфер — VBE LFB
+/// (или нулевой, если LFB нет), `efi_system_table` равен 0.
+pub const BOOT_FLAG_LEGACY_BIOS: u64 = 1 << 1;
+
 /// Ищет токен `qah.live=1` в UEFI LoadOptions (UTF-16LE, может быть
 /// без завершающего нуля; размер задаёт вызывающий). Токен должен быть
 /// отдельным словом: границы — начало/конец или пробел/таб/CR/LF/';'.
@@ -190,4 +196,108 @@ pub fn live_ram_requested(load_options: &[u16]) -> bool {
             && boundary(at.checked_sub(1).map(|i| load_options[i]))
             && boundary(load_options.get(at + TOKEN.len()).copied())
     })
+}
+
+/// 15.5 строки 19-22: запрошенный видеорежим GOP `qah.fb=ШxВ`
+/// (LoadOptions) или содержимое файла-маркера `\QAH-FB` на загрузочном
+/// томе (`1280x720`, допустимы пробелы/перевод строки по краям).
+/// Без запроса stub предпочитает 1024x768, как раньше; запрос вне
+/// диапазона или отсутствующий у прошивки режим не фатален — stub
+/// честно остаётся на прежнем выборе и печатает фактический режим.
+pub const FB_MIN_WIDTH: u32 = 640;
+pub const FB_MAX_WIDTH: u32 = 3840;
+pub const FB_MIN_HEIGHT: u32 = 480;
+pub const FB_MAX_HEIGHT: u32 = 2160;
+
+fn fb_mode_valid(w: u32, h: u32) -> Option<(u32, u32)> {
+    if (FB_MIN_WIDTH..=FB_MAX_WIDTH).contains(&w)
+        && (FB_MIN_HEIGHT..=FB_MAX_HEIGHT).contains(&h)
+    {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Разбирает `ШxВ` из байтов (содержимое `\QAH-FB`); края — пробелы,
+/// таб, CR, LF. Мусор, переполнение и выход за диапазон — `None`.
+pub fn parse_fb_mode_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 0usize;
+    let skip = |pos: &mut usize| {
+        while matches!(bytes.get(*pos), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            *pos += 1;
+        }
+    };
+    let number = |pos: &mut usize| -> Option<u32> {
+        let start = *pos;
+        let mut value: u32 = 0;
+        while let Some(&b) = bytes.get(*pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            value = value.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+            *pos += 1;
+        }
+        if *pos == start { None } else { Some(value) }
+    };
+    skip(&mut pos);
+    let w = number(&mut pos)?;
+    if bytes.get(pos) != Some(&b'x') {
+        return None;
+    }
+    pos += 1;
+    let h = number(&mut pos)?;
+    skip(&mut pos);
+    if pos != bytes.len() {
+        return None;
+    }
+    fb_mode_valid(w, h)
+}
+
+/// Ищет токен `qah.fb=ШxВ` отдельным словом в UEFI LoadOptions
+/// (границы — как у `qah.live=1`). Первый валидный токен побеждает;
+/// невалидный размер токеном не считается.
+pub fn fb_mode_requested(load_options: &[u16]) -> Option<(u32, u32)> {
+    const PREFIX: &[u8] = b"qah.fb=";
+    if load_options.len() < PREFIX.len() {
+        return None;
+    }
+    let boundary = |unit: Option<u16>| match unit {
+        None => true,
+        Some(u) => matches!(u, 0x20 | 0x09 | 0x0d | 0x0a | 0x3b | 0x00),
+    };
+    for at in 0..=load_options.len() - PREFIX.len() {
+        if !PREFIX
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| load_options[at + i] == u16::from(b))
+            || !boundary(at.checked_sub(1).map(|i| load_options[i]))
+        {
+            continue;
+        }
+        // Размер — до границы слова; разбираем тем же парсером байтов.
+        let start = at + PREFIX.len();
+        let mut end = start;
+        while end < load_options.len() && !boundary(Some(load_options[end])) {
+            end += 1;
+        }
+        let mut buf = [0u8; 16];
+        if end - start > buf.len() {
+            continue;
+        }
+        let mut ascii = true;
+        for (i, &unit) in load_options[start..end].iter().enumerate() {
+            if unit > 0x7f {
+                ascii = false;
+                break;
+            }
+            buf[i] = unit as u8;
+        }
+        if ascii {
+            if let Some(mode) = parse_fb_mode_bytes(&buf[..end - start]) {
+                return Some(mode);
+            }
+        }
+    }
+    None
 }

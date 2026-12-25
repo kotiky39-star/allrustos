@@ -87,7 +87,9 @@ pub const SYS_SIGPROCMASK: u64 = 35;
 /// `sigreturn()` — вернуться из обработчика сигнала.
 pub const SYS_SIGRETURN: u64 = 36;
 /// `kill_sig(pid, sig) -> 0` — WP10.6.2: только свой uid или root,
-/// иначе `-EPERM` (включая sig=0 — проверку права).
+/// иначе `-EPERM` (включая sig=0 — проверку права). 15.5 строка 6:
+/// pid = 0 — группа вызывающего, pid < -1 — группа -pid, pid = -1 — все
+/// пользовательские процессы, кроме вызывающего (кому можно).
 pub const SYS_SIGSEND: u64 = 37;
 /// `mmap(addr, len, prot, flags, fd, offset) -> ptr`
 pub const SYS_MMAP: u64 = 38;
@@ -149,7 +151,9 @@ pub const SYS_GETENV: u64 = 59;
 /// explicit close, flush, replacement, rollback, or power-loss guarantee.
 /// Read `create_new_file::decode` for the create-specific error encoding.
 pub const SYS_CREATE_NEW_FILE: u64 = 60;
-/// `waitpid(pid или -1, status_ptr или 0, options) -> pid | 0 (WNOHANG, нет события)`
+/// `waitpid(pid, status_ptr или 0, options) -> pid | 0 (WNOHANG, нет события)`:
+/// pid > 0 — потомок, -1 — любой, 0 — группа вызывающего, < -1 — группа -pid
+/// (15.5 строка 6).
 /// — WP11.3.2: статус кодируется по POSIX (см. [`wait`]), в отличие от
 /// исторического `SYS_WAIT`, который пишет сырой код выхода.
 pub const SYS_WAITPID: u64 = 61;
@@ -243,8 +247,71 @@ pub const SYS_SETUID: u64 = 68;
 /// (текущий uid 0), иначе `-EPERM`; аргумент вне u32 — `-EINVAL`.
 /// Порядок сброса привилегий: сначала setgid, затем setuid.
 pub const SYS_SETGID: u64 = 69;
+/// 15.5 строка 4 (WP5.8): `mem_info(out_ptr) -> 0` — понятное чтение RSS
+/// своего процесса: в `out_ptr` пишутся три u64 little-endian —
+/// `[rss_pages, rss_peak_pages, mem_limit_pages]`. RSS — число отображённых
+/// пользовательских страниц адресного пространства (у потоков clone общее
+/// пространство, пик и лимит — на задачу); лимит 0 — без лимита.
+/// Недоступный для записи буфер — `-EFAULT`, ничего не пишется.
+pub const SYS_MEM_INFO: u64 = 70;
+/// 15.5 строка 16 (WP8.2): `cpu_affinity(pid, op, mask_ptr) -> 0` —
+/// userland-настройка привязки к CPU. `pid` 0 — вызывающий. `mask_ptr` —
+/// буфер из четырёх u64 little-endian (256 логических слотов, бит `i` —
+/// CPU `i`; см. [`crate::cpuset::CpuSet`]). `op` — [`affinity::GET`]:
+/// текущая маска пишется в буфер. [`affinity::SET`]: маска читается,
+/// пересекается с онлайн-CPU, применяется и применённая маска пишется
+/// обратно в тот же буфер (усечение не молчаливое). Менять можно свою
+/// привязку, задачу своего uid или любую от root, иначе `-EPERM`;
+/// несуществующий pid — `-ESRCH`, пустая/полностью офлайн маска и
+/// неизвестный `op` — `-EINVAL`, недоступный буфер — `-EFAULT` без
+/// частичной записи. Чтение маски открыто.
+pub const SYS_CPU_AFFINITY: u64 = 75;
+/// Операции `SYS_CPU_AFFINITY`.
+pub mod affinity {
+    /// Прочитать маску задачи в буфер.
+    pub const GET: u64 = 0;
+    /// Задать маску задачи из буфера, применённую записать обратно.
+    pub const SET: u64 = 1;
+}
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 70;
+pub const SYSCALL_COUNT: u64 = 79;
+/// 15.5 строка 6: `setpgid(pid, pgid) -> 0` — группа процессов. `pid = 0` —
+/// вызывающий, `pgid = 0` — группа с номером pid цели. Цель — вызывающий
+/// или его потомок; `pgid` равен pid цели (новая группа) или существующей
+/// группе. Сессий нет: одна управляющая tty на систему.
+pub const SYS_SETPGID: u64 = 71;
+/// 15.5 строка 6: `getpgid(pid) -> pgid` (`pid = 0` — вызывающий;
+/// это же `getpgrp()`).
+pub const SYS_GETPGID: u64 = 72;
+/// 15.5 строка 6: `tcgetpgrp(fd) -> pgid` группы переднего плана tty;
+/// `fd` не терминал — `-ENOTTY`.
+pub const SYS_TCGETPGRP: u64 = 73;
+/// 15.5 строка 6: `tcsetpgrp(fd, pgid) -> 0` — группа `pgid` становится
+/// передним планом tty. Из фоновой группы — `SIGTTOU` (см. ядро).
+pub const SYS_TCSETPGRP: u64 = 74;
+/// 15.5 строка 7: `so_resolve_plt(base, index, out_ptr) -> 0` — резолвер
+/// ленивого связывания PLT. Вызывает только страница-резолвер ядра в
+/// ring 3 (GOT[2] ленивой библиотеки) при первом вызове через PLT:
+/// `base` — GOT[1] (база библиотеки), `index` — номер записи .rela.plt,
+/// в `out_ptr` пишутся два u64 `[resolved, slot]`, слот заполняет сама
+/// страница-резолвер в ring 3 (COW/RELRO — естественными правами страниц,
+/// ядро GOT не пишет). Отсутствующий сильный символ — `-ENOEXEC`
+/// (страница-резолвер завершает процесс ud2, как glibc abort при ленивом
+/// связывании), слабый — resolved=0. Чужая база/индекс — `-EINVAL`.
+pub const SYS_SO_RESOLVE_PLT: u64 = 76;
+/// 15.5 строка 7: `so_next_irelative(out_ptr) -> 1 | 0` — следующий
+/// ожидающий IFUNC-слот: в `out_ptr` пишутся `[slot, resolver]`, обёртка
+/// `load_so` (и трамплин PIE до конструкторов) вызывает резолвер в ring 3
+/// и записывает результат в слот. 0 — очередь пуста. Ядро код ring 3
+/// само не вызывает, как с конструкторами.
+pub const SYS_SO_NEXT_IRELATIVE: u64 = 77;
+/// 15.5 строка 7: `so_store_irelative(slot, value) -> 0 | -errno` —
+/// запись результата IFUNC-резолвера в слот, выданный
+/// `SYS_SO_NEXT_IRELATIVE`. Пишет ядро: при `-z now` слот лежит в
+/// PT_GNU_RELRO (страница уже read-only к моменту дренирования), ring 3
+/// записать его не может. Слот обязан быть выданным и ещё не записанным,
+/// значение — внутри того же образа; иначе `-EINVAL`.
+pub const SYS_SO_STORE_IRELATIVE: u64 = 78;
 
 pub mod create_new_file {
     use super::errno;
@@ -301,8 +368,16 @@ pub mod mman {
 
 /// Номера сигналов (POSIX-подобные).
 pub mod signals {
+    /// 15.5 строка 6: `SIGCHLD` не посылается при остановке/продолжении
+    /// потомка (при выходе посылается как обычно). Значения флагов — Linux.
+    pub const SA_NOCLDSTOP: u64 = 0x0000_0001;
     pub const SA_RESTART: u64 = 0x1000_0000;
     pub const SA_NODEFER: u64 = 0x4000_0000;
+    /// 15.5 строка 6: при доставке обработчик сбрасывается в `SIG_DFL`.
+    pub const SA_RESETHAND: u64 = 0x8000_0000;
+    /// Все поддерживаемые флаги `sigaction`; прочие (`SA_SIGINFO`,
+    /// `SA_NOCLDWAIT`, `SA_ONSTACK`) — `EINVAL`, честный остаток строки 6.
+    pub const SA_KNOWN: u64 = SA_NOCLDSTOP | SA_RESTART | SA_NODEFER | SA_RESETHAND;
     pub const SIGHUP: u32 = 1;
     pub const SIGINT: u32 = 2;
     pub const SIGQUIT: u32 = 3;
@@ -322,11 +397,28 @@ pub mod signals {
     pub const SIGCONT: u32 = 18;
     pub const SIGSTOP: u32 = 19;
     pub const SIGTSTP: u32 = 20;
+    /// 15.5 строка 6: фоновая группа читает tty (по умолчанию — остановка).
+    pub const SIGTTIN: u32 = 21;
+    /// 15.5 строка 6: фоновая группа меняет передний план tty
+    /// (`tcsetpgrp`); запись на tty не гейтится (TOSTOP/termios нет).
+    pub const SIGTTOU: u32 = 22;
 }
 
 /// Семейства адресов и типы сокетов.
 pub mod socket {
     pub const AF_INET: u64 = 2;
+    /// 15.5 row15: IPv6-сокеты UDP/TCP.
+    pub const AF_INET6: u64 = 10;
+    /// Адрес IPv6 для sendto/connect/recvfrom/accept: указатель на эту
+    /// структуру (16 байт адреса в сетевом порядке + порт в порядке хоста).
+    /// Для AF_INET прежняя упаковка в u64 не меняется.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+    pub struct SockAddr6 {
+        pub addr: [u8; 16],
+        pub port: u16,
+        pub _pad: [u16; 3],
+    }
     pub const SOCK_DGRAM: u64 = 2;
     /// WP7.1: потоковый сокет (TCP).
     pub const SOCK_STREAM: u64 = 1;
@@ -340,6 +432,9 @@ pub mod poll {
     pub const POLLOUT: i16 = 0x0004;
     /// Ошибка дескриптора.
     pub const POLLERR: i16 = 0x0008;
+    /// Другая сторона закрылась (pipe без писателей, TCP EOF/RST).
+    /// Как POLLERR, сообщается независимо от `events`.
+    pub const POLLHUP: i16 = 0x0010;
     /// Дескриптор не открыт.
     pub const POLLNVAL: i16 = 0x0020;
 
@@ -414,6 +509,7 @@ pub mod errno {
     pub const ESRCH: i64 = 3;
     pub const EINTR: i64 = 4;
     pub const EIO: i64 = 5;
+    pub const EACCES: i64 = 13;
     pub const ENOEXEC: i64 = 8;
     pub const EBADF: i64 = 9;
     pub const ECHILD: i64 = 10;
@@ -422,6 +518,8 @@ pub mod errno {
     pub const EFAULT: i64 = 14;
     pub const EBUSY: i64 = 16;
     pub const EEXIST: i64 = 17;
+    /// 15.5 строка 3: псевдофайл не поддерживает mmap.
+    pub const ENODEV: i64 = 19;
     pub const ENOTDIR: i64 = 20;
     pub const EISDIR: i64 = 21;
     pub const EINVAL: i64 = 22;
@@ -431,6 +529,8 @@ pub mod errno {
     pub const ESPIPE: i64 = 29;
     /// WP13.1: запись на read-only том Live/RAM.
     pub const EROFS: i64 = 30;
+    /// 15.5 строка 6: дескриптор не является терминалом (`tcgetpgrp`).
+    pub const ENOTTY: i64 = 25;
     pub const EPIPE: i64 = 32;
     pub const ENAMETOOLONG: i64 = 36;
     pub const ENOSYS: i64 = 38;
@@ -453,6 +553,7 @@ pub mod errno {
             ESRCH => "no such process",
             EINTR => "interrupted",
             EIO => "I/O error",
+            EACCES => "permission denied",
             ENOEXEC => "exec format error",
             EBADF => "bad file descriptor",
             ECHILD => "no child processes",
@@ -461,6 +562,7 @@ pub mod errno {
             EFAULT => "bad address",
             EBUSY => "device or resource busy",
             EEXIST => "file exists",
+            ENODEV => "no such device",
             ENOTDIR => "not a directory",
             EISDIR => "is a directory",
             EINVAL => "invalid argument",
@@ -469,6 +571,7 @@ pub mod errno {
             ENOSPC => "no space left on device",
             ESPIPE => "illegal seek",
             EROFS => "read-only file system",
+            ENOTTY => "not a terminal",
             EPIPE => "broken pipe",
             ENAMETOOLONG => "file name too long",
             ENOSYS => "function not implemented",

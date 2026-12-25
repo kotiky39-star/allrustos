@@ -179,6 +179,13 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     }
 
     let info = BOOT_INFO.call_once(|| raw);
+    // 15.5 строка 1: источник загрузки честно назван в журнале; контракт
+    // BootInfo общий, Legacy отличается картой E820->EFI и VBE вместо GOP.
+    if info.flags & abi::boot::BOOT_FLAG_LEGACY_BIOS != 0 {
+        serial_println!("[cos] boot: legacy BIOS (MBR+stage2, E820 map, VBE framebuffer)");
+    } else {
+        serial_println!("[cos] boot: UEFI (GOP framebuffer, EFI memory map)");
+    }
     let fb_present = framebuffer::init(&info.framebuffer);
     // WP1.1e: самотест замков ДО первого потребителя (frame::init берёт FRAMES).
     // Вывод только в serial: консоль ещё не инициализирована.
@@ -393,12 +400,27 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
             for entry in st.devices.iter().flatten() {
                 let dev = entry.status;
                 log_ok!(
-                    "xhci: device slot {} port {} speed={} vid:pid={:04x}:{:04x} usb={}.{:02x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={}",
+                    "xhci: device slot {} port {} speed={} vid:pid={:04x}:{:04x} usb={}.{:02x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={} route={:#x} parent-slot={} hub-port={}",
                     dev.slot, dev.port + 1, xhci::speed_name(dev.speed),
                     dev.vendor, dev.product, dev.bcd_usb >> 8, dev.bcd_usb & 0xFF,
                     dev.class, dev.subclass, dev.protocol, dev.ep0_max_packet,
-                    dev.config_value, dev.num_interfaces
+                    dev.config_value, dev.num_interfaces,
+                    dev.route, dev.parent_slot, dev.hub_port
                 );
+                if dev.class == 9 {
+                    log_ok!(
+                        "xhci: hub interface {} ports={} ep {:#04x} {} downstream={}",
+                        dev.hub.map_or(0, |h| h.interface),
+                        entry.hub_ports,
+                        dev.hub.map_or(0, |h| h.ep_addr),
+                        if entry.hub_active { "active" } else { "inactive" },
+                        st.devices.iter().flatten()
+                            .filter(|d| d.status.parent_slot == dev.slot).count()
+                    );
+                }
+                if let Some(e) = entry.hub_error {
+                    log_warn!("xhci: hub setup failed: {}", e);
+                }
                 if let Some(hid) = dev.hid {
                     log_ok!(
                         "xhci: hid boot keyboard interface {} ep {:#04x} maxpacket={} interval={}{}",
@@ -529,6 +551,17 @@ match interrupts::self_test_ipi() {
     }
 
     smp::init();
+    // 15.5 строка 18: биты защиты подтверждены чтением CR0/CR4 на BSP и
+    // каждом AP (раньше самотест SMAP был только на BSP).
+    {
+        let verified = smp::protect_verified_cpus();
+        let online = smp::online_cpus();
+        if verified == online {
+            log_ok!("protect: WP/SMEP/SMAP bits verified on {} CPUs (BSP+AP)", online);
+        } else {
+            log_warn!("protect: WP/SMEP/SMAP bits verified on {}/{} CPUs", verified, online);
+        }
+    }
     // WP8.4: после старта AP раздаём ISA IRQ по CPU (IRQ0 остаётся на BSP).
     let mut apic_ids = [0u32; arch::percpu::CPU_SLOTS];
     let cpu_n = smp::apic_ids(&mut apic_ids);

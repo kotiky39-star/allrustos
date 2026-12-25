@@ -11,8 +11,18 @@
 
 use alloc::sync::Arc;
 use crate::memory::PAGE_SIZE;
-use crate::vfs::mapped::FilePage;
+use crate::vfs::mapped::{FileObject, FilePage};
 use alloc::vec::Vec;
+
+/// 15.5 строка 3: файловый backing области — объект и смещение её начала.
+/// Нужен #PF: страница за EOF даёт SIGBUS, после роста файла поднимается
+/// (shared — общая страница кэша, private — свежий снимок).
+#[derive(Clone)]
+pub struct FileBacking {
+    pub object: Arc<FileObject>,
+    pub offset: u64,
+    pub shared: bool,
+}
 
 /// Одна область виртуальной памяти (mmap-результат).
 #[derive(Clone, Default)]
@@ -27,10 +37,23 @@ pub struct Vma {
     pub lazy: bool,
     /// WP5.4: MAP_SHARED — фреймы разделяются, а не копируются при fork.
     pub shared: bool,
-    /// Пусто для анонимных областей и MAP_PRIVATE.
-    pub pages: Vec<Arc<FilePage>>,
+    /// Страницы MAP_SHARED; `None` — страница целиком за EOF (PTE нет,
+    /// доступ — SIGBUS). Пусто для анонимных областей и MAP_PRIVATE.
+    pub pages: Vec<Option<Arc<FilePage>>>,
     /// У MAP_SHARED из O_RDONLY нельзя вернуть запись через mprotect.
     pub read_only: bool,
+    /// 15.5/2: резерв роста главного стека [top-8MiB, top): верхние страницы
+    /// отображены при exec, остальные demand-ятся только при фолте рядом с
+    /// RSP (см. handle_page_fault) — дикий указатель в резерв не
+    /// отображает страницу молча.
+    pub stack: bool,
+    /// 15.5 строка 18: guard-страница под резервом главного стека
+    /// (PROT_NONE, без PTE): mmap/MAP_FIXED/munmap/mprotect поверх неё
+    /// запрещены, иначе переполнение стека молча уходило бы в чужое
+    /// отображение вместо SIGSEGV.
+    pub guard: bool,
+    /// Файловый backing (shared и private), `None` у анонимных областей.
+    pub backing: Option<FileBacking>,
 }
 
 impl Vma {
@@ -42,7 +65,12 @@ impl Vma {
             let to = ((end - self.start) / PAGE_SIZE) as usize;
             self.pages[from..to].to_vec()
         };
-        Self { start, end, prot, pages, lazy: self.lazy, shared: self.shared, read_only: self.read_only }
+        let backing = self.backing.as_ref().map(|b| FileBacking {
+            object: b.object.clone(),
+            offset: b.offset + (start - self.start),
+            shared: b.shared,
+        });
+        Self { start, end, prot, pages, lazy: self.lazy, shared: self.shared, read_only: self.read_only, stack: self.stack, guard: self.guard, backing }
     }
 }
 
@@ -140,7 +168,7 @@ impl VmaList {
             }
             let from = ((start.max(v.start) - v.start) / PAGE_SIZE) as usize;
             let to = ((end.min(v.end) - v.start) / PAGE_SIZE) as usize;
-            pages.extend_from_slice(&v.pages[from..to]);
+            pages.extend(v.pages[from..to].iter().filter_map(|p| p.clone()));
         }
         pages
     }

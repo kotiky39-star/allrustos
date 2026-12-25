@@ -252,21 +252,43 @@ fn package_values_nested() {
 struct MockIo {
     writes: Vec<(u8, u64, u32, u64)>,
     regs: std::collections::HashMap<(u8, u64), u64>,
+    // Модель пары index/data регистров (WP13.3.4 IndexField): запись
+    // в index_addr выбирает ячейку backing, data_addr её читает/пишет.
+    index_addr: Option<u64>,
+    data_addr: Option<u64>,
+    index_sel: u64,
+    backing: std::collections::HashMap<u64, u64>,
 }
 
 impl MockIo {
     fn new() -> Self {
-        MockIo { writes: Vec::new(), regs: std::collections::HashMap::new() }
+        MockIo {
+            writes: Vec::new(),
+            regs: std::collections::HashMap::new(),
+            index_addr: None,
+            data_addr: None,
+            index_sel: 0,
+            backing: std::collections::HashMap::new(),
+        }
     }
 }
 
 impl aml::RegionIo for MockIo {
     fn read(&mut self, space: u8, address: u64, _width: u32) -> Result<u64, aml::ExecError> {
+        if self.data_addr == Some(address) {
+            return Ok(*self.backing.get(&self.index_sel).unwrap_or(&0));
+        }
         Ok(*self.regs.get(&(space, address)).unwrap_or(&0))
     }
     fn write(&mut self, space: u8, address: u64, width: u32, value: u64) -> Result<(), aml::ExecError> {
         self.writes.push((space, address, width, value));
-        self.regs.insert((space, address), value);
+        if self.index_addr == Some(address) {
+            self.index_sel = value;
+        } else if self.data_addr == Some(address) {
+            self.backing.insert(self.index_sel, value);
+        } else {
+            self.regs.insert((space, address), value);
+        }
         Ok(())
     }
 }
@@ -406,4 +428,193 @@ fn interpreter_refuses_unsupported_and_loops() {
     assert!(ns.call_method("\\DIV0", &[], &mut io).is_err());
     // Несуществующий метод — отказ.
     assert!(ns.call_method("\\NOPE", &[], &mut io).is_err());
+}
+
+// --- WP13.3.4: IndexField/BankField исполнение ---
+
+fn region_op(name: &str, space: u8, offset: u16, len: u8) -> Vec<u8> {
+    let mut out = vec![0x5B, 0x80];
+    out.extend(seg(name));
+    out.push(space);
+    out.extend([0x0B, (offset & 0xFF) as u8, (offset >> 8) as u8]);
+    out.extend(byte_const(len));
+    out
+}
+
+#[test]
+fn index_field_read_write_and_rmw() {
+    // OperationRegion(PMIO, SystemIO, 0xB000, 0x40)
+    // Field(PMIO, ByteAcc) { INDX, 8, DATA, 8 }
+    // IndexField(INDX, DATA, ByteAcc) { Offset(2), VAL0, 8, NIB0, 4, NIB1, 4 }
+    // Method(SETI) { Store(0x5A, VAL0) } Method(GETI) { Return(VAL0) }
+    // Method(SETN) { Store(0xA, NIB1) }
+    let mut aml_bytes = region_op("PMIO", 1, 0xB000, 0x40);
+    let mut field_body = seg("PMIO");
+    field_body.push(0x01);
+    field_body.extend(seg("INDX"));
+    field_body.push(8);
+    field_body.extend(seg("DATA"));
+    field_body.push(8);
+    aml_bytes.extend(pkg(&[0x5B, 0x81], &field_body));
+    let mut index_body = seg("INDX");
+    index_body.extend(seg("DATA"));
+    index_body.push(0x01); // ByteAcc
+    index_body.extend([0x00, 16]); // reserved 16 бит = Offset(2)
+    index_body.extend(seg("VAL0"));
+    index_body.push(8);
+    index_body.extend(seg("NIB0"));
+    index_body.push(4);
+    index_body.extend(seg("NIB1"));
+    index_body.push(4);
+    aml_bytes.extend(pkg(&[0x5B, 0x86], &index_body));
+    let mut store = vec![0x70];
+    store.extend(byte_const(0x5A));
+    store.extend(seg("VAL0"));
+    aml_bytes.extend(method("SETI", 0, &store));
+    let mut get = vec![0xA4];
+    get.extend(seg("VAL0"));
+    aml_bytes.extend(method("GETI", 0, &get));
+    let mut storen = vec![0x70];
+    storen.extend(byte_const(0xA));
+    storen.extend(seg("NIB1"));
+    aml_bytes.extend(method("SETN", 0, &storen));
+    let mut ns = Namespace::new();
+    ns.load_table(&aml_bytes).expect("parse");
+    match &ns.lookup("\\VAL0").expect("index field").kind {
+        ObjectKind::IndexField { index, data, bit_offset, bit_width, access } => {
+            assert_eq!((index.as_str(), data.as_str()), ("\\INDX", "\\DATA"));
+            assert_eq!((*bit_offset, *bit_width, *access), (16, 8, 1));
+        }
+        other => panic!("index field kind: {other:?}"),
+    }
+    let mut io = MockIo::new();
+    io.index_addr = Some(0xB000);
+    io.data_addr = Some(0xB001);
+    ns.call_method("\\SETI", &[], &mut io).expect("seti");
+    // Сначала index=2, затем data=0x5A.
+    assert_eq!(io.writes, vec![(1, 0xB000, 8, 2), (1, 0xB001, 8, 0x5A)]);
+    assert_eq!(io.backing.get(&2), Some(&0x5A));
+    assert_eq!(ns.call_method("\\GETI", &[], &mut io).expect("geti"), Value::Integer(0x5A));
+    // NIB1 — старший ниббл байта 3: RMW сохраняет младший.
+    io.backing.insert(3, 0x05);
+    ns.call_method("\\SETN", &[], &mut io).expect("setn");
+    assert_eq!(io.backing.get(&3), Some(&0xA5));
+}
+
+#[test]
+fn bank_field_selects_bank_then_accesses() {
+    // OperationRegion(BKIO, SystemIO, 0xC000, 0x40)
+    // Field(BKIO, ByteAcc) { Offset(0x10), BANK, 8 }
+    // BankField(BKIO, BANK, 3, ByteAcc) { BVAL, 8 }
+    // Method(SETB) { Store(0x77, BVAL) } Method(GETB) { Return(BVAL) }
+    let mut aml_bytes = region_op("BKIO", 1, 0xC000, 0x40);
+    let mut field_body = seg("BKIO");
+    field_body.push(0x01);
+    field_body.extend([0x00, 0x40, 0x08]); // reserved 128 бит = Offset(0x10)
+    field_body.extend(seg("BANK"));
+    field_body.push(8);
+    aml_bytes.extend(pkg(&[0x5B, 0x81], &field_body));
+    let mut bank_body = seg("BKIO");
+    bank_body.extend(seg("BANK"));
+    bank_body.extend(byte_const(3));
+    bank_body.push(0x01); // ByteAcc
+    bank_body.extend(seg("BVAL"));
+    bank_body.push(8);
+    aml_bytes.extend(pkg(&[0x5B, 0x87], &bank_body));
+    let mut store = vec![0x70];
+    store.extend(byte_const(0x77));
+    store.extend(seg("BVAL"));
+    aml_bytes.extend(method("SETB", 0, &store));
+    let mut get = vec![0xA4];
+    get.extend(seg("BVAL"));
+    aml_bytes.extend(method("GETB", 0, &get));
+    let mut ns = Namespace::new();
+    ns.load_table(&aml_bytes).expect("parse");
+    match &ns.lookup("\\BVAL").expect("bank field").kind {
+        ObjectKind::BankField { region, bank, bank_value, bit_offset, bit_width, access } => {
+            assert_eq!((region.as_str(), bank.as_str()), ("\\BKIO", "\\BANK"));
+            assert_eq!((*bank_value, *bit_offset, *bit_width, *access), (3, 0, 8, 1));
+        }
+        other => panic!("bank field kind: {other:?}"),
+    }
+    let mut io = MockIo::new();
+    ns.call_method("\\SETB", &[], &mut io).expect("setb");
+    // Сначала выбор банка (BANK по 0xC010 = 3), затем BVAL по 0xC000.
+    assert_eq!(io.writes, vec![(1, 0xC010, 8, 3), (1, 0xC000, 8, 0x77)]);
+    assert_eq!(ns.call_method("\\GETB", &[], &mut io).expect("getb"), Value::Integer(0x77));
+    // Банк перевыбирается перед каждым доступом.
+    assert_eq!(io.writes.last(), Some(&(1, 0xC010, 8, 3)));
+}
+
+/// Реестр 15.5 строка 9: детерминированный фаззинг AML-парсера.
+/// Мутирует валидную таблицу (Scope/Device/Name/Package/Method) с
+/// фиксированным сидом; load_table + s5 + lookup не паникуют и не
+/// зависают, часть мутаций обязана разбираться успешно.
+#[test]
+fn fuzz_aml_load_table_no_panic() {
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 11
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+    let mut seed = Vec::new();
+    let dev_body = name_op(&seg("_HID"), &[0x0D, b'P', b'N', b'P', b'0', b'C', b'0', b'2', 0]);
+    seed.extend(scope(&seg("_SB_"), &device("PCI0", &dev_body)));
+    seed.extend(name_op(&seg("_S5_"), &package(&[byte_const(5), byte_const(0)])));
+    seed.extend(method("_PTS", 1, &[0xA4, 0x68])); // Return(Arg0)
+    let mut clean = Namespace::new();
+    clean.load_table(&seed).expect("seed parses");
+    assert_eq!(clean.s5_sleep_types(), Some((5 << 10, 0)));
+
+    let iters: u64 = std::env::var("ITER").ok().and_then(|s| s.parse().ok()).unwrap_or(2_000);
+    let mut rng = Rng(0x1550_0009_0A11_0001);
+    let mut panics = 0u64;
+    let mut loaded = 0u64;
+    for _ in 0..iters {
+        let mut data = seed.clone();
+        for _ in 0..1 + rng.below(5) {
+            if data.is_empty() {
+                data.push(0);
+            }
+            match rng.below(4) {
+                0 => {
+                    let i = rng.below(data.len());
+                    data[i] ^= 1 << rng.below(8);
+                }
+                1 => {
+                    let i = rng.below(data.len());
+                    data[i] = rng.next() as u8;
+                }
+                2 => {
+                    let len = rng.below(data.len());
+                    data.truncate(len);
+                }
+                _ => {
+                    let pos = rng.below(data.len() + 1);
+                    data.insert(pos, rng.next() as u8);
+                }
+            }
+        }
+        let result = std::panic::catch_unwind(|| {
+            let mut ns = Namespace::new();
+            let ok = ns.load_table(&data).is_ok();
+            let _ = ns.s5_sleep_types();
+            let _ = ns.lookup("\\_SB_.PCI0._HID");
+            let _ = ns.count_kind(|_| true);
+            ok
+        });
+        match result {
+            Ok(true) => loaded += 1,
+            Ok(false) => {}
+            Err(_) => panics += 1,
+        }
+    }
+    eprintln!("fuzz_aml: {iters} iterations, {loaded} loaded");
+    assert_eq!(panics, 0, "fuzz_aml: {panics} panics over {iters} iterations");
+    assert!(loaded > 0, "fuzz_aml: ни одна мутация не разобралась — фаззер вакуумен");
 }

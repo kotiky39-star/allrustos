@@ -40,6 +40,30 @@ fn volume(bits: u32, mib: u32, tag: &str) -> FatFs<MemDisk> {
     FatFs::mount(MemDisk(bytes)).expect("mount")
 }
 
+/// 15.5 row12: диск, считающий размер многосекторных запросов.
+struct CountDisk {
+    inner: MemDisk,
+    max_write_sectors: usize,
+    max_read_sectors: usize,
+}
+
+impl BlockDevice for CountDisk {
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; SECTOR_SIZE]) -> Result<()> {
+        self.inner.read_sector(lba, buf)
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<()> {
+        self.inner.write_sector(lba, buf)
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> Result<()> {
+        self.max_read_sectors = self.max_read_sectors.max(buf.len() / SECTOR_SIZE);
+        self.inner.read_sectors(lba, buf)
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        self.max_write_sectors = self.max_write_sectors.max(buf.len() / SECTOR_SIZE);
+        self.inner.write_sectors(lba, buf)
+    }
+}
+
 fn pattern(len: usize, seed: u8) -> Vec<u8> {
     (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
 }
@@ -73,6 +97,82 @@ fn write_read_across_clusters_and_remove() {
 }
 
 #[test]
+fn remove_keep_chain_and_detached_write() {
+    // 15.5 строка 3: имя удалено, цепочка удержана открытым объектом;
+    // detached-запись не трогает слот каталога нового файла с тем же именем.
+    let mut fs = volume(32, 64, "orphan");
+    let data = pattern(9000, 3);
+    fs.write_all("/orphan.bin", &data).expect("write");
+    let mut entry = fs.lookup("/orphan.bin").expect("lookup");
+    let free_before = fs.free_clusters().expect("free");
+    let first = fs.remove_keep_chain("/orphan.bin").expect("remove keep chain");
+    assert_eq!(first, entry.first_cluster);
+    assert_ne!(first, 0);
+    assert_eq!(fs.lookup("/orphan.bin").err(), Some(FatError::NotFound));
+    assert_eq!(fs.free_clusters().expect("free"), free_before);
+    // Новый файл с тем же именем занимает слот; detached-запись его не портит.
+    fs.write_all("/orphan.bin", b"new!").expect("recreate");
+    fs.write_file_detached(&mut entry, 0, b"ZZZZ").expect("detached write");
+    let fresh = fs.lookup("/orphan.bin").expect("lookup new");
+    assert_eq!(fs.read_all(&fresh).expect("read new"), b"new!");
+    let mut buf = [0u8; 4];
+    assert_eq!(fs.read_file(&entry, 0, &mut buf).expect("read orphan"), 4);
+    assert_eq!(&buf, b"ZZZZ");
+    // Освобождение удержанной цепочки возвращает кластеры.
+    fs.free_orphan_chain(first).expect("free orphan");
+    assert!(fs.free_clusters().expect("free") > free_before);
+}
+
+#[test]
+fn big_file_write_and_read_use_multi_sector_requests() {
+    // 15.5 row12: большой файл пишется и читается многосекторными
+    // запросами, а не посекторно через кэш; данные сверяются целиком,
+    // включая перезапись середины и чтение после sync.
+    let path = std::env::temp_dir().join(std::format!("cos-fat-{}-32-multi.img", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let status = Command::new("mkfs.fat")
+        .args(["-F", "32", "-n", "COSTEST", "-C"])
+        .arg(&path)
+        .arg((64 * 1024).to_string())
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("mkfs.fat");
+    assert!(status.success());
+    let bytes = std::fs::read(&path).expect("image");
+    let _ = std::fs::remove_file(&path);
+    let mut fs = FatFs::mount(CountDisk {
+        inner: MemDisk(bytes),
+        max_write_sectors: 0,
+        max_read_sectors: 0,
+    })
+    .expect("mount counted");
+    let data = pattern(1024 * 1024, 11);
+    fs.write_all("/big.bin", &data).expect("write big");
+    fs.sync().expect("sync");
+    assert!(
+        fs.device().max_write_sectors >= 32,
+        "write max run {} sectors",
+        fs.device().max_write_sectors
+    );
+    let entry = fs.lookup("/big.bin").expect("lookup");
+    assert_eq!(fs.read_all(&entry).expect("read big"), data);
+    assert!(
+        fs.device().max_read_sectors >= 32,
+        "read max run {} sectors",
+        fs.device().max_read_sectors
+    );
+    // Перезапись середины целыми секторами не портит соседей.
+    let mut entry = fs.open_or_create("/big.bin", false).expect("open");
+    let patch = pattern(64 * 1024, 99);
+    fs.write_file(&mut entry, 128 * 1024, &patch).expect("patch");
+    fs.sync().expect("sync patch");
+    let mut want = data.clone();
+    want[128 * 1024..192 * 1024].copy_from_slice(&patch);
+    let entry = fs.lookup("/big.bin").expect("lookup2");
+    assert_eq!(fs.read_all(&entry).expect("read patched"), want);
+}
+
+#[test]
 fn long_file_names() {
     let mut fs = volume(16, 16, "lfn");
     let name = "A long file name example.txt";
@@ -83,6 +183,47 @@ fn long_file_names() {
     assert!(entry.short_name_string().contains('~'), "short alias {}", entry.short_name_string());
     let found = fs.lookup(&std::format!("/{}", name)).expect("lookup by long name");
     assert_eq!(fs.read_all(&found).expect("read"), b"VFAT LFN");
+}
+
+#[test]
+fn cyrillic_lfn_case_fold_and_long_name() {
+    // 15.5 строка 5: кириллическое имя — создание, чтение, дубликат в
+    // другом регистре, удаление по имени в верхнем регистре; длинное
+    // кириллическое имя в пределах 255 единиц UTF-16, а не байт UTF-8.
+    for bits in [16, 32] {
+        let mut fs = volume(bits, if bits == 32 { 64 } else { 16 }, "cyrillic");
+        fs.write_all("/Привет-Ё.txt", "кириллица".as_bytes()).expect("write cyrillic");
+        let root = fs.root();
+        let entries = fs.read_dir(&root).expect("readdir");
+        let entry = entries
+            .iter()
+            .find(|e| e.name == "Привет-Ё.txt")
+            .expect("cyrillic name listed exactly");
+        assert_eq!(entry.lfn_positions.len(), 1, "one LFN entry");
+        assert!(entry.short_name_string().contains('~'), "short alias {}", entry.short_name_string());
+        let upper = fs.lookup("/ПРИВЕТ-ё.TXT").expect("lookup by upper case");
+        assert_eq!(fs.read_all(&upper).expect("read"), "кириллица".as_bytes());
+        assert_eq!(
+            fs.create("/привет-Ё.txt", false).err(),
+            Some(FatError::AlreadyExists),
+            "case-variant duplicate must be refused"
+        );
+        // 200 кириллических букв + .txt = 204 единицы UTF-16 (408 байт).
+        let long = std::format!("/{}.txt", "я".repeat(200));
+        fs.write_all(&long, b"long").expect("write 200-letter cyrillic name");
+        let found = fs.lookup(&long).expect("lookup long cyrillic");
+        assert_eq!(found.lfn_positions.len(), 16, "204 UTF-16 units = 16 LFN entries");
+        assert_eq!(fs.read_all(&found).expect("read long"), b"long");
+        fs.remove(&long).expect("remove long cyrillic");
+        // 252 буквы + .txt = 256 единиц UTF-16 — сверх предела LFN.
+        let too_long = std::format!("/{}.txt", "я".repeat(252));
+        assert_eq!(fs.create(&too_long, false).err(), Some(FatError::InvalidName));
+        fs.remove("/ПРИВЕТ-Ё.txt").expect("remove by upper case");
+        assert_eq!(fs.lookup("/Привет-Ё.txt").err(), Some(FatError::NotFound));
+        let root = fs.root();
+        assert!(fs.read_dir(&root).expect("readdir after rm")
+            .iter().all(|e| e.name != "Привет-Ё.txt"));
+    }
 }
 
 #[test]
@@ -598,3 +739,107 @@ mod durable_close;
 
 #[path = "tests/create_only.rs"]
 mod create_only;
+
+// Реестр 15.5, строка 13: форматирование RAM-тома и ремонт fsck.
+#[test]
+fn format_fat16_ram_volume() {
+    let mut disk = MemDisk(vec![0u8; 8192 * SECTOR_SIZE]);
+    format_fat16(&mut disk, 8192, b"QAH RAM    ").expect("format");
+    let mut fs = FatFs::mount(disk).expect("mount formatted");
+    assert_eq!(fs.fat_type(), FatType::Fat16);
+    assert_eq!(fs.label(), "QAH RAM");
+    assert!(!fs.is_dirty().expect("clean"));
+    let data = pattern(5000, 7);
+    fs.write_all("/ram.bin", &data).expect("write");
+    fs.sync().expect("sync");
+    let entry = fs.lookup("/ram.bin").expect("lookup");
+    assert_eq!(fs.read_all(&entry).expect("read"), data);
+    assert_eq!(fs.fsck_report().expect("fsck clean"), FsckReport::default());
+    // Слишком маленький том для FAT16 честно отвергается.
+    let mut small = MemDisk(vec![0u8; 1024 * SECTOR_SIZE]);
+    assert_eq!(format_fat16(&mut small, 1024, b"SMALL      "), Err(FatError::Unsupported));
+}
+
+#[test]
+fn fsck_repairs_cross_link_lost_and_dir_entries() {
+    let mut fs = volume(16, 16, "fsckfix");
+    let cs = fs.cluster_size() as usize;
+    // b создан первым: при перекрёстной ссылке владелец — он.
+    let data_b = pattern(2 * cs, 2);
+    let data_a = pattern(3 * cs - 10, 1);
+    let data_c = pattern(cs - 5, 3);
+    fs.write_all("/b.bin", &data_b).expect("b");
+    fs.write_all("/a.bin", &data_a).expect("a");
+    fs.write_all("/c.bin", &data_c).expect("c");
+    fs.write_all("/d.bin", b"doomed").expect("d");
+    fs.sync().expect("sync");
+    // Повреждения: a вторым кластером уходит в цепочку b; размер c больше
+    // цепочки; первый кластер d недопустим; один кластер потерян.
+    let a = fs.lookup("/a.bin").expect("a entry");
+    let b = fs.lookup("/b.bin").expect("b entry");
+    let a_chain = fs.chain(a.first_cluster).expect("a chain");
+    assert_eq!(a_chain.len(), 3);
+    fs.write_fat(a_chain[1], b.first_cluster).expect("cross-link");
+    let mut c = fs.lookup("/c.bin").expect("c entry");
+    c.size = 999_999;
+    fs.update_entry(&c).expect("inflate c");
+    let mut d = fs.lookup("/d.bin").expect("d entry");
+    d.first_cluster = 1;
+    fs.update_entry(&d).expect("break d");
+    let lost = fs.alloc_cluster(None, false).expect("lost cluster");
+    assert!(lost >= 2);
+
+    let report = fs.fsck_report().expect("fsck repair");
+    // Потеряны: выделенный кластер, отрезанный третий кластер a и кластер d,
+    // чья запись обнулена ремонтом.
+    assert_eq!(report.lost_freed, 3);
+    assert_eq!(report.cross_links, 1);
+    assert_eq!(report.dir_repairs, 2);
+    // Ожидаемые данные перечитываются после ремонта.
+    let b = fs.lookup("/b.bin").expect("b after");
+    assert_eq!(fs.read_all(&b).expect("b data"), data_b);
+    let a = fs.lookup("/a.bin").expect("a after");
+    assert_eq!(a.size as usize, 2 * cs);
+    assert_eq!(fs.read_all(&a).expect("a prefix"), data_a[..2 * cs]);
+    let c = fs.lookup("/c.bin").expect("c after");
+    assert_eq!(c.size as usize, cs);
+    assert_eq!(&fs.read_all(&c).expect("c data")[..data_c.len()], &data_c[..]);
+    let d = fs.lookup("/d.bin").expect("d after");
+    assert_eq!((d.first_cluster, d.size), (0, 0));
+    // Идемпотентность: повторная проверка чиста.
+    assert_eq!(fs.fsck_report().expect("fsck again"), FsckReport::default());
+}
+
+#[test]
+fn fsck_clean_volume_with_subdirectories() {
+    // Регрессия: цепочка подкаталога проходится один раз (у родителя),
+    // повторный обход не должен считаться перекрёстной ссылкой, а файлы
+    // подкаталогов — потерянными кластерами.
+    let mut fs = volume(32, 64, "fsckdirs");
+    fs.mkdir_p("/docs/sub").expect("mkdir");
+    fs.write_all("/docs/a.bin", &pattern(5000, 4)).expect("a");
+    fs.write_all("/docs/sub/b.bin", &pattern(9000, 5)).expect("b");
+    fs.write_all("/top.bin", &pattern(3000, 6)).expect("top");
+    fs.sync().expect("sync");
+    assert_eq!(fs.fsck_report().expect("fsck"), FsckReport::default());
+    let b = fs.lookup("/docs/sub/b.bin").expect("b lookup");
+    assert_eq!(fs.read_all(&b).expect("b data"), pattern(9000, 5));
+}
+
+#[test]
+fn fsck_breaks_directory_cycle() {
+    let mut fs = volume(32, 64, "fsckcycle");
+    fs.mkdir_p("/loop").expect("mkdir");
+    fs.write_all("/keep.bin", &pattern(2000, 8)).expect("keep");
+    fs.sync().expect("sync");
+    // Каталог указывает на корень: цикл дерева каталогов.
+    let mut loop_entry = fs.lookup("/loop").expect("loop entry");
+    loop_entry.first_cluster = fs.root_cluster;
+    fs.update_entry(&loop_entry).expect("cycle");
+    let report = fs.fsck_report().expect("fsck");
+    assert_eq!(report.dir_repairs, 1);
+    assert!(fs.lookup("/loop").is_err(), "cyclic dir entry removed");
+    let keep = fs.lookup("/keep.bin").expect("keep lookup");
+    assert_eq!(fs.read_all(&keep).expect("keep data"), pattern(2000, 8));
+    assert_eq!(fs.fsck_report().expect("fsck again"), FsckReport::default());
+}

@@ -11,13 +11,13 @@
 //! Запрос копирует сектора в буфер и обратно; диск реализует
 //! `fat::BlockDevice` (`vfs::Disk::Nvme`).
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTOR_SIZE};
 
 use crate::arch::pci;
 use crate::memory::{frame, paging};
-use crate::sync::Mutex;
+use crate::sync::{Mutex, Once};
 
 #[cfg(feature = "wp163-gpt-metadata")]
 mod gpt_profile;
@@ -74,6 +74,48 @@ const WAIT_LIMIT_RUNTIME: u32 = 200_000_000;
 const BAR_WINDOW: u64 = 64 * 1024;
 
 static READY: AtomicBool = AtomicBool::new(false);
+/// 15.5 row12: MSI включён, IO CQ создан с IEN=1/IV=0.
+static IRQ_ON: AtomicBool = AtomicBool::new(false);
+static IRQS: AtomicU64 = AtomicU64::new(0);
+static IRQ_WAITS: AtomicU64 = AtomicU64::new(0);
+static STAT_CMDS: AtomicU64 = AtomicU64::new(0);
+static STAT_READ_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_WRITE_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_MAX_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static STAT_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// 15.5 row12: диагностические данные IDENTIFY Controller/Namespace.
+#[derive(Clone, Copy)]
+pub struct Diag {
+    pub model: [u8; 40], pub serial: [u8; 20], pub firmware: [u8; 8],
+    pub vid: u16, pub mdts: u8, pub oacs: u16, pub sqes: u8, pub cqes: u8,
+    pub namespaces: u32, pub ns_capacity: u64, pub ns_used: u64,
+    pub nlbaf: u8, pub flbas: u8,
+}
+static DIAG: Once<Diag> = Once::new();
+pub fn diag() -> Option<&'static Diag> { DIAG.get() }
+
+pub struct Stats { pub cmds: u64, pub read_sectors: u64, pub write_sectors: u64,
+    pub max_sectors: u64, pub flushes: u64, pub errors: u64, pub irq_waits: u64,
+    pub irqs: u64, pub sectors: u64, pub irq_on: bool }
+pub fn stats() -> Stats { Stats {
+    cmds: STAT_CMDS.load(Ordering::Relaxed),
+    read_sectors: STAT_READ_SECTORS.load(Ordering::Relaxed),
+    write_sectors: STAT_WRITE_SECTORS.load(Ordering::Relaxed),
+    max_sectors: STAT_MAX_SECTORS.load(Ordering::Relaxed),
+    flushes: STAT_FLUSHES.load(Ordering::Relaxed),
+    errors: STAT_ERRORS.load(Ordering::Relaxed),
+    irq_waits: IRQ_WAITS.load(Ordering::Relaxed), irqs: IRQS.load(Ordering::Relaxed),
+    sectors: NVME.lock().as_ref().map_or(0, |st| st.capacity),
+    irq_on: IRQ_ON.load(Ordering::Relaxed) } }
+pub fn capacity_sectors() -> u64 { NVME.lock().as_ref().map_or(0, |st| st.capacity) }
+
+/// 15.5 row12: обработчик MSI — счётчик и пробуждение ожидающего IO.
+pub fn on_irq() {
+    IRQS.fetch_add(1, Ordering::Relaxed);
+    crate::scheduler::wake_on(&IRQS as *const _ as u64);
+}
 
 /// Состояние контроллера: адреса очередей, индексы и фазовые биты.
 struct Nvme {
@@ -200,6 +242,7 @@ fn wait_cq(st: &mut Nvme, admin: bool, cid: u16) -> Result<u32> {
     let limit = if deadline.is_some() { WAIT_LIMIT_RUNTIME } else { WAIT_LIMIT };
     let mut out = Err(FatError::Io);
     let mut timed_out = true;
+    let mut irq_counted = false;
     for iter in 0..limit {
         if let Some(deadline) = deadline
             && crate::time::ticks() >= deadline
@@ -238,18 +281,38 @@ fn wait_cq(st: &mut Nvme, admin: bool, cid: u16) -> Result<u32> {
             if status >> 1 == 0 {
                 out = Ok(dw0);
             } else {
+                STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
                 crate::log_warn!("nvme: command failed (status {:#x})", status >> 1);
             }
             break;
         }
         core::hint::spin_loop();
-        // Не жечь CPU спином весь дедлайн: уступаем, чтобы другие задачи
-        // (и поток ввода-вывода QEMU на загруженном хосте) продвигались.
-        if deadline.is_some() && iter % 8192 == 8191 {
+        // 15.5 row12: IO-завершение при живом MSI ждём сном до прерывания
+        // (срез 10 тиков страхует от потерянного IRQ; irq_waits считает
+        // только ожидания, где IRQ реально пришёл). Admin и путь без MSI —
+        // прежний опрос с уступкой CPU.
+        if !admin && deadline.is_some() && IRQ_ON.load(Ordering::Acquire)
+            && crate::arch::cpu::interrupts_enabled() && crate::scheduler::is_running()
+        {
+            let irqs_before = IRQS.load(Ordering::Relaxed);
+            let slice = crate::time::ticks().saturating_add(10)
+                .min(deadline.unwrap_or(u64::MAX));
+            let slept = crate::scheduler::wait_on_timeout(
+                &IRQS as *const _ as u64, slice, || {
+                    // SAFETY: см. чтение CQE выше; фаза ещё не совпала.
+                    let dw3 = unsafe { core::ptr::read_volatile((cqe + 12) as *const u32) };
+                    ((dw3 >> 16) & 1 != 0) != phase
+                });
+            if slept && !irq_counted && IRQS.load(Ordering::Relaxed) > irqs_before {
+                irq_counted = true;
+                IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if deadline.is_some() && iter % 8192 == 8191 {
             crate::scheduler::yield_now();
         }
     }
     if timed_out {
+        STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
         crate::log_warn!("nvme: command timeout (admin {}, cid {})", admin, cid);
     }
     if admin {
@@ -308,6 +371,14 @@ fn io_cmd(st: &mut Nvme, opcode: u8, lba: u64, buf: &mut [u8]) -> Result<()> {
     dw[10] = lba as u32;
     dw[11] = (lba >> 32) as u32;
     dw[12] = if flush { 0 } else { sectors as u32 - 1 };
+    STAT_CMDS.fetch_add(1, Ordering::Relaxed);
+    STAT_MAX_SECTORS.fetch_max(sectors as u64, Ordering::Relaxed);
+    match opcode {
+        OP_READ => { STAT_READ_SECTORS.fetch_add(sectors as u64, Ordering::Relaxed); }
+        OP_WRITE => { STAT_WRITE_SECTORS.fetch_add(sectors as u64, Ordering::Relaxed); }
+        OP_FLUSH => { STAT_FLUSHES.fetch_add(1, Ordering::Relaxed); }
+        _ => {}
+    }
     write_sqe(st.io_sq, st.io_tail, &dw);
     st.io_tail = (st.io_tail + 1) % st.qsize;
     core::sync::atomic::fence(Ordering::SeqCst);
@@ -405,6 +476,24 @@ pub fn init() -> usize {
         crate::log_warn!("nvme: IDENTIFY controller failed");
         return 0;
     }
+    // 15.5 row12: сохраняем диагностику контроллера до перезаписи буфера
+    // IDENTIFY namespace (модель/серийный/прошивка/MDTS/OACS/NN...).
+    let mut diag = Diag { model: [0; 40], serial: [0; 20], firmware: [0; 8],
+        vid: 0, mdts: 0, oacs: 0, sqes: 0, cqes: 0, namespaces: 0,
+        ns_capacity: 0, ns_used: 0, nlbaf: 0, flbas: 0 };
+    // SAFETY: страница IDENTIFY controller заполнена контроллером целиком.
+    unsafe {
+        let src = hhdm(data) as *const u8;
+        core::ptr::copy_nonoverlapping(src.add(24), diag.model.as_mut_ptr(), 40);
+        core::ptr::copy_nonoverlapping(src.add(4), diag.serial.as_mut_ptr(), 20);
+        core::ptr::copy_nonoverlapping(src.add(64), diag.firmware.as_mut_ptr(), 8);
+        diag.vid = core::ptr::read_volatile(src as *const u16);
+        diag.mdts = core::ptr::read_volatile(src.add(77));
+        diag.oacs = core::ptr::read_volatile(src.add(256) as *const u16);
+        diag.sqes = core::ptr::read_volatile(src.add(512));
+        diag.cqes = core::ptr::read_volatile(src.add(513));
+        diag.namespaces = core::ptr::read_volatile(src.add(516) as *const u32);
+    }
     // IDENTIFY namespace 1 (CNS=0): ёмкость и размер сектора.
     if admin_cmd(&mut st, OP_IDENTIFY, IO_NAMESPACE, 0, 0, data).is_err() {
         crate::log_warn!("nvme: IDENTIFY namespace failed");
@@ -423,6 +512,15 @@ pub fn init() -> usize {
         return 0;
     }
     st.capacity = nsze;
+    // SAFETY: та же страница IDENTIFY namespace, до следующего reuse.
+    unsafe {
+        let src = hhdm(data) as *const u8;
+        diag.ns_capacity = core::ptr::read_volatile(src.add(8) as *const u64);
+        diag.ns_used = core::ptr::read_volatile(src.add(16) as *const u64);
+        diag.nlbaf = core::ptr::read_volatile(src.add(25));
+        diag.flbas = core::ptr::read_volatile(src.add(26));
+    }
+    DIAG.call_once(|| diag);
     #[cfg(feature = "wp163-gpt-metadata")]
     {
         // SAFETY: this is the same fully completed Identify Namespace buffer
@@ -447,8 +545,24 @@ pub fn init() -> usize {
     st.io_sq = io_sq;
     st.io_cq = io_cq;
     let qd = u32::from(qsize - 1) << 16 | 1;
-    // PC=1 (память физ. непрерывна), IEN=0 (опрос); размер записи CQ задан в CC.
-    if admin_cmd(&mut st, OP_CREATE_CQ, 0, qd, 1, io_cq).is_err() {
+    // 15.5 row12: MSI до создания IO CQ, чтобы CQ сразу создавался с
+    // IEN=1/IV=0; без MSI capability честно остаёмся на опросе (IEN=0).
+    // QEMU NVMe умеет только MSI-X (MSI capability нет), пробуем MSI, затем MSI-X.
+    let mut irq_on = crate::interrupts::msi::NVME.enable(dev);
+    if !irq_on {
+        if let Some(entry) = pci::msix_table_entry(&dev) {
+            irq_on = map_bar(entry & !0xFFF)
+                && crate::interrupts::msi::NVME.enable_msix(dev, entry);
+        }
+    }
+    if irq_on {
+        IRQ_ON.store(true, Ordering::Release);
+        crate::log_ok!("msi-x: nvme -> vector {:#x} on APIC {}",
+            crate::interrupts::VECTOR_NVME, crate::interrupts::apic::id());
+    }
+    let ien = if IRQ_ON.load(Ordering::Relaxed) { 1 << 1 } else { 0 };
+    // PC=1 (память физ. непрерывна), IEN по MSI, IV=0; размер записи CQ задан в CC.
+    if admin_cmd(&mut st, OP_CREATE_CQ, 0, qd, 1 | ien, io_cq).is_err() {
         crate::log_warn!("nvme: CREATE IO CQ failed");
         return 0;
     }
@@ -575,10 +689,22 @@ impl BlockDevice for NvmeDisk {
     }
 
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<()> {
-        let mut sector = *buf;
+        self.write_sectors(lba, buf)
+    }
+
+    /// 15.5 row12: до [`MAX_SECTORS`] секторов одной командой, как чтение;
+    /// раньше запись шла посекторно через значение по умолчанию трейта.
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        if buf.len() % SECTOR_SIZE != 0 {
+            return Err(FatError::Io);
+        }
+        let mut owned = alloc::vec::Vec::from(buf);
         let mut guard = NVME.lock();
         let st = guard.as_mut().ok_or(FatError::Io)?;
-        io_cmd(st, OP_WRITE, lba, &mut sector)
+        for (i, chunk) in owned.chunks_mut(MAX_SECTORS * SECTOR_SIZE).enumerate() {
+            io_cmd(st, OP_WRITE, lba + (i * MAX_SECTORS) as u64, chunk)?;
+        }
+        Ok(())
     }
 
     fn timestamp(&self) -> FatTimestamp {

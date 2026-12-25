@@ -17,7 +17,7 @@ use fat::{BlockDevice, DurableBlockDevice, FatError, FatTimestamp, Result, SECTO
 
 use crate::arch::pci;
 use crate::arch::port::Port;
-use crate::memory::frame;
+use crate::memory::{frame, paging};
 use crate::sync::Mutex;
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
@@ -78,8 +78,44 @@ struct Dma {
 static DMA: AtomicU64 = AtomicU64::new(0);
 static IO_BASE: AtomicU32 = AtomicU32::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "volume-inventory")]
 static CAPACITY_512: AtomicU64 = AtomicU64::new(0);
+/// 15.5 row12: MSI-X включён, ожидание завершения — сном до прерывания.
+static IRQ_ON: AtomicBool = AtomicBool::new(false);
+static IRQS: AtomicU64 = AtomicU64::new(0);
+static IRQ_WAITS: AtomicU64 = AtomicU64::new(0);
+static STAT_REQS: AtomicU64 = AtomicU64::new(0);
+static STAT_READ_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_WRITE_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_MAX_SECTORS: AtomicU64 = AtomicU64::new(0);
+static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
+static STAT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static QUEUE_SIZE: AtomicU32 = AtomicU32::new(0);
+/// Ожидания, где MSI-X так и не пришёл: после 3 — честный откат на опрос.
+static IRQ_MISSES: AtomicU64 = AtomicU64::new(0);
+static HOST_FEATURES_SEEN: AtomicU32 = AtomicU32::new(0);
+
+pub struct Stats { pub reqs: u64, pub read_sectors: u64, pub write_sectors: u64,
+    pub max_sectors: u64, pub flushes: u64, pub errors: u64, pub irq_waits: u64,
+    pub irqs: u64, pub sectors: u64, pub queue: u32, pub flush: bool,
+    pub irq_on: bool, pub host_features: u32 }
+pub fn stats() -> Stats { Stats {
+    reqs: STAT_REQS.load(Ordering::Relaxed),
+    read_sectors: STAT_READ_SECTORS.load(Ordering::Relaxed),
+    write_sectors: STAT_WRITE_SECTORS.load(Ordering::Relaxed),
+    max_sectors: STAT_MAX_SECTORS.load(Ordering::Relaxed),
+    flushes: STAT_FLUSHES.load(Ordering::Relaxed),
+    errors: STAT_ERRORS.load(Ordering::Relaxed),
+    irq_waits: IRQ_WAITS.load(Ordering::Relaxed), irqs: IRQS.load(Ordering::Relaxed),
+    sectors: CAPACITY_512.load(Ordering::Relaxed),
+    queue: QUEUE_SIZE.load(Ordering::Relaxed),
+    flush: FLUSH.load(Ordering::Relaxed), irq_on: IRQ_ON.load(Ordering::Relaxed),
+    host_features: HOST_FEATURES_SEEN.load(Ordering::Relaxed) } }
+
+/// 15.5 row12: обработчик MSI-X — счётчик и пробуждение ожидающего.
+pub fn on_irq() {
+    IRQS.fetch_add(1, Ordering::Relaxed);
+    crate::scheduler::wake_on(&IRQS as *const _ as u64);
+}
 /// Согласована ли возможность FLUSH.
 static FLUSH: AtomicBool = AtomicBool::new(false);
 /// Сериализует запросы к очереди (спящий: под ним можно ждать).
@@ -224,16 +260,49 @@ fn submit(kind: u32, lba: u64, buf: &mut [u8]) -> Result<()> {
     out16(QUEUE_NOTIFY, 0);
 
     let want = head.wrapping_add(1);
-    let mut done = false;
-    for _ in 0..WAIT_LIMIT {
-        // SAFETY: used-кольцо выделено под очередь; индекс пишет устройство.
-        if unsafe { core::ptr::read_volatile(d.used_idx()) } == want {
-            done = true;
-            break;
+    // SAFETY: used-кольцо выделено под очередь; индекс пишет устройство.
+    let done_now = || unsafe { core::ptr::read_volatile(d.used_idx()) } == want;
+    STAT_REQS.fetch_add(1, Ordering::Relaxed);
+    STAT_MAX_SECTORS.fetch_max((buf.len() / SECTOR_SIZE) as u64, Ordering::Relaxed);
+    match kind {
+        T_IN => { STAT_READ_SECTORS.fetch_add((buf.len() / SECTOR_SIZE) as u64, Ordering::Relaxed); }
+        T_OUT => { STAT_WRITE_SECTORS.fetch_add((buf.len() / SECTOR_SIZE) as u64, Ordering::Relaxed); }
+        T_FLUSH => { STAT_FLUSHES.fetch_add(1, Ordering::Relaxed); }
+        _ => {}
+    }
+    // 15.5 row12: при живом MSI-X и работающем планировщике спим до
+    // прерывания (срез дедлайна страхует от потерянного/непришедшего IRQ:
+    // used-индекс перепроверяется, irq_waits считает только реальные IRQ).
+    // Без MSI-X, при IF=0 (паника) или до планировщика — прежний опрос.
+    let can_sleep = IRQ_ON.load(Ordering::Acquire)
+        && crate::arch::cpu::interrupts_enabled()
+        && crate::scheduler::is_running();
+    let mut done = done_now();
+    if can_sleep && !done {
+        let irqs_before = IRQS.load(Ordering::Relaxed);
+        let deadline = crate::time::ticks()
+            .saturating_add(crate::time::ms_to_ticks(10_000).max(1));
+        while !done && crate::time::ticks() < deadline {
+            let slice = crate::time::ticks().saturating_add(10).min(deadline);
+            if !crate::scheduler::wait_on_timeout(&IRQS as *const _ as u64, slice, || !done_now()) {
+                crate::scheduler::yield_now();
+            }
+            done = done_now();
         }
-        core::hint::spin_loop();
+        if done && IRQS.load(Ordering::Relaxed) > irqs_before {
+            IRQ_WAITS.fetch_add(1, Ordering::Relaxed);
+        } else if done && IRQ_MISSES.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+            IRQ_ON.store(false, Ordering::Release);
+            crate::log_warn!("virtio-blk: MSI-X never delivered, falling back to polling");
+        }
+    } else if !done {
+        for _ in 0..WAIT_LIMIT {
+            if done_now() { done = true; break; }
+            core::hint::spin_loop();
+        }
     }
     if !done {
+        STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
         crate::log_warn!("virtio-blk: request timeout (kind {})", kind);
         return Err(FatError::Io);
     }
@@ -242,6 +311,7 @@ fn submit(kind: u32, lba: u64, buf: &mut [u8]) -> Result<()> {
     // SAFETY: статус записан устройством в кадр заголовка.
     let status = unsafe { core::ptr::read_volatile((hhdm(d.hdr_phys) + 16) as *const u8) };
     if status != 0 {
+        STAT_ERRORS.fetch_add(1, Ordering::Relaxed);
         crate::log_warn!("virtio-blk: request failed (kind {}, status {})", kind, status);
         return Err(FatError::Io);
     }
@@ -298,6 +368,7 @@ pub fn init() -> usize {
     }
     out8(STATUS, S_ACK | S_DRIVER);
     let host = in32(HOST_FEATURES);
+    HOST_FEATURES_SEEN.store(host, Ordering::Relaxed);
     let guest = host & F_FLUSH;
     FLUSH.store(guest & F_FLUSH != 0, Ordering::Relaxed);
     out32(GUEST_FEATURES, guest);
@@ -311,10 +382,32 @@ pub fn init() -> usize {
         crate::log_warn!("virtio-blk: no DMA memory");
         return 0;
     };
-    out32(QUEUE_PFN, (d.queue_phys / PAGE) as u32);
+    QUEUE_SIZE.store(u32::from(qsize), Ordering::Relaxed);
     let capacity = u64::from(in32(CONFIG_CAPACITY)) | (u64::from(in32(CONFIG_CAPACITY + 4)) << 32);
-    #[cfg(feature = "volume-inventory")]
     CAPACITY_512.store(capacity, Ordering::Relaxed);
+    // 15.5 row12: MSI-X запись 0 для очереди 0 (legacy transitional device).
+    // Векторы legacy MSI-X config (write-only BAR0+0 config, BAR0+2 queue
+    // выбранной очереди) пишем до QUEUE_PFN/DRIVER_OK. Не получилось —
+    // честный опрос, IRQ_ON остаётся false.
+    if let Some(entry) = pci::msix_table_entry(&dev) {
+        let base = entry & !0xFFF;
+        let flags = paging::flags::PRESENT | paging::flags::WRITABLE
+            | paging::flags::NO_CACHE | paging::flags::WRITE_THROUGH
+            | paging::flags::GLOBAL | paging::nx();
+        let mapped = paging::translate(hhdm(base)).is_some()
+            || paging::kernel_map(hhdm(base), base, flags).is_ok();
+        if mapped {
+            out16(0, 0);
+            out16(2, 0);
+            if crate::interrupts::msi::VIRTIO_BLK.enable_msix(dev, entry) {
+                IRQ_ON.store(true, Ordering::Release);
+                // SAFETY: запись таблицы отображена выше; читаем для диагностики.
+                let ctrl = unsafe { core::ptr::read_volatile((hhdm(entry) + 12) as *const u32) };
+                crate::log_ok!("virtio-blk: msix table {:#x} entry-ctrl {:#x}", entry, ctrl);
+            }
+        }
+    }
+    out32(QUEUE_PFN, (d.queue_phys / PAGE) as u32);
     out8(STATUS, S_ACK | S_DRIVER | S_DRIVER_OK);
     READY.store(true, Ordering::Release);
     crate::log_ok!(
@@ -324,6 +417,10 @@ pub fn init() -> usize {
         capacity / 2048,
         if guest & F_FLUSH != 0 { ", flush" } else { "" }
     );
+    if IRQ_ON.load(Ordering::Relaxed) {
+        crate::log_ok!("msi-x: virtio-blk -> vector {:#x} on APIC {}",
+            crate::interrupts::VECTOR_VIRTIO_BLK, crate::interrupts::apic::id());
+    }
     1
 }
 
@@ -340,6 +437,8 @@ pub fn flush() -> bool {
 /// Cached virtio-blk capacity in protocol-defined 512-byte units.
 #[cfg(feature = "volume-inventory")]
 pub fn reported_lbas() -> u64 { CAPACITY_512.load(Ordering::Relaxed) }
+/// Ёмкость в секторах по 512 Б (для storage test: ошибка за концом диска).
+pub fn capacity_sectors() -> u64 { CAPACITY_512.load(Ordering::Relaxed) }
 
 /// Дескриптор диска.
 pub fn disk() -> Option<VirtioDisk> {
@@ -393,9 +492,25 @@ impl BlockDevice for VirtioDisk {
     }
 
     fn write_sector(&mut self, lba: u64, buf: &[u8; SECTOR_SIZE]) -> Result<()> {
-        let mut sector = *buf;
-        let _io = IO.lock();
-        submit(T_OUT, lba, &mut sector)
+        self.write_sectors(lba, buf)
+    }
+
+    /// 15.5 row12: до `data_max` кадров (24 КиБ) одной цепочкой, как чтение;
+    /// раньше запись шла посекторно через значение по умолчанию трейта.
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<()> {
+        if buf.len() % SECTOR_SIZE != 0 {
+            return Err(FatError::Io);
+        }
+        let d = dma();
+        let max = d.data_max as usize * PAGE as usize;
+        let per_request = max / SECTOR_SIZE;
+        // submit копирует данные в DMA-кадры, но сигнатура требует &mut.
+        let mut owned = alloc::vec::Vec::from(buf);
+        for (i, chunk) in owned.chunks_mut(max).enumerate() {
+            let _io = IO.lock();
+            submit(T_OUT, lba + (i * per_request) as u64, chunk)?;
+        }
+        Ok(())
     }
 
     fn timestamp(&self) -> FatTimestamp {

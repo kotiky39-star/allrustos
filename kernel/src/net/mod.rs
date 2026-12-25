@@ -30,6 +30,19 @@ pub type Mac = [u8; 6];
 /// IPv4-адрес в сетевом порядке.
 pub type Ipv4 = [u8; 4];
 
+/// 15.5 row15: адрес любого семейства для сокетов UDP/TCP.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IpAddr {
+    V4(Ipv4),
+    V6([u8; 16]),
+}
+
+impl IpAddr {
+    pub fn is_v6(self) -> bool {
+        matches!(self, IpAddr::V6(_))
+    }
+}
+
 /// Текущие IPv4-настройки (их меняет DHCP).
 #[derive(Clone, Copy)]
 pub struct Config {
@@ -37,6 +50,8 @@ pub struct Config {
     pub netmask: Ipv4,
     pub gateway: Ipv4,
     pub dns: Ipv4,
+    /// Резервный DNS-сервер из DHCP (опция 6, второй адрес); 0 — нет.
+    pub dns2: Ipv4,
 }
 
 /// Настройки QEMU user-mode до DHCP (и запасной вариант без него).
@@ -45,6 +60,7 @@ pub const DEFAULT_CONFIG: Config = Config {
     netmask: [255, 255, 255, 0],
     gateway: [10, 0, 2, 2],
     dns: [10, 0, 2, 3],
+    dns2: [0; 4],
 };
 
 static CONFIG: SpinLock<Config> = SpinLock::new("net-config", DEFAULT_CONFIG);
@@ -241,25 +257,6 @@ pub fn backend_irq_line() -> Option<u8> {
 fn e1000_mac() -> Mac {
     e1000::mac().unwrap_or([0; 6])
 }
-fn no_link() -> bool {
-    true
-}
-fn no_stats() -> (u64, u64, u64) {
-    (0, 0, 0)
-}
-fn no_wait_key() -> u64 {
-    0
-}
-fn no_irq_count() -> u64 {
-    0
-}
-fn no_irq_enabled() -> bool {
-    false
-}
-fn no_on_irq() {}
-fn no_irq_line() -> Option<u8> {
-    None
-}
 
 static E1000_BACKEND: Backend = Backend {
     name: "e1000",
@@ -280,16 +277,14 @@ static VIRTIO_BACKEND: Backend = Backend {
     transmit: virtio_net::transmit,
     poll: virtio_net::poll,
     mac: virtio_net::mac,
-    // virtio-net без IRQ в текущем драйвере: netd опрашивает (10 мс),
-    // линк/статистика драйвером не экспортируются — честные заглушки
-    // vtable, а не выдуманные числа.
-    link_up: no_link,
-    stats: no_stats,
-    wait_key: no_wait_key,
-    irq_count: no_irq_count,
-    irq_enabled: no_irq_enabled,
-    on_irq: no_on_irq,
-    irq_line: no_irq_line,
+    // 15.5 row15: legacy INTx, счётчики и статус линка — настоящие.
+    link_up: virtio_net::link_up,
+    stats: virtio_net::stats,
+    wait_key: virtio_net::wait_key,
+    irq_count: virtio_net::irq_count,
+    irq_enabled: virtio_net::irq_enabled,
+    on_irq: virtio_net::on_irq,
+    irq_line: virtio_net::irq_line,
 };
 
 /// Инициализирует драйвер. `false` — сетевого устройства не найдено.
@@ -316,6 +311,10 @@ pub fn init() -> bool {
         }
     } else if virtio_net::init() {
         register_backend(&VIRTIO_BACKEND);
+        match virtio_net::enable_irq() {
+            Ok(line) => crate::log_ok!("irq: virtio-net -> IOAPIC GSI {} (INTx)", line),
+            Err(e) => crate::log_warn!("irq: virtio-net: {} (netd will poll)", e),
+        }
     } else {
         return false;
     }
@@ -351,6 +350,45 @@ pub fn parse_ip(s: &str) -> Option<Ipv4> {
     (n == 4).then_some(out)
 }
 
+// ─── 15.5 row15: локальная передача (loopback) IPv4/IPv6 ─────────────────
+// Пакет самому себе не уходит в провод (ARP/NDP на свой адрес не ответит):
+// кладётся в очередь, которую разбирает netd в `poll`. Очередь, а не прямая
+// доставка, потому что отправитель может держать замок таблицы TCP, а
+// доставка того же пакета берёт его снова. Постановка в очередь будит netd
+// по ключу IRQ бэкенда: в простое netd спит до прерывания, и без пробуждения
+// loopback ждал бы чужого кадра.
+enum Loopback {
+    V4 { src: Ipv4, proto: u8, payload: Vec<u8> },
+    V6 { src: [u8; 16], dst: [u8; 16], next: u8, payload: Vec<u8> },
+}
+
+static LOOPBACK: SpinLock<alloc::collections::VecDeque<Loopback>> =
+    SpinLock::new("net-loopback", alloc::collections::VecDeque::new());
+
+/// Наш ли это IPv4-адрес (свой или 127.0.0.0/8).
+pub fn is_local_v4(dst: Ipv4) -> bool {
+    dst == ip() || dst[0] == 127
+}
+
+/// Разбудить netd вне прерывания устройства (loopback, смена бэкенда).
+pub fn wake_netd() {
+    if let Some(b) = backend().filter(|b| (b.irq_enabled)()) {
+        crate::scheduler::wake_on((b.wait_key)());
+    }
+}
+
+/// Поставить пакет самому себе в очередь loopback.
+pub fn enqueue_loopback_v4(src: Ipv4, proto: u8, payload: &[u8]) {
+    LOOPBACK.lock().push_back(Loopback::V4 { src, proto, payload: payload.to_vec() });
+    wake_netd();
+}
+
+/// Поставить IPv6-пакет самому себе в очередь loopback.
+pub fn enqueue_loopback_v6(src: [u8; 16], dst: [u8; 16], next: u8, payload: &[u8]) {
+    LOOPBACK.lock().push_back(Loopback::V6 { src, dst, next, payload: payload.to_vec() });
+    wake_netd();
+}
+
 /// Собирает Ethernet-кадр и отдаёт драйверу.
 pub fn send_ethernet(dst: Mac, ethertype: u16, payload: &[u8]) -> bool {
     let mut frame = Vec::with_capacity(14 + payload.len());
@@ -361,11 +399,35 @@ pub fn send_ethernet(dst: Mac, ethertype: u16, payload: &[u8]) -> bool {
     backend().is_some_and(|b| (b.transmit)(&frame))
 }
 
-/// Обрабатывает все принятые кадры.
+/// Обрабатывает все принятые кадры и очередь loopback. Доставка loopback
+/// может породить ответы (TCP ACK/SYN-ACK) — крутимся, пока есть прогресс,
+/// но с пределом, чтобы один poll не монополизировал netd.
 pub fn poll() {
-    if let Some(b) = backend() {
-        for frame in (b.poll)() {
-            handle_frame(&frame);
+    for _ in 0..1024 {
+        let mut progress = false;
+        if let Some(b) = backend() {
+            for frame in (b.poll)() {
+                handle_frame(&frame);
+                progress = true;
+            }
+        }
+        let packet = LOOPBACK.lock().pop_front();
+        if let Some(packet) = packet {
+            progress = true;
+            match packet {
+                Loopback::V4 { src, proto, payload } => match proto {
+                    abi::net::PROTO_ICMP => icmp::handle(src, mac(), &payload),
+                    abi::net::PROTO_UDP => udp::handle(src, &payload),
+                    abi::net::PROTO_TCP => tcp::handle(IpAddr::V4(src), IpAddr::V4(src), &payload),
+                    _ => {}
+                },
+                Loopback::V6 { src, dst, next, payload } => {
+                    ipv6::handle_payload(src, dst, next, &payload, mac());
+                }
+            }
+        }
+        if !progress {
+            break;
         }
     }
 }
@@ -393,6 +455,11 @@ fn handle_frame(frame: &[u8]) {
 
 /// Отправляет IPv4-пакет (разрешает MAC получателя через ARP).
 pub fn send_ipv4(dst: Ipv4, proto: u8, payload: &[u8]) -> bool {
+    if is_local_v4(dst) {
+        // Источник — тот же локальный адрес: ответ уйдёт на него же.
+        enqueue_loopback_v4(dst, proto, payload);
+        return true;
+    }
     let Some(mac) = arp::resolve(dst) else { return false };
     let mut pkt = ipv4::build(dst, proto, payload);
     if pkt.is_empty() {
@@ -449,10 +516,13 @@ pub extern "C" fn netd(_arg: u64) {
         Ok(msg) => crate::log_ok!("{}", msg),
         Err(e) => crate::log_warn!("{}", e),
     }
+    // 15.5 row15: SLAAC/DHCPv6 — RS; RA придёт прерыванием, повторы в tick.
+    ipv6::start();
     loop {
         poll();
         dhcp::tick();
         tcp::tick();
+        ipv6::tick();
         if let Some(b) = backend().filter(|b| (b.irq_enabled)()) {
             // WP7.4: спим до прерывания бэкенда; условие проверяется под
             // замком планировщика, обработчик будит под тем же замком
@@ -461,7 +531,12 @@ pub extern "C" fn netd(_arg: u64) {
             // WP9.6.2: условие включает живость бэкенда — если stop снял
             // его между проверкой выше и сном, netd не заснёт до IRQ,
             // которого уже не будет (маска в e1000::stop).
-            crate::scheduler::wait_on((b.wait_key)(), || {
+            // Строка 14: дедлайн 500 мс — dhcp::tick (продление аренды по
+            // T1) и tcp::tick (ретрансмиссии) обязаны бежать и в простое,
+            // а не только по входящим кадрам; без него короткая аренда в
+            // тишине истекала вместо продления.
+            let deadline = crate::time::ticks() + crate::time::ms_to_ticks(500);
+            crate::scheduler::wait_on_timeout((b.wait_key)(), deadline, || {
                 (b.irq_count)() == seen && backend().is_some() && (b.irq_enabled)()
             });
         } else {

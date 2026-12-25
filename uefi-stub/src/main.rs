@@ -35,6 +35,10 @@ use efi::*;
 const KERNEL_PATH: &str = "\\kernel.elf";
 /// WP13.1: маркер live-образа на загрузочном томе (содержимое не важно).
 const LIVE_MARKER_PATH: &str = "\\QAH-LIVE";
+/// 15.5 строки 19-22: маркер запрошенного видеорежима; содержимое —
+/// `1280x720` (см. abi::boot::parse_fb_mode_bytes). LoadOptions
+/// `qah.fb=1280x720` имеет приоритет над маркером.
+const FB_MARKER_PATH: &str = "\\QAH-FB";
 /// Предпочтительный видеорежим.
 const PREFERRED_WIDTH: u32 = 1024;
 const PREFERRED_HEIGHT: u32 = 768;
@@ -90,49 +94,29 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         ((*bs).set_watchdog_timer)(0, 0, 0, null_mut());
     }
 
-    // Видеорежим выбираем до печати: SetMode очищает экран.
-    let framebuffer = setup_graphics(bs)?;
 
-    con::clear();
-    con::set_color(EFI_LIGHTCYAN);
-    println!("QAH UEFI loader v{}", env!("CARGO_PKG_VERSION"));
-    con::set_color(EFI_LIGHTGRAY);
-    print_firmware_info(st);
-
-    // SAFETY: проверяем, что прошивка не включила 5-уровневую трансляцию:
-    // таблицы ниже строятся для 4 уровней.
-    let cr4: u64 = unsafe {
-        let value: u64;
-        core::arch::asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
-        value
-    };
-    if cr4 & (1 << 12) != 0 {
-        return Err(fail("5-level paging (CR4.LA57) is active; only 4-level is supported", EFI_UNSUPPORTED));
-    }
-
-    // Образ загрузчика и устройство, с которого он загружен.
+    // Образ загрузчика и устройство, с которого он загружен: нужны до
+    // выбора видеорежима (LoadOptions и маркеры на загрузочном томе).
     let loaded_image: *mut EfiLoadedImageProtocol =
         open_protocol(bs, image, image, &EFI_LOADED_IMAGE_PROTOCOL_GUID, "OpenProtocol(LoadedImage)")?;
     // SAFETY: протокол только что получен от прошивки.
     let (image_base, image_size, device) = unsafe {
         ((*loaded_image).image_base as u64, (*loaded_image).image_size, (*loaded_image).device_handle)
     };
-    println!("  loader image   : {:#x}, {} KiB", image_base, image_size / 1024);
-    print_block_device(bs, image, device);
 
     // WP13.1 Live/RAM: токен LoadOptions `qah.live=1` (запись загрузки
     // прошивки) или файл-маркер `\QAH-LIVE` на загрузочном томе (live-
     // образ). Ядро в этом режиме не пишет ни на одно блочное устройство.
     // SAFETY: протокол LoadedImage получен выше; LoadOptions принадлежат
     // прошивке и живут до ExitBootServices, размер — в байтах.
-    let load_options_live = unsafe {
+    let (load_options_live, load_options_fb) = unsafe {
         let (ptr, size) = ((*loaded_image).load_options, (*loaded_image).load_options_size as usize);
         if ptr.is_null() || size < 2 {
-            false
+            (false, None)
         } else {
             // SAFETY: прошивка гарантирует size байт UTF-16 по ptr.
             let units = core::slice::from_raw_parts(ptr as *const u16, size / 2);
-            abi::boot::live_ram_requested(units)
+            (abi::boot::live_ram_requested(units), abi::boot::fb_mode_requested(units))
         }
     };
     let marker_live = match read_file(bs, image, device, LIVE_MARKER_PATH) {
@@ -145,7 +129,46 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         }
         Err(_) => false,
     };
+    let marker_fb = match read_file(bs, image, device, FB_MARKER_PATH) {
+        Ok((ptr, size)) => {
+            // SAFETY: буфер маркера выделен AllocatePool внутри read_file,
+            // size байт принадлежат ему до free_pool ниже.
+            let mode = abi::boot::parse_fb_mode_bytes(unsafe {
+                core::slice::from_raw_parts(ptr, size)
+            });
+            // SAFETY: тот же буфер, освобождаем один раз.
+            unsafe {
+                ((*bs).free_pool)(ptr as *mut c_void);
+            }
+            mode
+        }
+        Err(_) => None,
+    };
     let live_ram = load_options_live || marker_live;
+    let requested_fb = load_options_fb.or(marker_fb);
+
+    // Видеорежим выбираем до печати: SetMode очищает экран.
+    let framebuffer = setup_graphics(bs, requested_fb)?;
+
+    con::clear();
+    con::set_color(EFI_LIGHTCYAN);
+    println!("QAH UEFI loader v{}", env!("CARGO_PKG_VERSION"));
+    con::set_color(EFI_LIGHTGRAY);
+    print_firmware_info(st);
+    println!("  loader image   : {:#x}, {} KiB", image_base, image_size / 1024);
+    print_block_device(bs, image, device);
+
+    // SAFETY: проверяем, что прошивка не включила 5-уровневую трансляцию:
+    // таблицы ниже строятся для 4 уровней.
+    let cr4: u64 = unsafe {
+        let value: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+        value
+    };
+    if cr4 & (1 << 12) != 0 {
+        return Err(fail("5-level paging (CR4.LA57) is active; only 4-level is supported", EFI_UNSUPPORTED));
+    }
+
     if live_ram {
         println!(
             "  live/ram       : ON ({}) — kernel will not write to any disk",
@@ -162,6 +185,18 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         framebuffer.base,
         framebuffer.size / 1024
     );
+    if let Some((req_w, req_h)) = requested_fb {
+        println!(
+            "  fb requested   : {}x{} ({})",
+            req_w,
+            req_h,
+            if (framebuffer.width, framebuffer.height) == (req_w, req_h) {
+                "honored"
+            } else {
+                "not offered by firmware, fell back"
+            }
+        );
+    }
 
     // Чтение и загрузка ядра.
     #[cfg(feature = "wp163-boot-origin")]
@@ -526,7 +561,10 @@ fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, Bo
 }
 
 /// Выбирает видеорежим GOP и возвращает параметры фреймбуфера.
-fn setup_graphics(bs: *mut EfiBootServices) -> Result<FramebufferInfo, BootError> {
+fn setup_graphics(
+    bs: *mut EfiBootServices,
+    requested: Option<(u32, u32)>,
+) -> Result<FramebufferInfo, BootError> {
     let mut interface: *mut c_void = null_mut();
     check(
         // SAFETY: boot services активны.
@@ -554,12 +592,24 @@ fn setup_graphics(bs: *mut EfiBootServices) -> Result<FramebufferInfo, BootError
                 continue;
             }
             let (w, h) = (details.horizontal_resolution, details.vertical_resolution);
-            if w == PREFERRED_WIDTH && h == PREFERRED_HEIGHT {
+            // Запрошенный режим (qah.fb / маркер) важнее предпочтительного;
+            // без запроса поведение прежнее — 1024x768, если прошивка даёт.
+            // Запрошен, но не предложен: 1024x768 остаётся запасным.
+            let (want_w, want_h) = requested.unwrap_or((PREFERRED_WIDTH, PREFERRED_HEIGHT));
+            if w == want_w && h == want_h {
                 chosen = Some(number);
                 break;
             }
+            if requested.is_some() && w == PREFERRED_WIDTH && h == PREFERRED_HEIGHT {
+                fallback = Some((number, u64::from(w) * u64::from(h)));
+                continue;
+            }
             let pixels = u64::from(w) * u64::from(h);
-            if w <= 1280 && h <= 1024 && fallback.is_none_or(|(_, best)| pixels > best) {
+            // При запросе запасной 1024x768 выше не перекрываем большим режимом.
+            if w <= 1280 && h <= 1024
+                && (requested.is_none() || fallback.is_none())
+                && fallback.is_none_or(|(_, best)| pixels > best)
+            {
                 fallback = Some((number, pixels));
             }
         }

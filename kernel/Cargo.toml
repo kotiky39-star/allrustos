@@ -16,7 +16,8 @@ bench = false
 default = ["wp94-module-heap"]
 wp94-module-heap = []
 wp94-heap-witness = ["wp94-module-heap"]
-# Qualification only, normal builds retain 32-slot admission.
+# 15.5 row17: 256 slots are the normal profile now; kept as a no-op so
+# existing qualification commands (KERNEL_FEATURES=wp86-scale) still work.
 wp86-scale = []
 volume-inventory = []
 # WP16.3 (PARTIAL, без WP16.2 пакета и установщика): только наблюдение.
@@ -33,7 +34,8 @@ wp87-rollback = ["wp87-witness"]
 # Отдельные образы отрицательного контроля; обычная матрица их не использует.
 wp87-edge-wide = ["wp87-witness"]
 wp87-edge-late = ["wp87-witness"]
-# Qualification only: the production kernel renderer remains the fallback.
+# 15.5 row 8: enabled by the Makefile in the standard profile; the
+# production kernel renderer remains authoritative, ring-3 is a mirror.
 wp116-boot-elf-pair = []
 wp116-statusd-restart = ["wp116-boot-elf-pair", "dep:qah-status-v1"]
 

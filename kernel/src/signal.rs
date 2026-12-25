@@ -10,9 +10,11 @@
 //!   (ядро восстанавливает сохранённый кадр).
 //!
 //! `SIGKILL`/`SIGSTOP` не перехватываются и не блокируются; `SIGCHLD`/`SIGCONT`
-//! по умолчанию игнорируются, `SIGSTOP` и `SIGTSTP` (по умолчанию) останавливают
-//! задачу (WP11.3.1, см. `scheduler::request_signal`), остальные завершают
-//! процесс с кодом 128+sig.
+//! по умолчанию игнорируются, `SIGSTOP` и `SIGTSTP`/`SIGTTIN`/`SIGTTOU`
+//! (по умолчанию) останавливают задачу (WP11.3.1, 15.5 строка 6, см.
+//! `scheduler::request_signal`), остальные завершают процесс с кодом 128+sig.
+//! Флаги: `SA_RESTART`/`SA_NODEFER`/`SA_RESETHAND`/`SA_NOCLDSTOP`; прочие
+//! (`SA_SIGINFO`/`SA_NOCLDWAIT`/`SA_ONSTACK`) отклоняются `EINVAL`.
 
 use alloc::vec::Vec;
 
@@ -37,7 +39,7 @@ const MAX_NESTED: usize = 8;
 pub struct SigAction {
     pub handler: u64,
     pub mask: u64,
-    flags: u64,
+    pub flags: u64,
 }
 
 impl SigAction {
@@ -94,6 +96,34 @@ pub fn effective(pending: u64, blocked: u64, actions: &Actions) -> u64 {
     out
 }
 
+/// 15.5 строка 6: как текущая задача встретит сигнал `sig` — нужно tty-слою
+/// для SIGTTIN/SIGTTOU: заблокированный/игнорируемый даёт EIO (чтение) или
+/// пропуск (tcsetpgrp), обработчик — доставку, по умолчанию — остановку.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    Blocked,
+    Ignored,
+    Handler,
+    Default,
+}
+
+pub fn disposition(sig: u32) -> Disposition {
+    if sig == 0 || (sig as usize) >= NSIG {
+        return Disposition::Ignored;
+    }
+    scheduler::with_current(|t| {
+        if t.blocked & bit(sig) != 0 {
+            Disposition::Blocked
+        } else if ignored(sig, &t.actions[idx(sig)]) {
+            Disposition::Ignored
+        } else if t.actions[idx(sig)].handler > SIG_IGN {
+            Disposition::Handler
+        } else {
+            Disposition::Default
+        }
+    })
+}
+
 /// Установлен ли у текущей задачи настоящий обработчик.
 pub fn has_handler(sig: u32) -> bool {
     if sig == 0 || (sig as usize) >= NSIG {
@@ -112,7 +142,7 @@ pub fn raise_current(sig: u32) {
 
 /// Устанавливает обработчик. `SIGKILL`/`SIGSTOP` перехватить нельзя.
 pub fn set_action(sig: u32, handler: u64, mask: u64, flags: u64) -> Result<(), i64> {
-    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL || sig == SIGSTOP || flags & !(SA_NODEFER | SA_RESTART) != 0 {
+    if sig == 0 || (sig as usize) >= NSIG || sig == SIGKILL || sig == SIGSTOP || flags & !SA_KNOWN != 0 {
         return Err(errno::EINVAL);
     }
     scheduler::with_current(|t| t.actions[idx(sig)] = SigAction { handler, mask, flags });
@@ -219,7 +249,7 @@ pub fn deliver(frame: &mut TrapFrame) {
                 // перехватывает request_signal на стороне отправителя и в
                 // pending не попадает; сюда доходит SIGTSTP, который был
                 // заблокирован или имел обработчик в момент отправки.
-                if matches!(sig, SIGSTOP | SIGTSTP) {
+                if matches!(sig, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU) {
                     t.pending &= !bit(sig);
                     return Decision::Stop(sig);
                 }
@@ -230,6 +260,11 @@ pub fn deliver(frame: &mut TrapFrame) {
                 return Decision::None;
             }
             t.pending &= !bit(sig);
+            // 15.5 строка 6: SA_RESETHAND — обработчик сбрасывается в
+            // SIG_DFL до его запуска; повторный сигнал пойдёт по умолчанию.
+            if action.flags & SA_RESETHAND != 0 {
+                t.actions[idx(sig)] = SigAction::DEFAULT;
+            }
             t.sig_frames.push(SigCtx {
                 frame: *frame,
                 blocked: t.blocked,

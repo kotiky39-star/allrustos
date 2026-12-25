@@ -343,8 +343,10 @@ pub fn ioapic_unmask(irq: u8) {
     }
 }
 
-/// WP8.4: меняет адресата RTE, сохраняя вектор/полярность/маску. false — нет IOAPIC.
-fn ioapic_set_dest(irq: u8, dest: u32) -> bool {
+/// WP8.4: меняет адресата RTE, сохраняя вектор/полярность/маску, с
+/// проверкой чтением обратно. false — нет IOAPIC/маршрута или dest вне
+/// 8-битного поля RTE. 15.5 строка 16: доступен команде `irq set`.
+pub fn ioapic_set_dest(irq: u8, dest: u32) -> bool {
     let Some(info) = crate::acpi::info() else { return false };
     let Some(rte_i) = ioapic_rte_index(irq) else { return false };
     if irq_dest(irq).is_none() || dest >= 255 {
@@ -436,6 +438,16 @@ const ICR_LEVEL_ASSERT: u32 = 1 << 14;
 const ICR_DELIVERY_STATUS: u32 = 1 << 12;
 const ICR_DELIVERY_INIT: u32 = 0b101 << 8;
 const ICR_DELIVERY_STARTUP: u32 = 0b110 << 8;
+/// 15.5 строка 17: честное имя режима для диагностики масштаба
+/// (`cpuinfo`): предел слотов не равен пределу адресации.
+pub fn mode_name() -> &'static str {
+    match mode() {
+        Some(Mode::XApic) => "xapic",
+        Some(Mode::X2Apic) => "x2apic",
+        None => "none",
+    }
+}
+
 /// Destination preflight for topology planning; never encodes a broadcast.
 pub(crate) fn accepts_destination(id: u32) -> bool {
     match mode() {
@@ -501,6 +513,22 @@ pub fn start_timer_ap() -> bool {
     apic.write32(REG_LVT_TIMER, TIMER_PERIODIC | u32::from(super::VECTOR_TIMER_AP));
     apic.write32(REG_TIMER_INITIAL, per);
     true
+}
+
+/// 15.5 строка 17 (WP8.7, штатный профиль): остановить периодический
+/// таймер ЭТОГО AP на время простоя. AP-тик нужен только для кванта
+/// работающей задачи (`scheduler::on_ap_tick` у idle лишь считал
+/// статистику), спящих по времени будит BSP. Маски одного LVT мало:
+/// счётчик продолжил бы идти и дал отложенный IRQ при размаскировании,
+/// поэтому initial=0 останавливает сам счётчик. Повторный запуск —
+/// `start_timer_ap` (полный период с момента пробуждения; счётчик
+/// кванта в планировщике не сбрасывается). Только AP и только
+/// не-exact сборка: в wp87-exact таймером владеет precise.
+pub fn stop_timer_ap() {
+    if let Some(apic) = lapic() {
+        apic.write32(REG_LVT_TIMER, LVT_MASKED);
+        apic.write32(REG_TIMER_INITIAL, 0);
+    }
 }
 
 /// WP1.1f-a: включает LAPIC ЭТОГО процессора. Вызывается на AP.

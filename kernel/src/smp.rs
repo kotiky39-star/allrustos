@@ -15,6 +15,15 @@ static BOOT_STATE: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(EMPTY) }; CP
 static AP_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Self-test state and scheduler eligibility are indexed by logical slot.
 static AP_TR: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(0) }; CPU_SLOTS];
+/// 15.5 строка 18: AP подтвердил биты защиты (CR0.WP, CR4.SMEP/SMAP)
+/// чтением регистров после init_features, а не по факту вызова.
+static AP_PROTECT_OK: [AtomicBool; CPU_SLOTS] = [const { AtomicBool::new(false) }; CPU_SLOTS];
+
+/// Сколько CPU (BSP + AP) подтвердили биты защиты чтением CR0/CR4.
+pub fn protect_verified_cpus() -> u32 {
+    let bsp = u32::from(cpu::protect_bits_ok());
+    bsp + AP_PROTECT_OK.iter().filter(|f| f.load(Ordering::Acquire)).count() as u32
+}
 static AP_IDTLIM: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(0) }; CPU_SLOTS];
 
 pub fn online_cpus() -> u32 { 1 + AP_COUNT.load(Ordering::Acquire) }
@@ -87,6 +96,9 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
     // Без CR0.WP ядро на AP пишет в R/O-страницы — W^X не соблюдается.
     cpu::init_features();
     cpu::enable_global_pages();
+    // 15.5 строка 18: проверяем биты защиты на самом AP (WP10.1 раньше
+    // самотестировался только на BSP).
+    AP_PROTECT_OK[slot].store(cpu::protect_bits_ok(), Ordering::Release);
     // ПРЕДОХРАНИТЕЛЬ: проверяем GS/self_ptr ДО разрешения прерываний.
     // Если percpu::current() не наш слот, первый же IPI разыменует мусор
     // в trap_dispatch — тогда остаёмся в cli;hlt и сообщаем BSP.
@@ -121,7 +133,18 @@ extern "C" fn ap_entry(pc: &'static percpu::PerCpu, online: &'static AtomicU32) 
     #[cfg(feature="wp87-exact")]
     crate::time::precise::ap_fence();
     loop {
+        // 15.5 строка 17: в штатном (не-exact) профиле периодический
+        // AP-таймер работает только пока AP исполняет задачу (квант);
+        // перед простоем останавливаем его, чтобы idle AP не получал
+        // 100 IRQ/с впустую. Пробуждение не теряется: работу на AP
+        // всегда сопровождает reschedule-IPI или внешний IRQ, а
+        // спящих по времени будит BSP-тик. Допуск (ARMED выше) таймер
+        // не трогает — там он часть доказательства старта AP.
+        #[cfg(not(feature="wp87-exact"))]
+        apic::start_timer_ap();
         crate::scheduler::schedule();
+        #[cfg(not(feature="wp87-exact"))]
+        apic::stop_timer_ap();
         cpu::enable_and_hlt();
     }
 }
@@ -436,6 +459,10 @@ pub fn on_stop_ipi(frame: &TrapFrame) {
     let me = percpu::current().cpu_id as usize;
     // Отдельный терминальный запрос не участвует в протоколе livepatch.
     if CRASH.contains(me as u32) {
+        record_crash_frame(
+            me, frame, CRASH_VIA_IPI,
+            Some(percpu::current().current_pid.load(Ordering::Relaxed)),
+        );
         apic::eoi();
         match CRASH.cooperative(me as u32) {
             abi::terminal_stop::Cooperative::ParkForSample => loop { core::hint::spin_loop(); },
@@ -527,6 +554,78 @@ pub fn stop_machine<R>(probe: Option<fn() -> u64>, f: impl FnOnce() -> R) -> Res
 static CRASH_OWNER: AtomicBool = AtomicBool::new(false);
 static CRASH: abi::terminal_stop::TerminalStop = abi::terminal_stop::TerminalStop::new();
 static SAMPLE_ARMED: AtomicBool = AtomicBool::new(false);
+
+// 15.5 строка 11: кадр каждого CPU, остановленного при аварии, для секции
+// диагностики дампа. Пишется только атомиками ДО терминального перехода
+// (cooperative/acknowledge_nmi): инициатор, увидев подтверждение, уже
+// может читать кадр — гонки «подтвердил, но ещё не записал» нет.
+// Кооперативный STOP-IPI записывает реальный прерванный контекст и PID
+// (GS валиден); NMI записывает кадр только если кооперативного не было
+// (проба IF=0 крутится в spin-цикле — её RIP не должен затирать реальный
+// стек), PID при этом остаётся неизвестным: GS в NMI не читаем.
+pub(crate) const CRASH_VIA_IPI: u32 = 1;
+pub(crate) const CRASH_VIA_NMI: u32 = 2;
+static CRASH_FRAME_METHOD: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(0) }; CPU_SLOTS];
+static CRASH_FRAME_PID: [AtomicU32; CPU_SLOTS] = [const { AtomicU32::new(u32::MAX) }; CPU_SLOTS];
+static CRASH_FRAME_RIP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+static CRASH_FRAME_RSP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+static CRASH_FRAME_RBP: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+static CRASH_FRAME_RFLAGS: [AtomicU64; CPU_SLOTS] = [const { AtomicU64::new(0) }; CPU_SLOTS];
+
+/// Кадр остановленного при аварии CPU (секция диагностики дампа).
+#[derive(Clone, Copy)]
+pub(crate) struct CrashFrame {
+    pub slot: u32,
+    pub pid: u32,
+    pub method: u32,
+    pub rip: u64,
+    pub rsp: u64,
+    pub rbp: u64,
+    pub rflags: u64,
+}
+
+fn record_crash_frame(slot: usize, frame: &TrapFrame, method: u32, pid: Option<u32>) {
+    if slot >= CPU_SLOTS {
+        return;
+    }
+    // NMI не затирает кооперативно записанный реальный контекст.
+    if method == CRASH_VIA_NMI && CRASH_FRAME_METHOD[slot].load(Ordering::Acquire) != 0 {
+        return;
+    }
+    CRASH_FRAME_RIP[slot].store(frame.rip, Ordering::Relaxed);
+    CRASH_FRAME_RSP[slot].store(frame.rsp, Ordering::Relaxed);
+    CRASH_FRAME_RBP[slot].store(frame.rbp, Ordering::Relaxed);
+    CRASH_FRAME_RFLAGS[slot].store(frame.rflags, Ordering::Relaxed);
+    if let Some(pid) = pid {
+        CRASH_FRAME_PID[slot].store(pid, Ordering::Relaxed);
+    }
+    // Метод публикуется последним: читатель по нему судит о готовности.
+    CRASH_FRAME_METHOD[slot].store(method, Ordering::Release);
+}
+
+/// Кадры чужих CPU после терминальной остановки, по возрастанию слота.
+/// Вызывать только когда все цели подтвердили остановку (CrashStop):
+/// раньше кадр мог быть ещё не записан.
+pub(crate) fn crash_frames(out: &mut [CrashFrame]) -> usize {
+    let mut n = 0;
+    for slot in 0..CPU_SLOTS {
+        let method = CRASH_FRAME_METHOD[slot].load(Ordering::Acquire);
+        if method == 0 || n >= out.len() {
+            continue;
+        }
+        out[n] = CrashFrame {
+            slot: slot as u32,
+            pid: CRASH_FRAME_PID[slot].load(Ordering::Relaxed),
+            method,
+            rip: CRASH_FRAME_RIP[slot].load(Ordering::Relaxed),
+            rsp: CRASH_FRAME_RSP[slot].load(Ordering::Relaxed),
+            rbp: CRASH_FRAME_RBP[slot].load(Ordering::Relaxed),
+            rflags: CRASH_FRAME_RFLAGS[slot].load(Ordering::Relaxed),
+        };
+        n += 1;
+    }
+    n
+}
 pub(crate) static EXTERNAL_NMIS: AtomicU64 = AtomicU64::new(0);
 
 /// Команда только взводит пробу. Пока система не начала останавливаться,
@@ -538,7 +637,15 @@ pub(crate) fn arm_crash_sample() { SAMPLE_ARMED.store(true, Ordering::Release); 
 /// для которого владелец уже начал однократный терминальный fallback.
 pub(crate) fn on_crash_nmi(frame: &TrapFrame) {
     if CRASH.has_targets() && apic::nmi_hardware_id().and_then(slot_for_hw)
-        .is_some_and(|slot| CRASH.acknowledge_nmi(slot, frame.rflags & (1 << 9) == 0))
+        .is_some_and(|slot| {
+            // Кадр — до подтверждения: инициатор после ack вправе читать.
+            // Только цель остановки: внешний NMI инициатору или чужому
+            // слоту кадр не записывает (тот CPU продолжит работу).
+            if CRASH.contains(slot) {
+                record_crash_frame(slot as usize, frame, CRASH_VIA_NMI, None);
+            }
+            CRASH.acknowledge_nmi(slot, frame.rflags & (1 << 9) == 0)
+        })
     {
         cpu::halt_forever();
     }

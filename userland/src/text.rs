@@ -149,6 +149,42 @@ pub fn parse_optional_decimal_u64(arg: Option<&str>) -> Result<u64, DecimalError
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate alloc;
+    use alloc::{vec, vec::Vec};
+
+    #[test]
+    fn cyrillic_and_invalid_bytes_geometry() {
+        // 15.5 строка 5: кириллица — одна ячейка на букву (2 байта),
+        // невалидный байт — одна ячейка замены, байты файла не трогаем.
+        let doc = "Привет".as_bytes();
+        assert_eq!(cells(doc), 6);
+        assert_eq!(advance(doc, 3), 6);
+        assert_eq!(previous(doc, doc.len()), doc.len() - 2);
+        assert_eq!(floor(doc, 3), 2, "inside a scalar snaps to its start");
+        let bad: &[u8] = b"a\xff\xd0\x28b\xe2\x82";
+        let got: Vec<Option<char>> = scalars(bad).map(|(_, c)| c).collect();
+        assert_eq!(got, vec![Some('a'), None, None, Some('('), Some('b'), None, None]);
+        assert_eq!(cells(bad), 7);
+        // Runs: invalid bytes become U+FFFD for drawing only, valid
+        // cyrillic runs pass through as the original bytes.
+        let mut drawn: Vec<(Vec<u8>, usize)> = Vec::new();
+        let mixed: &[u8] = b"\xd0\x9f\xff\xd1\x80";
+        runs(mixed, 0, mixed.len(), (0, 0), |bytes, count, _| {
+            drawn.push((bytes.to_vec(), count));
+        });
+        assert_eq!(
+            drawn,
+            vec![
+                ("П".as_bytes().to_vec(), 1),
+                ("\u{fffd}".as_bytes().to_vec(), 1),
+                ("р".as_bytes().to_vec(), 1),
+            ]
+        );
+        // Visual rows wrap by cells, not bytes: 4 cyrillic letters at
+        // width 3 = rows of 3 + 1 letters (6 + 2 bytes).
+        let rows: Vec<(usize, usize)> = visual_rows("абвг".as_bytes(), 3).collect();
+        assert_eq!(rows, vec![(0, 6), (6, 8)]);
+    }
     #[test]
     fn decimal_boundaries_and_bad_input() {
         assert_eq!(parse_optional_decimal_u64(None), Err(DecimalError::Missing));

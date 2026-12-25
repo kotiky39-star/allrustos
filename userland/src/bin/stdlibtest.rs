@@ -99,6 +99,33 @@ fn main(args: Args) -> i32 {
             .is_ok_and(|(pid, st)| pid > 0 && st.code() == Some(3)),
     );
 
+    // process: неблокирующее пожинание — живой потомок не пожинается,
+    // завершившийся пожинается с кодом, пустой список — не ошибка.
+    let child = userland::fork();
+    if child == 0 {
+        userland::sleep_ms(300);
+        userland::exit(9);
+    }
+    let mut reaped = None;
+    let alive_not_reaped = child > 0
+        && userland::process::try_reap_any().is_ok_and(|r| r.is_none());
+    for _ in 0..100 {
+        match userland::process::try_reap_any() {
+            Ok(Some(done)) => {
+                reaped = Some(done);
+                break;
+            }
+            Ok(None) => userland::sleep_ms(20),
+            Err(_) => break,
+        }
+    }
+    ok &= pass(
+        "try_reap_any nohang",
+        alive_not_reaped
+            && reaped.is_some_and(|(pid, st)| pid == child && st.code() == Some(9))
+            && userland::process::try_reap_any().is_ok_and(|r| r.is_none()),
+    );
+
     // time: дедлайн не истёк сразу, истёк после сна; Instant меряет сон.
     let start = userland::time::Instant::now();
     let deadline = userland::time::Deadline::after_ms(60);

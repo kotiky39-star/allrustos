@@ -452,7 +452,486 @@ fn job_child() -> i32 {
     7
 }
 
+
+// ─── 15.5 строка 6: группы процессов, SIGPIPE, SIGTTIN/SIGTTOU, флаги
+// sigaction, дубликаты сокетов ─────────────────────────────────────────────
+
+static TTIN_COUNT: AtomicU64 = AtomicU64::new(0);
+static TTOU_COUNT: AtomicU64 = AtomicU64::new(0);
+static PIPE_COUNT: AtomicU64 = AtomicU64::new(0);
+static RESETHAND_COUNT: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn handler_ttin(_sig: u64) {
+    TTIN_COUNT.fetch_add(1, Ordering::Relaxed);
+    userland::sigreturn();
+}
+extern "C" fn handler_ttou(_sig: u64) {
+    TTOU_COUNT.fetch_add(1, Ordering::Relaxed);
+    userland::sigreturn();
+}
+extern "C" fn handler_pipe(_sig: u64) {
+    PIPE_COUNT.fetch_add(1, Ordering::Relaxed);
+    userland::sigreturn();
+}
+extern "C" fn handler_resethand(_sig: u64) {
+    RESETHAND_COUNT.fetch_add(1, Ordering::Relaxed);
+    userland::sigreturn();
+}
+
+/// Ждёт событие waitpid с дедлайном: зависание сценария — ошибка, не вечный сон.
+fn wait_event(pid: i64, options: u64) -> Option<(i64, i32)> {
+    let deadline = userland::uptime_ms() + 5000;
+    loop {
+        match userland::waitpid(pid, options | abi::sys::wait::WNOHANG) {
+            Ok(Some(event)) => return Some(event),
+            Ok(None) if userland::uptime_ms() < deadline => userland::sleep_ms(10),
+            _ => return None,
+        }
+    }
+}
+
+fn sleeper() -> ! {
+    for _ in 0..2000 {
+        userland::sleep_ms(10);
+    }
+    userland::exit(9);
+}
+
+fn posix_groups() -> Result<(), &'static str> {
+    use abi::sys::{
+        errno,
+        signals::{SIGCONT, SIGKILL, SIGSTOP},
+        wait::{wexitstatus, wifcontinued, wifexited, wifstopped, wstopsig, WCONTINUED, WNOHANG, WUNTRACED},
+    };
+    let me = userland::getpid();
+    let my_pgid = userland::getpgrp();
+    // Задание shell — собственная группа и передний план tty.
+    if my_pgid != me || userland::getpgid(0) != my_pgid || userland::tcgetpgrp(0) != my_pgid {
+        return Err("own job group / tcgetpgrp");
+    }
+    let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    if userland::tcgetpgrp(r) != -errno::ENOTTY {
+        return Err("tcgetpgrp(pipe) not ENOTTY");
+    }
+    userland::close(r);
+    userland::close(w);
+    if userland::setpgid(userland::getppid(), 0) != -errno::ESRCH {
+        return Err("setpgid(non-child) not ESRCH");
+    }
+    let c1 = userland::fork();
+    if c1 == 0 {
+        sleeper();
+    }
+    let c2 = userland::fork();
+    if c2 == 0 {
+        sleeper();
+    }
+    if c1 < 0 || c2 < 0 {
+        return Err("fork");
+    }
+    let fail = |why: &'static str| {
+        userland::kill_sig(-c1, SIGKILL);
+        userland::kill_sig(c2, SIGKILL);
+        let _ = userland::wait(c1);
+        let _ = userland::wait(c2);
+        why
+    };
+    if userland::setpgid(c1, 0) != 0 || userland::getpgid(c1) != c1
+        || userland::setpgid(c2, c1) != 0 || userland::getpgid(c2) != c1
+    {
+        return Err(fail("setpgid own/join group"));
+    }
+    if userland::setpgid(c1, 999_999) != -errno::EINVAL {
+        return Err(fail("setpgid to nonexistent group not EINVAL"));
+    }
+    if userland::kill_sig(-c1, 0) != 0 || userland::kill_sig(-999_999, 0) != -errno::ESRCH {
+        return Err(fail("kill(-pgid, 0) existence"));
+    }
+    // Остановка всей группы одним kill(-pgid).
+    if userland::kill_sig(-c1, SIGSTOP) != 0 {
+        return Err(fail("kill(-pgid, SIGSTOP)"));
+    }
+    let mut stopped = 0;
+    for _ in 0..2 {
+        match wait_event(-c1, WUNTRACED) {
+            Some((pid, status)) if (pid == c1 || pid == c2)
+                && wifstopped(status) && wstopsig(status) == SIGSTOP => stopped += 1,
+            _ => return Err(fail("group stop not reported for both")),
+        }
+    }
+    if stopped != 2 {
+        return Err(fail("group stop count"));
+    }
+    // waitpid(0): детей в группе вызывающего нет — ECHILD.
+    if userland::waitpid(0, WNOHANG) != Err(-errno::ECHILD) {
+        return Err(fail("waitpid(0) without group children not ECHILD"));
+    }
+    println!("POSIXTEST: kill(-pgid, SIGSTOP) stopped whole group OK");
+    if userland::kill_sig(-c1, SIGCONT) != 0 {
+        return Err(fail("kill(-pgid, SIGCONT)"));
+    }
+    for _ in 0..2 {
+        match wait_event(-c1, WCONTINUED) {
+            Some((_, status)) if wifcontinued(status) => {}
+            _ => return Err(fail("group continue not reported")),
+        }
+    }
+    println!("POSIXTEST: kill(-pgid, SIGCONT) resumed whole group OK");
+    if userland::kill_sig(-c1, SIGKILL) != 0 {
+        return Err(fail("kill(-pgid, SIGKILL)"));
+    }
+    for child in [c1, c2] {
+        match wait_event(child, 0) {
+            Some((pid, status)) if pid == child && wifexited(status) && wexitstatus(status) == 137 => {}
+            _ => return Err("group SIGKILL exit 137"),
+        }
+    }
+    println!("POSIXTEST: kill(-pgid, SIGKILL) reaped group OK");
+    Ok(())
+}
+
+fn posix_sigpipe() -> Result<(), &'static str> {
+    use abi::sys::errno;
+    // По умолчанию: запись без читателей убивает писателя (128+13).
+    let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    let child = userland::fork();
+    if child == 0 {
+        userland::close(r);
+        userland::write(w, b"x");
+        userland::exit(3);
+    }
+    userland::close(r);
+    userland::close(w);
+    if userland::wait(child) != Ok((child, 141)) {
+        return Err("SIGPIPE default death 141");
+    }
+    println!("POSIXTEST: SIGPIPE kills writer by default (141) OK");
+    // Обработчик: сигнал доставлен, запись даёт EPIPE, процесс жив.
+    let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    let child = userland::fork();
+    if child == 0 {
+        userland::close(r);
+        userland::sigaction(abi::sys::signals::SIGPIPE, handler_pipe as *const () as u64, 0, 0);
+        let rc = userland::write(w, b"x");
+        let ok = rc == -errno::EPIPE && PIPE_COUNT.load(Ordering::Relaxed) == 1;
+        userland::exit(if ok { 0 } else { 4 });
+    }
+    userland::close(r);
+    userland::close(w);
+    if userland::wait(child) != Ok((child, 0)) {
+        return Err("SIGPIPE handler + EPIPE");
+    }
+    println!("POSIXTEST: SIGPIPE handler delivered, write EPIPE OK");
+    // Конвейер: читатель уходит, писатель на полном канале умирает SIGPIPE.
+    let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    let reader = userland::fork();
+    if reader == 0 {
+        userland::close(w);
+        let mut buf = [0u8; 1];
+        userland::read(r, &mut buf);
+        userland::exit(0);
+    }
+    let writer = userland::fork();
+    if writer == 0 {
+        userland::close(r);
+        let chunk = [b'y'; 4096];
+        loop {
+            if userland::write(w, &chunk) < 0 {
+                userland::exit(5);
+            }
+        }
+    }
+    userland::close(r);
+    userland::close(w);
+    let reader_ok = userland::wait(reader) == Ok((reader, 0));
+    let writer_ok = wait_event(writer, 0)
+        .is_some_and(|(_, status)| abi::sys::wait::wexitstatus(status) == 141);
+    if !reader_ok || !writer_ok {
+        userland::kill_sig(writer, abi::sys::signals::SIGKILL);
+        let _ = userland::wait(writer);
+        return Err("pipeline writer SIGPIPE death");
+    }
+    println!("POSIXTEST: pipeline writer dies of SIGPIPE after reader exit OK");
+    Ok(())
+}
+
+fn posix_ttin_ttou() -> Result<(), &'static str> {
+    use abi::sys::{
+        errno,
+        signals::{SIGKILL, SIGTTOU, SIGTTIN},
+        wait::{wifstopped, wstopsig, WUNTRACED},
+    };
+    let my_pgid = userland::getpgrp();
+    // SIGTTIN с обработчиком: фоновая группа читает tty — EIO + доставка.
+    let child = userland::fork();
+    if child == 0 {
+        userland::setpgid(0, 0);
+        userland::sigaction(SIGTTIN, handler_ttin as *const () as u64, 0, 0);
+        let mut buf = [0u8; 8];
+        let rc = userland::read(0, &mut buf);
+        let ok = rc == -errno::EIO && TTIN_COUNT.load(Ordering::Relaxed) == 1;
+        userland::exit(if ok { 0 } else { 4 });
+    }
+    if userland::wait(child) != Ok((child, 0)) {
+        return Err("SIGTTIN handler + EIO");
+    }
+    println!("POSIXTEST: background tty read SIGTTIN handler + EIO OK");
+    // SIGTTIN заблокирован: EIO без остановки.
+    let child = userland::fork();
+    if child == 0 {
+        userland::setpgid(0, 0);
+        userland::sigprocmask(0, 1u64 << (SIGTTIN - 1));
+        let mut buf = [0u8; 8];
+        let rc = userland::read(0, &mut buf);
+        userland::exit(if rc == -errno::EIO { 0 } else { 4 });
+    }
+    if userland::wait(child) != Ok((child, 0)) {
+        return Err("SIGTTIN blocked EIO");
+    }
+    println!("POSIXTEST: background tty read SIGTTIN blocked EIO OK");
+    // SIGTTIN по умолчанию: фоновая группа останавливается (сигнал 21).
+    let child = userland::fork();
+    if child == 0 {
+        userland::setpgid(0, 0);
+        let mut buf = [0u8; 8];
+        userland::read(0, &mut buf);
+        userland::exit(4);
+    }
+    match wait_event(child, WUNTRACED) {
+        Some((pid, status)) if pid == child && wifstopped(status) && wstopsig(status) == SIGTTIN => {}
+        _ => {
+            userland::kill_sig(child, SIGKILL);
+            let _ = userland::wait(child);
+            return Err("SIGTTIN default stop not reported");
+        }
+    }
+    userland::kill_sig(child, SIGKILL);
+    if userland::wait(child) != Ok((child, 137)) {
+        return Err("SIGTTIN stopped child SIGKILL");
+    }
+    println!("POSIXTEST: background tty read stops group SIGTTIN OK");
+    // SIGTTOU с обработчиком: tcsetpgrp из фона доставляет сигнал и
+    // проходит; ребёнок возвращает передний план родителю.
+    let child = userland::fork();
+    if child == 0 {
+        userland::setpgid(0, 0);
+        userland::sigaction(SIGTTOU, handler_ttou as *const () as u64, 0, 0);
+        let own = userland::getpgrp();
+        let rc = userland::tcsetpgrp(0, own);
+        let ok = rc == 0 && TTOU_COUNT.load(Ordering::Relaxed) == 1
+            && userland::tcgetpgrp(0) == own;
+        userland::tcsetpgrp(0, my_pgid);
+        userland::exit(if ok { 0 } else { 4 });
+    }
+    if userland::wait(child) != Ok((child, 0)) || userland::tcgetpgrp(0) != my_pgid {
+        return Err("SIGTTOU handler tcsetpgrp");
+    }
+    println!("POSIXTEST: background tcsetpgrp SIGTTOU handler OK");
+    // SIGTTOU по умолчанию: tcsetpgrp из фона останавливает группу (22).
+    let child = userland::fork();
+    if child == 0 {
+        userland::setpgid(0, 0);
+        userland::tcsetpgrp(0, userland::getpgrp());
+        userland::exit(4);
+    }
+    match wait_event(child, WUNTRACED) {
+        Some((pid, status)) if pid == child && wifstopped(status) && wstopsig(status) == SIGTTOU => {}
+        _ => {
+            userland::kill_sig(child, SIGKILL);
+            let _ = userland::wait(child);
+            return Err("SIGTTOU default stop not reported");
+        }
+    }
+    userland::kill_sig(child, SIGKILL);
+    if userland::wait(child) != Ok((child, 137)) || userland::tcgetpgrp(0) != my_pgid {
+        return Err("SIGTTOU stopped child SIGKILL / foreground kept");
+    }
+    println!("POSIXTEST: background tcsetpgrp stops group SIGTTOU OK");
+    Ok(())
+}
+
+fn posix_sigaction_flags() -> Result<(), &'static str> {
+    use abi::sys::{
+        errno,
+        signals::{SA_NOCLDSTOP, SA_RESETHAND, SIGCHLD, SIGKILL, SIGSTOP, SIGUSR1},
+        wait::{wifcontinued, wifstopped, WCONTINUED, WUNTRACED},
+    };
+    // Неподдерживаемые флаги — честный EINVAL, не тишина.
+    if userland::sigaction(SIGUSR1, handler_resethand as *const () as u64, 0, 0x4) != -errno::EINVAL
+        || userland::sigaction(SIGCHLD, handler_child as *const () as u64, 0, 0x2) != -errno::EINVAL
+    {
+        return Err("SA_SIGINFO/SA_NOCLDWAIT not EINVAL");
+    }
+    println!("POSIXTEST: SA_SIGINFO/SA_NOCLDWAIT rejected EINVAL OK");
+    // SA_RESETHAND: первый SIGUSR1 — обработчик, второй — смерть по умолчанию.
+    let child = userland::fork();
+    if child == 0 {
+        userland::sigaction(SIGUSR1, handler_resethand as *const () as u64, 0, SA_RESETHAND);
+        sleeper();
+    }
+    userland::sleep_ms(150);
+    userland::kill_sig(child, SIGUSR1);
+    userland::sleep_ms(250);
+    userland::kill_sig(child, SIGUSR1);
+    match wait_event(child, 0) {
+        Some((_, status)) if abi::sys::wait::wexitstatus(status) == 138 => {}
+        _ => {
+            userland::kill_sig(child, SIGKILL);
+            let _ = userland::wait(child);
+            return Err("SA_RESETHAND second signal not default death");
+        }
+    }
+    println!("POSIXTEST: SA_RESETHAND resets handler after delivery OK");
+    // SA_NOCLDSTOP: остановка/продолжение без SIGCHLD, выход — с SIGCHLD.
+    CHILD_COUNT.store(0, Ordering::Relaxed);
+    if userland::sigaction(SIGCHLD, handler_child as *const () as u64, 0, SA_NOCLDSTOP) != 0 {
+        return Err("SA_NOCLDSTOP setup");
+    }
+    let child = userland::fork();
+    if child == 0 {
+        sleeper();
+    }
+    let fail = |why: &'static str| {
+        userland::kill_sig(child, SIGKILL);
+        let _ = userland::wait(child);
+        userland::sigaction(SIGCHLD, 0, 0, 0);
+        why
+    };
+    userland::kill_sig(child, SIGSTOP);
+    match wait_event(child, WUNTRACED) {
+        Some((_, status)) if wifstopped(status) => {}
+        _ => return Err(fail("SA_NOCLDSTOP stop event")),
+    }
+    userland::sleep_ms(200);
+    if CHILD_COUNT.load(Ordering::Relaxed) != 0 {
+        return Err(fail("SIGCHLD sent on stop despite SA_NOCLDSTOP"));
+    }
+    userland::kill_sig(child, abi::sys::signals::SIGCONT);
+    match wait_event(child, WCONTINUED) {
+        Some((_, status)) if wifcontinued(status) => {}
+        _ => return Err(fail("SA_NOCLDSTOP continue event")),
+    }
+    userland::sleep_ms(200);
+    if CHILD_COUNT.load(Ordering::Relaxed) != 0 {
+        return Err(fail("SIGCHLD sent on continue despite SA_NOCLDSTOP"));
+    }
+    userland::kill_sig(child, SIGKILL);
+    let waited = userland::wait(child);
+    userland::sleep_ms(200);
+    let count = CHILD_COUNT.load(Ordering::Relaxed);
+    userland::sigaction(SIGCHLD, 0, 0, 0);
+    if waited != Ok((child, 137)) || count == 0 {
+        return Err("SIGCHLD on exit with SA_NOCLDSTOP");
+    }
+    println!("POSIXTEST: SA_NOCLDSTOP suppresses stop/cont SIGCHLD only OK");
+    Ok(())
+}
+
+fn posix_socket_dup() -> Result<(), &'static str> {
+    use abi::sys::errno;
+    // UDP: дубликат переживает закрытие оригинала и держит порт.
+    let s = userland::socket_udp();
+    if s < 0 {
+        return Err("udp socket");
+    }
+    let port = userland::bind(s as u64, 0);
+    if port <= 0 || userland::dup2(s as u64, 20) != 20 {
+        return Err("udp bind/dup2");
+    }
+    userland::close(s as u64);
+    if userland::bind(20, 0) != port {
+        return Err("udp dup lost binding after original close");
+    }
+    let s2 = userland::socket_udp();
+    if s2 < 0 || userland::bind(s2 as u64, port as u16) != -errno::EADDRINUSE {
+        return Err("udp dup does not hold port");
+    }
+    // Потомок закрывает унаследованный дубликат — наш сокет жив.
+    let child = userland::fork();
+    if child == 0 {
+        userland::close(20);
+        userland::exit(0);
+    }
+    if userland::wait(child) != Ok((child, 0)) || userland::bind(20, 0) != port {
+        return Err("udp socket died with child dup close");
+    }
+    userland::close(20);
+    if userland::bind(s2 as u64, port as u16) != port {
+        return Err("udp port not freed after last close");
+    }
+    userland::close(s2 as u64);
+    println!("POSIXTEST: UDP dup survives original and child close OK");
+    // TCP listen: та же независимость дубликата.
+    let t = userland::socket_tcp();
+    if t < 0 {
+        return Err("tcp socket");
+    }
+    let port = userland::bind(t as u64, 0);
+    if port <= 0 || userland::listen(t as u64, 1) != port || userland::dup2(t as u64, 21) != 21 {
+        return Err("tcp bind/listen/dup2");
+    }
+    userland::close(t as u64);
+    if userland::bind(21, 0) != port {
+        return Err("tcp dup lost binding after original close");
+    }
+    let t2 = userland::socket_tcp();
+    if t2 < 0 || userland::bind(t2 as u64, port as u16) != -errno::EADDRINUSE {
+        return Err("tcp dup does not hold port");
+    }
+    userland::close(21);
+    userland::close(t2 as u64);
+    println!("POSIXTEST: TCP listen dup survives original close OK");
+    Ok(())
+}
+
+fn posix_wake() -> Result<(), &'static str> {
+    // Читатель блокируется на канале, писатель будит его записью
+    // (межъядерное пробуждение — reschedule-IPI в wake_on; конкретный CPU
+    // гость не утверждает, проверяется само пробуждение без опроса).
+    let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    let child = userland::fork();
+    if child == 0 {
+        userland::close(w);
+        let mut buf = [0u8; 4];
+        let n = userland::read(r, &mut buf);
+        userland::exit(if n == 4 && &buf == b"wake" { 0 } else { 4 });
+    }
+    userland::close(r);
+    let started = userland::uptime_ms();
+    userland::sleep_ms(150);
+    userland::write(w, b"wake");
+    userland::close(w);
+    let waited = userland::wait(child);
+    if waited != Ok((child, 0)) || userland::uptime_ms().saturating_sub(started) < 100 {
+        return Err("blocked reader wake");
+    }
+    println!("POSIXTEST: blocked pipe reader woken by writer OK");
+    Ok(())
+}
+
+fn posix_delivery() -> Result<(), &'static str> {
+    posix_groups()?;
+    posix_sigpipe()?;
+    posix_ttin_ttou()?;
+    posix_sigaction_flags()?;
+    posix_socket_dup()?;
+    posix_wake()?;
+    Ok(())
+}
+
 fn main(args: userland::Args) -> i32 {
+    if args.get(1) == Some("posix") {
+        return match posix_delivery() {
+            Ok(()) => {
+                println!("POSIXTEST: ALL OK");
+                0
+            }
+            Err(test) => {
+                println!("POSIXTEST: FAIL ({})", test);
+                1
+            }
+        };
+    }
     if args.get(1) == Some("jobchild") {
         return job_child();
     }

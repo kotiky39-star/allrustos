@@ -44,7 +44,9 @@ const DIR_ENTRY_SIZE: usize = 32;
 const ENTRIES_PER_SECTOR: usize = SECTOR_SIZE / DIR_ENTRY_SIZE;
 const DELETED: u8 = 0xE5;
 const CACHE_ENTRIES: usize = 64;
-const MAX_NAME_LEN: usize = 255;
+/// Предел LFN — 255 единиц UTF-16, а не байт UTF-8: кириллическое имя
+/// из 200 букв (400 байт) помещается в 16 LFN-записей и допустимо.
+const MAX_NAME_UTF16: usize = 255;
 
 /// Ошибки драйвера.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +258,9 @@ impl DirEntry {
     }
 
     fn matches_name(&self, name: &str) -> bool {
-        self.name.eq_ignore_ascii_case(name) || self.short_name_string().eq_ignore_ascii_case(name)
+        // LFN регистронезависим не только для ASCII: «ТЕСТ.txt» и
+        // «тест.txt» — одно имя (lookup, дубликат при создании, удаление).
+        eq_case_fold(&self.name, name) || self.short_name_string().eq_ignore_ascii_case(name)
     }
 }
 
@@ -275,6 +279,21 @@ enum DirLoc {
     FixedRoot,
     /// Цепочка кластеров, начиная с указанного.
     Chain(u32),
+}
+
+/// Итог проверки/ремонта тома (реестр 15.5, строка 13): все три счётчика —
+/// уже выполненные ремонты, а не только диагностика. Повторный `fsck` по
+/// отремонтированному тому обязан дать нули (идемпотентность).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FsckReport {
+    /// Потерянные кластеры, освобождённые в FAT.
+    pub lost_freed: u32,
+    /// Перекрёстные ссылки/циклы цепочек, обрезанные перед чужим кластером.
+    pub cross_links: u32,
+    /// Повреждённые записи каталогов, исправленные на месте: размер больше
+    /// цепочки, недопустимый первый кластер, битая ссылка внутри цепочки,
+    /// каталог без кластера или с ненулевым размером, цикл каталогов.
+    pub dir_repairs: u32,
 }
 
 /// Сведения о томе.
@@ -394,6 +413,15 @@ fn short_name_to_string(raw: &[u8; 11], nt_flags: u8) -> String {
     out
 }
 
+/// Равенство имён без учёта регистра, включая кириллицу (Ё/ё тоже).
+/// Сравнение по полному Unicode case folding через `char::to_lowercase`
+/// без аллокаций; ASCII-путь даёт прежнюю семантику `eq_ignore_ascii_case`.
+fn eq_case_fold(a: &str, b: &str) -> bool {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
+}
+
 /// Допустим ли символ в коротком имени (после перевода в верхний регистр).
 fn is_short_char(c: u8) -> bool {
     c.is_ascii_uppercase()
@@ -404,7 +432,11 @@ fn is_short_char(c: u8) -> bool {
 
 /// Допустимо ли имя файла вообще (для LFN).
 fn validate_long_name(name: &str) -> Result<()> {
-    if name.is_empty() || name == "." || name == ".." || name.len() > MAX_NAME_LEN {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.encode_utf16().count() > MAX_NAME_UTF16
+    {
         return Err(FatError::InvalidName);
     }
     for c in name.chars() {
@@ -594,6 +626,79 @@ fn split_parent(path: &str) -> Result<(String, String)> {
     Ok((parent_path, String::from(*last)))
 }
 
+/// Форматирует пустой том FAT16 «суперфлоппи» (без MBR) на устройстве:
+/// сектор 512 Б, кластер 1 сектор, 2 копии FAT, корень на 512 записей.
+/// Используется RAM-томами таблицы монтирования и одноразовыми копиями
+/// для fsck (реестр 15.5, строка 13); область данных не затирается —
+/// после форматирования она недостижима, метаданные пишутся заново.
+/// `total_sectors` обязан давать 4085..65525 кластеров, иначе `Unsupported`.
+pub fn format_fat16<D: BlockDevice>(dev: &mut D, total_sectors: u32, label: &[u8; 11]) -> Result<()> {
+    const RESERVED: u32 = 1;
+    const NUM_FATS: u32 = 2;
+    const ROOT_ENTRIES: u32 = 512;
+    let root_sectors = ROOT_ENTRIES * DIR_ENTRY_SIZE as u32 / SECTOR_SIZE as u32;
+    // Размер FAT зависит от числа кластеров, а оно — от размера FAT:
+    // несколько итераций до неподвижной точки.
+    let mut fat_size = 1u32;
+    loop {
+        let meta = RESERVED + NUM_FATS * fat_size + root_sectors;
+        if total_sectors <= meta {
+            return Err(FatError::Unsupported);
+        }
+        let clusters = total_sectors - meta;
+        let needed = ((clusters + 2) * 2).div_ceil(SECTOR_SIZE as u32);
+        if needed == fat_size {
+            break;
+        }
+        fat_size = needed;
+    }
+    let clusters = total_sectors - (RESERVED + NUM_FATS * fat_size + root_sectors);
+    if !(4085..65525).contains(&clusters) || total_sectors >= 65536 {
+        return Err(FatError::Unsupported);
+    }
+    let zero = [0u8; SECTOR_SIZE];
+    let meta_sectors = RESERVED + NUM_FATS * fat_size + root_sectors;
+    for lba in 0..u64::from(meta_sectors) {
+        dev.write_sector(lba, &zero)?;
+    }
+    let mut boot = [0u8; SECTOR_SIZE];
+    boot[0] = 0xEB;
+    boot[1] = 0x3C;
+    boot[2] = 0x90;
+    boot[3..11].copy_from_slice(b"QAH     ");
+    put16(&mut boot, 11, SECTOR_SIZE as u16);
+    boot[13] = 1; // секторов на кластер
+    put16(&mut boot, 14, RESERVED as u16);
+    boot[16] = NUM_FATS as u8;
+    put16(&mut boot, 17, ROOT_ENTRIES as u16);
+    put16(&mut boot, 19, total_sectors as u16);
+    boot[21] = 0xF8; // носитель: жёсткий диск
+    put16(&mut boot, 22, fat_size as u16);
+    put16(&mut boot, 24, 63);
+    put16(&mut boot, 26, 255);
+    boot[36] = 0x80;
+    boot[38] = 0x29;
+    put32(&mut boot, 39, 0x5141_4831); // серийный номер "QAH1"
+    boot[43..54].copy_from_slice(label);
+    boot[54..62].copy_from_slice(b"FAT16   ");
+    boot[510] = 0x55;
+    boot[511] = 0xAA;
+    dev.write_sector(0, &boot)?;
+    // FAT[0] — носитель + EOC, FAT[1] — EOC и бит ClnShut (том чистый).
+    let mut fat = [0u8; SECTOR_SIZE];
+    put16(&mut fat, 0, 0xFFF8);
+    put16(&mut fat, 2, 0xFFFF);
+    for copy in 0..NUM_FATS {
+        dev.write_sector(u64::from(RESERVED + copy * fat_size), &fat)?;
+    }
+    // Метка тома записью корневого каталога (чтение каталога её пропускает).
+    let mut root = [0u8; SECTOR_SIZE];
+    root[0..11].copy_from_slice(label);
+    root[11] = ATTR_VOLUME_ID;
+    dev.write_sector(u64::from(RESERVED + NUM_FATS * fat_size), &root)?;
+    Ok(())
+}
+
 impl<D: BlockDevice> FatFs<D> {
     /// Монтирует том: ищет BPB в секторе 0 или в первом FAT-разделе MBR.
     pub fn mount(mut dev: D) -> Result<Self> {
@@ -760,12 +865,36 @@ impl<D: BlockDevice> FatFs<D> {
     }
 
     /// WP6.1: сбрасывает отложенные записи секторов данных на диск.
+    /// 15.5 row12: подряд идущие грязные секторы склеиваются в один
+    /// многосекторный запрос (до MAX_RUN_SECTORS), а не пишутся по одному.
     pub fn sync(&mut self) -> Result<()> {
-        for entry in self.cache.iter_mut() {
-            if entry.valid && entry.dirty {
-                self.dev.write_sector(entry.lba, &entry.data)?;
-                entry.dirty = false;
+        let mut dirty: Vec<(u64, usize)> = self
+            .cache
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.valid && e.dirty)
+            .map(|(i, e)| (e.lba, i))
+            .collect();
+        dirty.sort_unstable();
+        let mut at = 0;
+        while at < dirty.len() {
+            let start_lba = dirty[at].0;
+            let mut end = at + 1;
+            while end < dirty.len()
+                && dirty[end].0 == start_lba + (end - at) as u64
+                && end - at < MAX_RUN_SECTORS
+            {
+                end += 1;
             }
+            let mut buf = vec![0u8; (end - at) * SECTOR_SIZE];
+            for (k, &(_, i)) in dirty[at..end].iter().enumerate() {
+                buf[k * SECTOR_SIZE..(k + 1) * SECTOR_SIZE].copy_from_slice(&self.cache[i].data);
+            }
+            self.dev.write_sectors(start_lba, &buf)?;
+            for &(_, i) in &dirty[at..end] {
+                self.cache[i].dirty = false;
+            }
+            at = end;
         }
         Ok(())
     }
@@ -817,39 +946,159 @@ impl<D: BlockDevice> FatFs<D> {
         Ok(())
     }
 
-    /// Помечает цепочку от `start` достижимой. Возвращает число перекрёстных
-    /// ссылок (кластер уже принадлежит другой цепочке) и циклов.
-    fn walk_chain(&mut self, start: u32, reachable: &mut [bool]) -> Result<u32> {
-        let mut cross = 0;
+    /// Итог обхода одной цепочки при ремонте.
+    /// `clusters` — кластеры, оставшиеся у владельца после обрезки;
+    /// `entry_bad` — сама запись каталога указывает не туда (первый кластер
+    /// недопустим или уже принадлежит другой цепочке), чинить надо запись;
+    /// `truncated` — цепочка обрезана ремонтом, урезание размера файла до
+    /// новой ёмкости отдельным ремонтом каталога не считается.
+    fn walk_chain_repair(
+        &mut self,
+        start: u32,
+        reachable: &mut [bool],
+        report: &mut FsckReport,
+    ) -> Result<(u32, bool, bool)> {
+        if start == 0 {
+            return Ok((0, false, false));
+        }
+        if !self.is_valid_cluster(start) {
+            report.dir_repairs += 1;
+            return Ok((0, true, false));
+        }
+        let mut clusters = 0u32;
+        let mut prev: Option<u32> = None;
         let mut cluster = start;
-        while self.is_valid_cluster(cluster) {
+        loop {
             if reachable[cluster as usize] {
-                cross += 1;
-                break;
+                // Перекрёстная ссылка или цикл: цепочка обрезается перед
+                // чужим кластером, владелец кластера не трогается.
+                report.cross_links += 1;
+                match prev {
+                    Some(p) => {
+                        let eoc = self.eoc();
+                        self.write_fat(p, eoc)?;
+                        return Ok((clusters, false, true));
+                    }
+                    None => return Ok((0, true, false)),
+                }
             }
             reachable[cluster as usize] = true;
-            match self.next_cluster(cluster)? {
-                Some(next) => cluster = next,
-                None => break,
+            clusters += 1;
+            let value = self.read_fat(cluster)?;
+            if self.is_eoc(value) {
+                return Ok((clusters, false, false));
             }
+            if !self.is_valid_cluster(value) {
+                // Ссылка на свободный/битый кластер (0, 1, bad-cluster,
+                // за пределами тома): цепочка честно заканчивается здесь.
+                report.dir_repairs += 1;
+                let eoc = self.eoc();
+                self.write_fat(cluster, eoc)?;
+                return Ok((clusters, false, true));
+            }
+            prev = Some(cluster);
+            cluster = value;
         }
-        Ok(cross)
     }
 
-    /// WP6.7: проверка тома. Обходит дерево каталогов, освобождает потерянные
-    /// цепочки кластеров. Возвращает (освобождено кластеров, перекрёстных ссылок).
-    pub fn fsck(&mut self) -> Result<(u32, u32)> {
+    /// Помечает запись каталога (и её LFN) удалённой, не трогая кластеры:
+    /// ремонт каталога, чья цепочка не принадлежит ему.
+    fn delete_entry(&mut self, entry: &DirEntry) -> Result<()> {
+        let mut positions = entry.lfn_positions.clone();
+        if let Some(pos) = entry.pos {
+            positions.push(pos);
+        }
+        for pos in positions {
+            let mut data = self.read_meta(pos.lba)?;
+            data[pos.offset as usize] = DELETED;
+            self.write_meta(pos.lba, &data)?;
+        }
+        Ok(())
+    }
+
+    /// WP6.7 + реестр 15.5 строка 13: проверка и ремонт тома. Обходит дерево
+    /// каталогов, обрезает перекрёстные ссылки перед чужим кластером,
+    /// чинит записи каталогов (размер больше цепочки урезается до ёмкости,
+    /// недопустимый первый кластер обнуляется, каталог без своей цепочки
+    /// удаляется, цикл каталогов разрывается) и освобождает потерянные
+    /// кластеры. Данные владельца кластера при перекрёстной ссылке не
+    /// трогаются; пострадавший файл сохраняет свой префикс до обрезки.
+    pub fn fsck_report(&mut self) -> Result<FsckReport> {
+        // Отложенные записи данных — на диск до ремонта: иначе грязный
+        // сектор обрезанной цепочки всплыл бы поверх переиспользованного
+        // кластера после освобождения потерянных.
+        self.sync()?;
+        let mut report = FsckReport::default();
         let mut reachable = vec![false; self.cluster_count as usize + 2];
-        let mut cross = 0;
+        let mut visited_dirs: Vec<u32> = Vec::new();
         let mut stack = vec![self.root()];
         while let Some(dir) = stack.pop() {
             let start = if dir.is_root() && self.fat_type == FatType::Fat16 { 0 } else { dir.first_cluster };
-            cross += self.walk_chain(start, &mut reachable)?;
-            for e in self.read_dir(&dir)? {
+            if start != 0 && !visited_dirs.contains(&start) {
+                visited_dirs.push(start);
+            }
+            // Цепочка подкаталога уже пройдена при обработке родителя:
+            // повторный обход принял бы её за перекрёстную ссылку.
+            let root_bad = if dir.is_root() {
+                self.walk_chain_repair(start, &mut reachable, &mut report)?.1
+            } else {
+                false
+            };
+            if root_bad {
+                // Корень FAT32 указывает в чужую/битую цепочку: каталог
+                // читать нельзя, но потерянные кластеры всё равно освободим.
+                continue;
+            }
+            let entries = match self.read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(_) => {
+                    report.dir_repairs += 1;
+                    continue;
+                }
+            };
+            for mut e in entries {
                 if e.is_dir() {
+                    let mut repaired = false;
+                    if e.size != 0 {
+                        e.size = 0;
+                        repaired = true;
+                    }
+                    if e.first_cluster == 0 || visited_dirs.contains(&e.first_cluster) {
+                        // Каталог без кластера или цикл на уже пройденный
+                        // каталог: запись удаляется, чужие данные целы.
+                        report.dir_repairs += 1;
+                        self.delete_entry(&e)?;
+                        continue;
+                    }
+                    let (_, bad, _) = self.walk_chain_repair(e.first_cluster, &mut reachable, &mut report)?;
+                    if bad {
+                        report.dir_repairs += 1;
+                        self.delete_entry(&e)?;
+                        continue;
+                    }
+                    if repaired {
+                        report.dir_repairs += 1;
+                        self.update_entry(&e)?;
+                    }
+                    visited_dirs.push(e.first_cluster);
                     stack.push(e);
-                } else if e.first_cluster >= 2 {
-                    cross += self.walk_chain(e.first_cluster, &mut reachable)?;
+                } else {
+                    let (clusters, bad, truncated) =
+                        self.walk_chain_repair(e.first_cluster, &mut reachable, &mut report)?;
+                    let capacity = u64::from(clusters) * u64::from(self.cluster_size());
+                    if bad {
+                        e.first_cluster = 0;
+                        e.size = 0;
+                        self.update_entry(&e)?;
+                    } else if u64::from(e.size) > capacity {
+                        e.size = capacity.min(u64::from(u32::MAX)) as u32;
+                        // Урезание размера после обрезки цепочки — часть того
+                        // же ремонта, а не отдельная поломка каталога.
+                        if !truncated {
+                            report.dir_repairs += 1;
+                        }
+                        self.update_entry(&e)?;
+                    }
                 }
             }
         }
@@ -894,8 +1143,17 @@ impl<D: BlockDevice> FatFs<D> {
             self.fsinfo_dirty = true;
             self.sync_fsinfo()?;
         }
-        Ok((lost_count, cross))
+        report.lost_freed = lost_count;
+        self.sync()?;
+        Ok(report)
     }
+
+    /// Совместимая обёртка WP6.7: (освобождено кластеров, перекрёстных ссылок).
+    pub fn fsck(&mut self) -> Result<(u32, u32)> {
+        let report = self.fsck_report()?;
+        Ok((report.lost_freed, report.cross_links))
+    }
+
 
     /// Доступ к устройству.
     pub fn device(&mut self) -> &mut D {
@@ -1636,6 +1894,27 @@ impl<D: BlockDevice> FatFs<D> {
 
     /// Удаляет файл или пустой каталог.
     pub fn remove(&mut self, path: &str) -> Result<()> {
+        self.remove_inner(path, false).map(|_| ())
+    }
+
+    /// 15.5 строка 3: удаляет имя, но НЕ освобождает цепочку кластеров —
+    /// открытый объект ядра удерживает её до последнего дескриптора/
+    /// отображения и потом зовёт [`FatFs::free_orphan_chain`]. Возвращает
+    /// первый кластер удержанной цепочки (0 — файл был пуст).
+    pub fn remove_keep_chain(&mut self, path: &str) -> Result<u32> {
+        self.remove_inner(path, true)
+    }
+
+    /// Освобождает цепочку, удержанную [`FatFs::remove_keep_chain`].
+    pub fn free_orphan_chain(&mut self, first_cluster: u32) -> Result<()> {
+        if first_cluster != 0 {
+            self.free_chain(first_cluster)?;
+            self.sync_fsinfo()?;
+        }
+        Ok(())
+    }
+
+    fn remove_inner(&mut self, path: &str, keep_chain: bool) -> Result<u32> {
         let entry = self.lookup(path)?;
         if entry.is_root() {
             return Err(FatError::InvalidPath);
@@ -1643,7 +1922,7 @@ impl<D: BlockDevice> FatFs<D> {
         if entry.is_dir() && !self.read_dir(&entry)?.is_empty() {
             return Err(FatError::NotEmpty);
         }
-        if entry.first_cluster != 0 {
+        if entry.first_cluster != 0 && !keep_chain {
             self.free_chain(entry.first_cluster)?;
         }
         let mut positions = entry.lfn_positions.clone();
@@ -1655,7 +1934,8 @@ impl<D: BlockDevice> FatFs<D> {
             data[pos.offset as usize] = DELETED;
             self.write_meta(pos.lba, &data)?;
         }
-        self.sync_fsinfo()
+        self.sync_fsinfo()?;
+        Ok(if keep_chain { entry.first_cluster } else { 0 })
     }
 
     // ------------------------------------------------------------------
@@ -1775,6 +2055,17 @@ impl<D: BlockDevice> FatFs<D> {
 
     /// Пишет `data` с позиции `offset`, расширяя файл при необходимости.
     pub fn write_file(&mut self, entry: &mut DirEntry, offset: u64, data: &[u8]) -> Result<usize> {
+        self.write_file_inner(entry, offset, data, true)
+    }
+
+    /// 15.5 строка 3: запись в удалённый, но открытый файл. Цепочка кластеров
+    /// удерживается ядром; запись каталога не трогается (слот уже может быть
+    /// чужим), размер/первый кластер возвращаются в `entry`.
+    pub fn write_file_detached(&mut self, entry: &mut DirEntry, offset: u64, data: &[u8]) -> Result<usize> {
+        self.write_file_inner(entry, offset, data, false)
+    }
+
+    fn write_file_inner(&mut self, entry: &mut DirEntry, offset: u64, data: &[u8], update_dir: bool) -> Result<usize> {
         if entry.is_dir() {
             return Err(FatError::IsADirectory);
         }
@@ -1791,7 +2082,9 @@ impl<D: BlockDevice> FatFs<D> {
         let clusters = match self.ensure_clusters(entry, needed) {
             Ok(c) => c,
             Err(e) => {
-                self.update_entry(entry)?;
+                if update_dir {
+                    self.update_entry(entry)?;
+                }
                 self.sync_fsinfo()?;
                 return Err(e);
             }
@@ -1800,10 +2093,39 @@ impl<D: BlockDevice> FatFs<D> {
         let mut pos = start;
         let mut sector = [0u8; SECTOR_SIZE];
         while pos < end {
-            let cluster = clusters[(pos / csize) as usize];
+            let cluster_idx = (pos / csize) as usize;
+            let cluster = clusters[cluster_idx];
             let in_cluster = pos % csize;
             let lba = self.cluster_lba(cluster) + in_cluster / SECTOR_SIZE as u64;
             let in_sector = (in_cluster % SECTOR_SIZE as u64) as usize;
+            // 15.5 row12: целые секторы подряд идущих кластеров пишем одним
+            // многосекторным запросом мимо write-back кэша (как чтение WP6.2),
+            // а не посекторно через вытеснение кэша. Разрыв [size, offset) и
+            // частичные секторы остаются на прежнем посекторном пути.
+            let whole = ((end - pos) / SECTOR_SIZE as u64) as usize;
+            if in_sector == 0 && pos >= offset && whole > 0 {
+                let per_cluster = csize as usize / SECTOR_SIZE;
+                let mut sectors = (((csize - in_cluster) as usize) / SECTOR_SIZE).min(whole);
+                let mut idx = cluster_idx;
+                while sectors < whole && sectors < MAX_RUN_SECTORS {
+                    match clusters.get(idx + 1) {
+                        Some(&next) if next == clusters[idx] + 1 => {
+                            idx += 1;
+                            sectors += per_cluster.min(whole - sectors);
+                        }
+                        _ => break,
+                    }
+                }
+                let bytes = sectors * SECTOR_SIZE;
+                let src = &data[(pos - offset) as usize..(pos - offset) as usize + bytes];
+                // Отложенные записи диапазона сбрасываем до прямой записи,
+                // затем выбрасываем кэш диапазона: прямая запись свежее.
+                self.flush_range(lba, sectors)?;
+                self.dev.write_sectors(lba, src)?;
+                self.invalidate_data_range(lba, sectors);
+                pos += bytes as u64;
+                continue;
+            }
             let n = ((SECTOR_SIZE - in_sector) as u64).min(end - pos) as usize;
             if n != SECTOR_SIZE {
                 if pos < u64::from(entry.size) || in_sector != 0 {
@@ -1824,7 +2146,9 @@ impl<D: BlockDevice> FatFs<D> {
         }
         entry.modified = self.dev.timestamp();
         entry.attr |= ATTR_ARCHIVE;
-        self.update_entry(entry)?;
+        if update_dir {
+            self.update_entry(entry)?;
+        }
         self.sync_fsinfo()?;
         Ok(data.len())
     }

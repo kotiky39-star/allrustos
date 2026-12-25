@@ -21,7 +21,7 @@ pub mod time;
 use core::arch::asm;
 use core::fmt::{self, Write};
 
-pub use abi::sys::{errno, open_flags, seek};
+pub use abi::sys::{errno, open_flags, seek, wait};
 use abi::sys::*;
 
 /// Системный вызов без аргументов.
@@ -179,8 +179,12 @@ pub fn fork() -> i64 {
     syscall0(SYS_FORK)
 }
 
-/// WP5.5: clone() — создать задачу, разделяющую адресное пространство.
-/// Возвращает PID потомка родителю, 0 — клону.
+/// WP5.5: clone() — создать поток, разделяющий адресное пространство.
+/// Возвращает PID потомка родителю, 0 — клону. 15.5 строка 4: ядро даёт
+/// клону собственный стек (копию стека родителя с guard-страницей), кадры
+/// потоков не затирают друг друга; указатели на локальные переменные
+/// родителя по-прежнему указывают в его стек. Завершение потока —
+/// [`thread_exit`], стек при этом возвращается ядру.
 pub fn clone() -> i64 {
     syscall0(SYS_CLONE)
 }
@@ -352,14 +356,60 @@ impl Write for Stderr {
     }
 }
 
+/// Буфер одного форматированного вывода: строка уходит одним write,
+/// иначе журнал ядра (netd и др.) вклинивается между кусками println!
+/// и ломает строку в консоли/serial (tcpdemo: echoed ... bytes).
+struct PrintBuf {
+    fd: u64,
+    buf: [u8; 1024],
+    len: usize,
+}
+
+impl PrintBuf {
+    fn flush(&mut self) {
+        if self.len > 0 {
+            let _ = io::write_all_fd(self.fd, &self.buf[..self.len]);
+            self.len = 0;
+        }
+    }
+}
+
+impl Write for PrintBuf {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let mut bytes = s.as_bytes();
+        while !bytes.is_empty() {
+            if self.len == self.buf.len() {
+                self.flush();
+            }
+            let take = (self.buf.len() - self.len).min(bytes.len());
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+            bytes = &bytes[take..];
+        }
+        Ok(())
+    }
+}
+
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
-    let _ = Stdout.write_fmt(args);
+    let mut out = PrintBuf {
+        fd: STDOUT,
+        buf: [0; 1024],
+        len: 0,
+    };
+    let _ = out.write_fmt(args);
+    out.flush();
 }
 
 #[doc(hidden)]
 pub fn _eprint(args: fmt::Arguments) {
-    let _ = Stderr.write_fmt(args);
+    let mut out = PrintBuf {
+        fd: STDERR,
+        buf: [0; 1024],
+        len: 0,
+    };
+    let _ = out.write_fmt(args);
+    out.flush();
 }
 
 #[macro_export]
@@ -742,6 +792,46 @@ pub fn recv(fd: u64, buf: &mut [u8]) -> i64 {
     syscall3(SYS_RECV, fd, buf.as_mut_ptr() as u64, buf.len() as u64)
 }
 
+// ---- 15.5 row15: IPv6-сокеты и poll нескольких FD ----
+
+/// Создаёт UDP-сокет AF_INET6.
+pub fn socket_udp6() -> i64 {
+    syscall3(SYS_SOCKET, abi::sys::socket::AF_INET6, abi::sys::socket::SOCK_DGRAM, 0)
+}
+
+/// Создаёт TCP-сокет AF_INET6.
+pub fn socket_tcp6() -> i64 {
+    syscall3(SYS_SOCKET, abi::sys::socket::AF_INET6, abi::sys::socket::SOCK_STREAM, 0)
+}
+
+/// Отправляет датаграмму на IPv6-адрес.
+pub fn sendto6(fd: u64, data: &[u8], addr: [u8; 16], port: u16) -> i64 {
+    let dst = abi::sys::socket::SockAddr6 { addr, port, _pad: [0; 3] };
+    syscall4(SYS_SENDTO, fd, data.as_ptr() as u64, data.len() as u64, &dst as *const _ as u64)
+}
+
+/// Принимает датаграмму IPv6; `src` получает адрес отправителя.
+pub fn recvfrom6(fd: u64, buf: &mut [u8], src: &mut abi::sys::socket::SockAddr6) -> i64 {
+    syscall4(SYS_RECVFROM, fd, buf.as_mut_ptr() as u64, buf.len() as u64, src as *mut _ as u64)
+}
+
+/// Устанавливает TCP-соединение на IPv6-адрес.
+pub fn connect6(fd: u64, addr: [u8; 16], port: u16) -> i64 {
+    let dst = abi::sys::socket::SockAddr6 { addr, port, _pad: [0; 3] };
+    syscall2(SYS_CONNECT, fd, &dst as *const _ as u64)
+}
+
+/// Принимает TCP-соединение IPv6; `src` получает адрес клиента.
+pub fn accept6(fd: u64, src: &mut abi::sys::socket::SockAddr6) -> i64 {
+    syscall2(SYS_ACCEPT, fd, src as *mut _ as u64)
+}
+
+/// poll сразу нескольких дескрипторов: возвращает число готовых или -errno,
+/// `revents` каждой записи заполнены ядром.
+pub fn poll_multi(fds: &mut [abi::sys::poll::PollFd], timeout_ms: i64) -> i64 {
+    syscall3(SYS_POLL, fds.as_mut_ptr() as u64, fds.len() as u64, timeout_ms as u64)
+}
+
 // ─── WP2.1: сигналы ──────────────────────────────────────────────────────────
 
 /// Устанавливает обработчик сигнала. `handler` — адрес функции или SIG_DFL/SIG_IGN.
@@ -765,9 +855,38 @@ pub fn sigreturn() -> i64 {
 }
 
 /// Посылает сигнал `sig` процессу `pid` (sig=0 — проверка существования
-/// и права; WP10.6.2: свой uid или root, иначе `-EPERM`).
+/// и права; WP10.6.2: свой uid или root, иначе `-EPERM`). 15.5 строка 6:
+/// `pid = 0` — группа вызывающего, `pid < -1` — группа `-pid`,
+/// `pid = -1` — все пользовательские процессы, кроме вызывающего.
 pub fn kill_sig(pid: i64, sig: u32) -> i64 {
     syscall2(SYS_SIGSEND, pid as u64, u64::from(sig))
+}
+
+/// 15.5 строка 6: `setpgid(pid, pgid)` — группа процессов (0 — вызывающий
+/// или собственная группа цели).
+pub fn setpgid(pid: i64, pgid: i64) -> i64 {
+    syscall2(SYS_SETPGID, pid as u64, pgid as u64)
+}
+
+/// 15.5 строка 6: `getpgid(pid)` (0 — вызывающий).
+pub fn getpgid(pid: i64) -> i64 {
+    syscall1(SYS_GETPGID, pid as u64)
+}
+
+/// 15.5 строка 6: группа процессов вызывающего.
+pub fn getpgrp() -> i64 {
+    getpgid(0)
+}
+
+/// 15.5 строка 6: группа переднего плана tty (`fd` — стандартный поток).
+pub fn tcgetpgrp(fd: u64) -> i64 {
+    syscall1(SYS_TCGETPGRP, fd)
+}
+
+/// 15.5 строка 6: сделать группу `pgid` передним планом tty. Из фоновой
+/// группы — SIGTTOU (по умолчанию остановка группы).
+pub fn tcsetpgrp(fd: u64, pgid: i64) -> i64 {
+    syscall2(SYS_TCSETPGRP, fd, pgid as u64)
 }
 
 // ─── WP2.2: mmap / munmap / mprotect ─────────────────────────────────────────
@@ -806,6 +925,24 @@ pub fn load_so(path: &str) -> i64 {
     let base = syscall2(SYS_LOAD_SO, path.as_ptr() as u64, path.len() as u64);
     if base <= 0 {
         return base;
+    }
+    // 15.5 строка 7: IFUNC-слоты (IRELATIVE) заполняются раньше
+    // конструкторов: конструктор вправе вызывать ifunc-функцию. Резолвер
+    // вызывает этот процесс, ядро код ring 3 само не исполняет.
+    loop {
+        let mut pair = [0u64; 2];
+        let got = syscall1(SYS_SO_NEXT_IRELATIVE, pair.as_mut_ptr() as u64);
+        if got != 1 {
+            break;
+        }
+        // SAFETY: пара выдана ядром из очереди IRELATIVE загруженных .so;
+        // загрузчик проверил слот по образу и резолвер в исполняемом
+        // сегменте своего образа.
+        let resolver: extern "C" fn() -> u64 = unsafe { core::mem::transmute(pair[1] as usize) };
+        let resolved = resolver();
+        // Результат в слот пишет ядро: при `-z now` слот в read-only
+        // RELRO, ring 3 записать его не может.
+        syscall2(SYS_SO_STORE_IRELATIVE, pair[0], resolved);
     }
     loop {
         let init = syscall0(SYS_SO_NEXT_INIT);
@@ -879,22 +1016,44 @@ pub fn dup2(oldfd: u64, newfd: u64) -> i64 {
 
 // ─── WP5.5: куча процесса ───────────────────────────────────────────────────
 
-/// Куча процесса поверх `mmap`.
+/// Куча процесса поверх `mmap` (15.5 строка 4: WP5.5/5.6/5.8).
 ///
 /// * Малые блоки (до 2 КиБ) — 8 классов размеров (степени двойки от 16 Б),
 ///   списки свободных блоков; блоки нарезаются из арен по 64 КиБ. Блок класса
 ///   выровнен по своему размеру, поэтому выравнивание до размера класса
-///   соблюдается. Арены не возвращаются ядру, а переиспользуются.
+///   соблюдается. Арена, в которой не осталось живых блоков, возвращается
+///   ядру (`munmap`) сразу при освобождении последнего блока; одна пустая
+///   арена удерживается как запас, чтобы цикл alloc/free не дёргал ядро.
+///   [`heap::trim`] возвращает и её.
 /// * Крупные блоки — отдельный `mmap` на каждый; `dealloc` делает `munmap`,
-///   и память возвращается ядру.
+///   и память возвращается ядру. Выравнивание больше страницы поддерживается
+///   избыточным отображением: отображается `size + align`, указатель
+///   выравнивается вверх, база и длина отображения хранятся в двух словах
+///   перед блоком (страницы префикса не трогаются и RSS не растят).
+/// * Потоки: все операции сериализованы спин-замком; потоки clone имеют
+///   собственные стеки (ядро копирует стек родителя), поэтому параллельное
+///   выделение из нескольких потоков корректно, хотя и сериализуется.
 ///
-/// Процессы однопоточные; флаг-замок нужен, потому что `GlobalAlloc` обязан
-/// быть `Sync`. Обработчики сигналов не должны выделять память (как и в POSIX):
-/// повторный вход в аллокатор зациклится на замке.
+/// # Обработчики сигналов: выделение запрещено, безопасные альтернативы
+///
+/// Сигнал доставляется на выходе из любого trap, в том числе посреди
+/// операции аллокатора с захваченным замком. `Box`/`Vec`/`String`/`format!`
+/// из обработчика зациклятся на замке (как `malloc` в POSIX — не
+/// async-signal-safe). Вместо этого обработчик может:
+///
+/// 1. выставить `AtomicBool`/`AtomicU64` флаг, а память выделит основной
+///    цикл, увидев флаг;
+/// 2. записать байт в self-pipe (`write` — системный вызов, замка кучи не
+///    берёт) и обрабатывать событие в основном цикле через `poll_fd`;
+/// 3. взять блок из предвыделенного резерва [`heap::signal_reserve_alloc`]:
+///    16 блоков по 256 Б в BSS, захват — только атомарный CAS битовой карты,
+///    без замка, системных вызовов и выделения; освободить —
+///    [`heap::signal_reserve_free`]. Резерв конечен: исчерпание даёт null,
+///    обработчик обязан это пережить (счётчик потерянных событий).
 pub mod heap {
     use core::alloc::{GlobalAlloc, Layout};
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     use abi::sys::mman::{MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE};
 
@@ -903,17 +1062,73 @@ pub mod heap {
     const MAX_SMALL: usize = MIN_CLASS << (CLASSES - 1);
     const ARENA: usize = 64 * 1024;
     const PAGE: usize = 4096;
+    /// Предел таблицы арен: 1024 × 64 КиБ = 64 МиБ малых блоков (лимит
+    /// процесса по умолчанию); сверх — честный null, а не порча учёта.
+    const MAX_ARENAS: usize = 1024;
+
+    #[derive(Clone, Copy)]
+    struct Arena {
+        base: usize,
+        live: u32,
+    }
 
     struct State {
         /// Головы списков свободных блоков по классам (0 — пусто).
         free: [usize; CLASSES],
-        /// Текущая арена: следующий свободный байт и конец.
+        /// Текущая арена нарезки: база, следующий свободный байт и конец.
+        cur_base: usize,
         next: usize,
         end: usize,
-        /// Байт в аренах, живых крупных байт, неудачных `munmap`.
+        arenas: [Arena; MAX_ARENAS],
+        /// Байт в аренах, живых крупных байт, возвращено арен ядру,
+        /// неудачных `munmap`.
         arena_bytes: usize,
         large_bytes: usize,
+        returned_bytes: usize,
         munmap_failures: usize,
+    }
+
+    impl State {
+        fn arena_index(&self, ptr: usize) -> Option<usize> {
+            self.arenas.iter().position(|a| {
+                a.base != 0 && ptr >= a.base && ptr < a.base + ARENA
+            })
+        }
+
+        /// Вырезает из списков свободных блоков все блоки арены `base`:
+        /// после `munmap` они не должны выдаваться повторно.
+        fn purge_arena(&mut self, base: usize) {
+            for head in &mut self.free {
+                let mut link = head as *mut usize;
+                // SAFETY: список состоит из свободных блоков кучи; первое
+                // слово каждого — следующий; замок удерживается.
+                unsafe {
+                    while *link != 0 {
+                        let block = *link;
+                        if block >= base && block < base + ARENA {
+                            *link = *(block as *const usize);
+                        } else {
+                            link = block as *mut usize;
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Отмечает арену возвращённой; вызывающий делает `munmap` вне замка.
+        fn retire_arena(&mut self, index: usize) -> usize {
+            let base = self.arenas[index].base;
+            self.purge_arena(base);
+            self.arenas[index] = Arena { base: 0, live: 0 };
+            self.arena_bytes -= ARENA;
+            self.returned_bytes += ARENA;
+            if self.cur_base == base {
+                self.cur_base = 0;
+                self.next = 0;
+                self.end = 0;
+            }
+            base
+        }
     }
 
     /// Счётчики кучи (для тестов и диагностики).
@@ -921,6 +1136,8 @@ pub mod heap {
     pub struct Stats {
         pub arena_bytes: usize,
         pub large_bytes: usize,
+        /// Суммарно возвращено ядру байт опустевших арен.
+        pub returned_bytes: usize,
         pub munmap_failures: usize,
     }
 
@@ -937,10 +1154,13 @@ pub mod heap {
         lock: AtomicBool::new(false),
         state: UnsafeCell::new(State {
             free: [0; CLASSES],
+            cur_base: 0,
             next: 0,
             end: 0,
+            arenas: [Arena { base: 0, live: 0 }; MAX_ARENAS],
             arena_bytes: 0,
             large_bytes: 0,
+            returned_bytes: 0,
             munmap_failures: 0,
         }),
     };
@@ -954,13 +1174,29 @@ pub mod heap {
         Some((size.next_power_of_two().trailing_zeros() - MIN_CLASS.trailing_zeros()) as usize)
     }
 
-    fn large_len(layout: Layout) -> usize {
-        (layout.size().max(1) + PAGE - 1) & !(PAGE - 1)
+    fn round_page(n: usize) -> Option<usize> {
+        n.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1))
+    }
+
+    /// Длина отображения крупного блока: при выравнивании больше страницы —
+    /// с запасом под выравнивание и заголовок перед блоком.
+    fn large_len(layout: Layout) -> Option<usize> {
+        if layout.align() > PAGE {
+            round_page(layout.size().checked_add(layout.align())?)
+        } else {
+            round_page(layout.size().max(1))
+        }
     }
 
     fn map(len: usize) -> usize {
         let r = crate::mmap(0, len as u64, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, 0, 0);
         if r <= 0 { 0 } else { r as usize }
+    }
+
+    fn unmap(base: usize, len: usize) {
+        if crate::munmap(base as u64, len as u64) != 0 {
+            HEAP.with(|s| s.munmap_failures += 1);
+        }
     }
 
     impl Heap {
@@ -985,14 +1221,25 @@ pub mod heap {
         /// возвращённая память не инициализирована и принадлежит только ему.
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             let Some(class) = class_of(layout) else {
-                // Крупный блок: mmap выравнивает по странице, большее — не поддерживаем.
-                if layout.align() > PAGE {
+                let Some(len) = large_len(layout) else {
+                    return core::ptr::null_mut();
+                };
+                let base = map(len);
+                if base == 0 {
                     return core::ptr::null_mut();
                 }
-                let len = large_len(layout);
-                let ptr = map(len);
-                if ptr != 0 {
-                    self.with(|s| s.large_bytes += len);
+                self.with(|s| s.large_bytes += len);
+                if layout.align() <= PAGE {
+                    return base as *mut u8;
+                }
+                // Выравнивание больше страницы: блок — на границе align
+                // внутри отображения, база и длина — в словах перед ним.
+                let ptr = (base + 16 + layout.align() - 1) & !(layout.align() - 1);
+                // SAFETY: ptr-16 >= base (align > PAGE >= 16, base выровнена
+                // по странице), ptr + size <= base + len по построению len.
+                unsafe {
+                    *((ptr - 16) as *mut usize) = base;
+                    *((ptr - 8) as *mut usize) = len;
                 }
                 return ptr as *mut u8;
             };
@@ -1002,20 +1249,31 @@ pub mod heap {
                 if head != 0 {
                     // SAFETY: в свободном блоке первым словом лежит следующий.
                     s.free[class] = unsafe { *(head as *const usize) };
+                    if let Some(index) = s.arena_index(head) {
+                        s.arenas[index].live += 1;
+                    }
                     return head as *mut u8;
                 }
                 let mut at = (s.next + size - 1) & !(size - 1);
                 if s.next == 0 || at + size > s.end {
+                    let Some(slot) = s.arenas.iter().position(|a| a.base == 0) else {
+                        return core::ptr::null_mut();
+                    };
                     let arena = map(ARENA);
                     if arena == 0 {
                         return core::ptr::null_mut();
                     }
+                    s.arenas[slot] = Arena { base: arena, live: 0 };
                     s.arena_bytes += ARENA;
+                    s.cur_base = arena;
                     s.next = arena;
                     s.end = arena + ARENA;
                     at = arena;
                 }
                 s.next = at + size;
+                if let Some(index) = s.arena_index(at) {
+                    s.arenas[index].live += 1;
+                }
                 at as *mut u8
             })
         }
@@ -1025,15 +1283,37 @@ pub mod heap {
         /// после вызова.
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
             match class_of(layout) {
-                Some(class) => self.with(|s| {
-                    // SAFETY: блок принадлежит классу и больше не используется
-                    // вызывающим; первое слово хранит ссылку списка.
-                    unsafe { *(ptr as *mut usize) = s.free[class] };
-                    s.free[class] = ptr as usize;
-                }),
+                Some(class) => {
+                    let retire = self.with(|s| {
+                        // SAFETY: блок принадлежит классу и больше не
+                        // используется вызывающим; первое слово — ссылка.
+                        unsafe { *(ptr as *mut usize) = s.free[class] };
+                        s.free[class] = ptr as usize;
+                        let index = s.arena_index(ptr as usize)?;
+                        s.arenas[index].live = s.arenas[index].live.saturating_sub(1);
+                        // Опустевшая арена возвращается ядру; одна пустая
+                        // удерживается запасом против дёргания mmap/munmap.
+                        if s.arenas[index].live == 0 && s.arena_bytes > ARENA {
+                            Some(s.retire_arena(index))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(base) = retire {
+                        unmap(base, ARENA);
+                    }
+                }
                 None => {
-                    let len = large_len(layout);
-                    let failed = crate::munmap(ptr as u64, len as u64) != 0;
+                    let (base, len) = if layout.align() > PAGE {
+                        // SAFETY: заголовок записан alloc перед блоком.
+                        unsafe {
+                            (*((ptr as usize - 16) as *const usize),
+                             *((ptr as usize - 8) as *const usize))
+                        }
+                    } else {
+                        (ptr as usize, large_len(layout).unwrap_or(0))
+                    };
+                    let failed = crate::munmap(base as u64, len as u64) != 0;
                     self.with(|s| {
                         s.large_bytes -= len;
                         s.munmap_failures += usize::from(failed);
@@ -1045,7 +1325,118 @@ pub mod heap {
 
     /// Текущие счётчики кучи.
     pub fn stats() -> Stats {
-        HEAP.with(|s| Stats { arena_bytes: s.arena_bytes, large_bytes: s.large_bytes, munmap_failures: s.munmap_failures })
+        HEAP.with(|s| Stats {
+            arena_bytes: s.arena_bytes,
+            large_bytes: s.large_bytes,
+            returned_bytes: s.returned_bytes,
+            munmap_failures: s.munmap_failures,
+        })
+    }
+
+    /// Возвращает ядру все опустевшие арены, включая запасную. Вызывать
+    /// после фазы нагрузки, когда RSS важнее скорости следующего выделения.
+    /// Возвращает число возвращённых байт.
+    pub fn trim() -> usize {
+        let mut total = 0;
+        loop {
+            // Порциями: список баз не держим целиком на стеке потока.
+            let mut bases = [0usize; 32];
+            let count = HEAP.with(|s| {
+                let mut n = 0;
+                for index in 0..MAX_ARENAS {
+                    if n == bases.len() {
+                        break;
+                    }
+                    if s.arenas[index].base != 0 && s.arenas[index].live == 0 {
+                        bases[n] = s.retire_arena(index);
+                        n += 1;
+                    }
+                }
+                n
+            });
+            if count == 0 {
+                return total;
+            }
+            for &base in &bases[..count] {
+                unmap(base, ARENA);
+                total += ARENA;
+            }
+        }
+    }
+
+    // ─── Резерв для обработчиков сигналов ────────────────────────────────
+
+    /// Размер блока сигнального резерва.
+    pub const SIGNAL_RESERVE_BLOCK: usize = 256;
+    /// Число блоков сигнального резерва.
+    pub const SIGNAL_RESERVE_BLOCKS: usize = 16;
+
+    #[repr(C, align(16))]
+    struct ReserveBlocks([[u8; SIGNAL_RESERVE_BLOCK]; SIGNAL_RESERVE_BLOCKS]);
+
+    struct Reserve {
+        taken: AtomicU64,
+        blocks: UnsafeCell<ReserveBlocks>,
+    }
+
+    // SAFETY: блок выдаётся ровно одному владельцу через CAS бита taken;
+    // содержимое блока трогает только владелец.
+    unsafe impl Sync for Reserve {}
+
+    static RESERVE: Reserve = Reserve {
+        taken: AtomicU64::new(0),
+        blocks: UnsafeCell::new(ReserveBlocks([[0; SIGNAL_RESERVE_BLOCK]; SIGNAL_RESERVE_BLOCKS])),
+    };
+
+    /// Берёт блок из предвыделенного резерва. Async-signal-safe: только
+    /// атомарный CAS, без замка кучи, системных вызовов и выделения памяти —
+    /// можно вызывать из обработчика сигнала, даже если сигнал прервал
+    /// операцию аллокатора. Null — резерв исчерпан (все 16 блоков заняты).
+    /// Блок выровнен на 16, размер [`SIGNAL_RESERVE_BLOCK`], содержимое
+    /// не инициализировано. Освобождение — [`signal_reserve_free`].
+    pub fn signal_reserve_alloc() -> *mut u8 {
+        loop {
+            let taken = RESERVE.taken.load(Ordering::Acquire);
+            let free = !taken & ((1u64 << SIGNAL_RESERVE_BLOCKS) - 1);
+            if free == 0 {
+                return core::ptr::null_mut();
+            }
+            let index = free.trailing_zeros() as usize;
+            if RESERVE
+                .taken
+                .compare_exchange(taken, taken | (1u64 << index), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                // SAFETY: бит index захвачен этим вызовом, блок наш.
+                return unsafe { (*RESERVE.blocks.get()).0[index].as_mut_ptr() };
+            }
+        }
+    }
+
+    /// Возвращает блок резерва. Async-signal-safe (один атомарный AND).
+    ///
+    /// # Safety
+    /// `ptr` — блок из [`signal_reserve_alloc`], ещё не освобождённый и
+    /// больше не используемый. Чужие указатели и повторное освобождение
+    /// игнорируются (возвращается false), порчи резерва не происходит.
+    pub unsafe fn signal_reserve_free(ptr: *mut u8) -> bool {
+        let base = RESERVE.blocks.get() as usize;
+        let at = ptr as usize;
+        if at < base || at >= base + SIGNAL_RESERVE_BLOCK * SIGNAL_RESERVE_BLOCKS {
+            return false;
+        }
+        let offset = at - base;
+        if offset % SIGNAL_RESERVE_BLOCK != 0 {
+            return false;
+        }
+        let index = offset / SIGNAL_RESERVE_BLOCK;
+        RESERVE.taken.fetch_and(!(1u64 << index), Ordering::AcqRel) & (1u64 << index) != 0
+    }
+
+    /// Сколько блоков резерва свободно сейчас (диагностика и тесты).
+    pub fn signal_reserve_free_count() -> usize {
+        let taken = RESERVE.taken.load(Ordering::Acquire);
+        SIGNAL_RESERVE_BLOCKS - (taken & ((1u64 << SIGNAL_RESERVE_BLOCKS) - 1)).count_ones() as usize
     }
 }
 
@@ -1071,4 +1462,47 @@ pub fn thread_exit() -> ! {
 /// 0 — без лимита. Возвращает 0 или -errno.
 pub fn set_mem_limit(pages: u64) -> i64 {
     syscall1(SYS_SET_MEM_LIMIT, pages)
+}
+
+/// 15.5 строка 4 (WP5.8): снимок памяти своего процесса (`SYS_MEM_INFO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemInfo {
+    /// Отображённые пользовательские страницы адресного пространства
+    /// (RSS; у потоков clone пространство общее).
+    pub rss_pages: u64,
+    /// Пик RSS этой задачи с момента создания.
+    pub rss_peak_pages: u64,
+    /// Лимит страниц задачи (0 — без лимита; fork/clone наследуют).
+    pub mem_limit_pages: u64,
+}
+
+impl MemInfo {
+    pub fn rss_kib(&self) -> u64 { self.rss_pages * 4 }
+    pub fn rss_peak_kib(&self) -> u64 { self.rss_peak_pages * 4 }
+}
+
+/// 15.5 строка 16 (WP8.2): маска допустимых CPU задачи (`SYS_CPU_AFFINITY`).
+/// Четыре слова по 64 слота: бит `i` — логический CPU `i`. `pid` 0 — свой
+/// процесс. Ошибка — отрицательный errno (`-ESRCH` нет задачи, `-EPERM`
+/// чужая задача другого uid при записи, `-EINVAL` пустая/офлайн маска).
+pub fn cpu_affinity(pid: u64) -> Result<[u64; 4], i64> {
+    let mut mask = [0u64; 4];
+    let r = syscall3(SYS_CPU_AFFINITY, pid, affinity::GET, mask.as_mut_ptr() as u64);
+    if r != 0 { Err(r) } else { Ok(mask) }
+}
+
+/// Задаёт маску допустимых CPU; возвращает применённую маску (ядро
+/// пересекает запрошенную с онлайн-CPU и пишет результат обратно).
+pub fn set_cpu_affinity(pid: u64, mut mask: [u64; 4]) -> Result<[u64; 4], i64> {
+    let r = syscall3(SYS_CPU_AFFINITY, pid, affinity::SET, mask.as_mut_ptr() as u64);
+    if r != 0 { Err(r) } else { Ok(mask) }
+}
+
+/// Читает RSS, пик и лимит своего процесса. None — ядро отказало.
+pub fn mem_info() -> Option<MemInfo> {
+    let mut buf = [0u64; 3];
+    if syscall1(SYS_MEM_INFO, buf.as_mut_ptr() as u64) != 0 {
+        return None;
+    }
+    Some(MemInfo { rss_pages: buf[0], rss_peak_pages: buf[1], mem_limit_pages: buf[2] })
 }

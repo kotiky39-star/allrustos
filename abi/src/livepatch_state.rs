@@ -190,4 +190,35 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn drain_busy_regression_sequence() {
+        // Регрессия гостевого флака drain/BUSY (реестр 15.5/9): пока
+        // блокер держит drain, повторные apply/revert обязаны стабильно
+        // давать EBUSY и не двигать фазу; после чистого скана apply
+        // снова разрешён. Воспроизводимо на хосте без QEMU/таймингов.
+        let mut phase = P::Absent;
+        let step = |phase: P, event: E| match transition(phase, event) {
+            Transition::To(next) => next,
+            Transition::Refuse { code, reason } => {
+                panic!("{phase:?} + {event:?} refused {code}: {reason}")
+            }
+        };
+        phase = step(phase, E::Apply);
+        phase = step(phase, E::Revert { module: true });
+        assert_eq!(phase, P::Draining);
+        for _ in 0..3 {
+            for event in [E::Apply, E::Revert { module: true }, E::Revert { module: false }] {
+                match transition(phase, event) {
+                    Transition::Refuse { code, .. } => assert_eq!(code, errno::EBUSY),
+                    other => panic!("draining + {event:?} must be EBUSY, got {other:?}"),
+                }
+            }
+            phase = step(phase, E::DrainScan { blocked: true });
+            assert_eq!(phase, P::Draining);
+        }
+        phase = step(phase, E::DrainScan { blocked: false });
+        assert_eq!(phase, P::Absent);
+        assert_eq!(step(phase, E::Apply), P::Active);
+    }
 }

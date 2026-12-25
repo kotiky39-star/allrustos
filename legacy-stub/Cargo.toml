@@ -1,0 +1,18 @@
+[package]
+name = "legacy-stub"
+description = "Legacy BIOS-загрузчик QAH (15.5 строка 1): MBR+stage2, E820/VBE/FAT32, тот же BootInfo, что UEFI stub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "legacy-stub"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+abi = { path = "../abi" }
+
+[lints]
+workspace = true

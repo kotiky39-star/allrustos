@@ -99,6 +99,15 @@ pub struct Task {
     pub uid: u32,
     /// WP10.6.1: идентификатор группы процесса.
     pub gid: u32,
+    /// 15.5 строка 18: задача внутри copy_from/to_user — #PF копии можно
+    /// обслужить demand/COW fault-in (флаг в задаче, не per-CPU: копия
+    /// может мигрировать между CPU посреди rep movsb).
+    pub copy_faultin: bool,
+    /// 15.5 строка 6: группа процессов (job control). Наследуется при
+    /// spawn/fork/clone; shell ставит заданию собственную группу.
+    /// `u32::MAX` — внутренний маркер «собственная группа» до вставки
+    /// задачи, `insert_task` разрешает его в собственный pid до публикации.
+    pub pgid: Pid,
     pub name: String,
     pub kind: TaskKind,
     pub state: TaskState,
@@ -132,6 +141,10 @@ pub struct Task {
     /// указывает на его TP. Ручной `set_tls` блок не отменяет владение:
     /// блок освобождается при завершении потока в любом случае.
     pub tls_block: Option<TlsBlock>,
+    /// 15.5 строка 4: собственный стек потока clone `[base, end)` в общем
+    /// пространстве (копия стека родителя); освобождается при завершении
+    /// потока. У главного потока и процессов fork — None.
+    pub clone_stack: Option<(u64, u64)>,
     /// Открытые файлы.
     pub files: FileTable,
     /// Текущий каталог.
@@ -171,6 +184,10 @@ pub struct Task {
     alarm: crate::alarm::Alarm,
     /// Только до доставки на выходе из SYS_READ или SYS_SIGRETURN.
     pub restart_pipe_read: bool,
+    /// 15.5 row15: дополнительные ключи ожидания `poll` (первый ключ —
+    /// в `BlockedOnUntil`); `wake_on` будит по любому из них. Пусто вне
+    /// `wait_on_timeout_multi`.
+    pub wait_keys: Vec<u64>,
     /// WP2.1: стек сохранённых кадров обработчиков (для `sigreturn`).
     pub sig_frames: Vec<signal::SigCtx>,
     /// WP2.2: таблица mmap-областей.
@@ -205,6 +222,8 @@ pub struct TaskInfo {
     /// WP10.6.1: владелец задачи для `ps`.
     pub uid: u32,
     pub gid: u32,
+    /// 15.5 строка 6: группа процессов для `ps`.
+    pub pgid: Pid,
     pub name: String,
     pub kind: TaskKind,
     pub state: TaskState,
@@ -235,6 +254,9 @@ struct Scheduler {
     idle_count: usize,
     next_pid: Pid,
     foreground: Pid,
+    /// 15.5 строка 6: группа переднего плана tty (ввод, Ctrl+C/Ctrl+Z,
+    /// SIGTTIN). `foreground` — представитель группы (лидер задания).
+    foreground_pgid: Pid,
     gui_reaper: GuiReaper,
     #[cfg(feature = "wp116-statusd-restart")]
     status_lane: status_role::Gate<live_status::Peers>,
@@ -326,6 +348,12 @@ pub fn online_mask() -> CpuSet {
 pub fn affinity(pid: Pid) -> Option<CpuSet> {
     let guard = SCHED.lock();
     guard.as_ref()?.tasks.get(&pid).map(|t| t.affinity)
+}
+
+/// UID задачи (для проверки прав `SYS_CPU_AFFINITY`); None — нет задачи.
+pub fn task_uid(pid: Pid) -> Option<u32> {
+    let guard = SCHED.lock();
+    guard.as_ref()?.tasks.get(&pid).map(|t| t.uid)
 }
 
 /// WP8.2: задаёт маску допустимых CPU (пересекается с онлайн-маской).
@@ -529,6 +557,8 @@ pub fn init() {
         parent: IDLE_PID,
         uid: 0,
         gid: 0,
+        copy_faultin: false,
+        pgid: 0,
         name: String::from("idle"),
         kind: TaskKind::Kernel,
         state: TaskState::Running,
@@ -543,6 +573,7 @@ pub fn init() {
         fs_base: 0,
         tls_state: crate::ld::new_tls_state(),
         tls_block: None,
+        clone_stack: None,
         files: FileTable::new_std(),
         cwd: String::from("/"),
         env: None,
@@ -559,6 +590,7 @@ pub fn init() {
         pending: 0,
         alarm: crate::alarm::Alarm::DISARMED,
         restart_pipe_read: false,
+        wait_keys: Vec::new(),
         sig_frames: signal::new_frames(),
         vmas: VmaList::new(),
         libs: Vec::new(),
@@ -574,7 +606,7 @@ pub fn init() {
     let mut tasks = BTreeMap::new();
     tasks.insert(IDLE_PID, Box::new(idle));
     *SCHED.lock() = Some(Scheduler { tasks, next_pid: 1,
-        idle_count: 1, foreground: 0, gui_reaper: GuiReaper::default(),
+        idle_count: 1, foreground: 0, foreground_pgid: 0, gui_reaper: GuiReaper::default(),
         #[cfg(feature = "wp116-statusd-restart")]
         status_lane: status_role::Gate::new(crate::time::HZ),
     });
@@ -598,6 +630,8 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         parent: IDLE_PID,
         uid: 0,
         gid: 0,
+        copy_faultin: false,
+        pgid: 0,
         name: alloc::format!("idle-{}", id),
         kind: TaskKind::Kernel,
         state: TaskState::Running,
@@ -612,6 +646,7 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         fs_base: 0,
         tls_state: crate::ld::new_tls_state(),
         tls_block: None,
+        clone_stack: None,
         files: FileTable::new_std(),
         cwd: String::from("/"),
         env: None,
@@ -628,6 +663,7 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
         pending: 0,
         alarm: crate::alarm::Alarm::DISARMED,
         restart_pipe_read: false,
+        wait_keys: Vec::new(),
         sig_frames: signal::new_frames(),
         vmas: VmaList::new(),
         libs: Vec::new(),
@@ -646,6 +682,7 @@ pub fn register_ap_idle(id: u32) -> Result<Pid, i64> {
     let pid = sched.next_pid;
     sched.next_pid += 1;
     task.pid = pid;
+    task.pgid = pid;
     sched.tasks.insert(pid, Box::new(task));
     sched.idle_count += 1;
     pc.current_pid.store(pid, Ordering::Relaxed);
@@ -684,6 +721,15 @@ fn insert_task_inner(mut task: Task, foreground: bool, birth: Birth, _measure: b
     let pid = sched.next_pid;
     sched.next_pid += 1;
     task.pid = pid;
+    // 15.5 строка 6: группа процессов. `u32::MAX` — собственная группа
+    // задания shell; 0 — наследование от родителя, а если у родителя
+    // группы нет (idle/boot) — собственная группа; явный pgid стадий
+    // конвейера сохраняется как есть.
+    if task.pgid == u32::MAX {
+        task.pgid = pid;
+    } else if task.pgid == 0 {
+        task.pgid = sched.tasks.get(&task.parent).map(|t| t.pgid).filter(|&g| g != 0).unwrap_or(pid);
+    }
     task.state = TaskState::Ready;
     task.start_tick = crate::time::ticks();
     let home = task.home_cpu;
@@ -714,6 +760,7 @@ fn insert_task_inner(mut task: Task, foreground: bool, birth: Birth, _measure: b
     if birth == Birth::Init { sched.status_lane.register(pid, crate::time::ticks()); }
     if foreground {
         sched.foreground = pid;
+        sched.foreground_pgid = sched.tasks.get(&pid).map(|t| t.pgid).unwrap_or(0);
     }
     // WP1.1f-d: задача привязана к своему home_cpu; кладём в ЕГО runqueue.
     ready::with_queue(home as usize, |q| q.push_back(pid));
@@ -753,6 +800,8 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         parent: current_pid(),
         uid: 0,
         gid: 0,
+        copy_faultin: false,
+        pgid: 0,
         name: String::from(name),
         kind: TaskKind::Kernel,
         state: TaskState::Ready,
@@ -767,6 +816,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         fs_base: 0,
         tls_state: crate::ld::new_tls_state(),
         tls_block: None,
+        clone_stack: None,
         files: FileTable::new_std(),
         cwd: String::from("/"),
         env: None,
@@ -783,6 +833,7 @@ fn spawn_kernel_on(home_cpu: u32, affinity: CpuSet, name: &str, entry: extern "C
         pending: 0,
         alarm: crate::alarm::Alarm::DISARMED,
         restart_pipe_read: false,
+        wait_keys: Vec::new(),
         sig_frames: signal::new_frames(),
         vmas: VmaList::new(),
         libs: Vec::new(),
@@ -804,6 +855,11 @@ pub struct UserTaskSpec {
     /// WP10.6.1: креды нового процесса (наследуются от создателя).
     pub uid: u32,
     pub gid: u32,
+    /// 15.5 строка 6: группа процессов нового процесса. `None` — наследовать
+    /// группу родителя (fork/clone/spawn), `Some(0)` — собственная группа
+    /// (pgid = pid, задание shell), `Some(p)` — присоединиться к группе `p`
+    /// (стадии конвейера).
+    pub pgid: Option<Pid>,
     pub space: Arc<AddressSpace>,
     pub frame: TrapFrame,
     pub files: FileTable,
@@ -813,6 +869,13 @@ pub struct UserTaskSpec {
     /// WP11.1.3: состояние TLS процесса и блок главного потока.
     pub tls_state: SharedTlsState,
     pub tls_block: Option<TlsBlock>,
+    /// 15.5 строка 4: стек потока clone (см. Task::clone_stack).
+    pub clone_stack: Option<(u64, u64)>,
+    /// WP5.8: лимит страниц (fork/clone наследуют, новый процесс — default).
+    pub mem_limit: usize,
+    /// 15.5 строка 16: привязка к CPU наследуется от создателя
+    /// (spawn/fork/clone), а не сбрасывается на все онлайн CPU.
+    pub affinity: CpuSet,
     /// WP2.2/2.3: mmap-области и загруженные .so (fork наследует, новый процесс — пусто).
     pub vmas: VmaList,
     pub libs: Vec<LoadedSo>,
@@ -861,11 +924,28 @@ fn make_user_task(spec: UserTaskSpec, pin: Option<u32>) -> Result<Task, i64> {
         parent: spec.parent,
         uid: spec.uid,
         gid: spec.gid,
+        copy_faultin: false,
+        pgid: match spec.pgid { None => 0, Some(0) => u32::MAX, Some(p) => p },
         name: spec.name,
         kind: TaskKind::User,
         state: TaskState::Ready,
-        home_cpu: pin.unwrap_or_else(||percpu::current().cpu_id),
-        affinity: if let Some(slot)=pin {slot_bit(slot).ok_or(EINVAL)?} else {online_mask()},
+        home_cpu: match pin {
+            Some(slot) => slot,
+            None => {
+                let cur = percpu::current().cpu_id;
+                if spec.affinity.contains(cur) {
+                    cur
+                } else {
+                    spec.affinity.intersection(online_mask()).iter().next().unwrap_or(cur)
+                }
+            }
+        },
+        affinity: if let Some(slot)=pin {
+            slot_bit(slot).ok_or(EINVAL)?
+        } else {
+            let inherited = spec.affinity.intersection(online_mask());
+            if inherited == CpuSet::EMPTY { online_mask() } else { inherited }
+        },
         exited: false,
         is_idle: false,
         context: Arc::new(AtomicU64::new(context)),
@@ -875,6 +955,7 @@ fn make_user_task(spec: UserTaskSpec, pin: Option<u32>) -> Result<Task, i64> {
         fs_base: spec.fs_base,
         tls_state: spec.tls_state,
         tls_block: spec.tls_block,
+        clone_stack: spec.clone_stack,
         files: spec.files,
         cwd: spec.cwd,
         env: spec.env,
@@ -891,11 +972,12 @@ fn make_user_task(spec: UserTaskSpec, pin: Option<u32>) -> Result<Task, i64> {
         pending: 0,
         alarm: crate::alarm::Alarm::DISARMED,
         restart_pipe_read: false,
+        wait_keys: Vec::new(),
         sig_frames: signal::new_frames(),
         vmas: spec.vmas,
         libs: spec.libs,
         rss_peak: 0,
-        mem_limit: DEFAULT_MEM_LIMIT_PAGES,
+        mem_limit: spec.mem_limit,
         slice: TIME_SLICE,
         native_wake: NativeWake::Off,
         #[cfg(feature="wp87-exact")]
@@ -1187,6 +1269,64 @@ pub fn current_pid() -> Pid {
     percpu::current().current_pid.load(Ordering::Relaxed)
 }
 
+/// uid текущей задачи; `None` — планировщик ещё не запущен или задача
+/// не найдена (ранняя загрузка, доверенный контекст ядра). Для гейтов
+/// чувствительных файлов (15.5 строка 11): ring-3 всегда имеет задачу,
+/// поэтому `None` не может быть способом обхода из userland.
+pub fn current_uid() -> Option<u32> {
+    let guard = SCHED.lock();
+    let sched = guard.as_ref()?;
+    sched.tasks.get(&current_pid()).map(|t| t.uid)
+}
+
+/// Задача в снимке секции диагностики дампа (15.5 строка 11).
+#[derive(Clone, Copy, Default)]
+pub struct CrashTask {
+    pub pid: Pid,
+    pub parent: Pid,
+    pub uid: u32,
+    pub gid: u32,
+    /// Код состояния как в формате дампа | stopped << 8.
+    pub state: u32,
+    pub home_cpu: u32,
+    pub name: [u8; 32],
+}
+
+/// Снимок задач для дампа после остановки остальных CPU. Никакой кучи:
+/// пишет в готовый буфер вызывающего. Замок берётся только try_lock:
+/// если его держал остановленный CPU, таблица могла быть посреди
+/// мутации — возвращаем `None` (дамп честно отметит недоступность),
+/// а не рваные данные и не вечный спин. `Some((записано, всего))`.
+pub fn crash_tasks(out: &mut [CrashTask]) -> Option<(usize, usize)> {
+    let guard = SCHED.try_lock()?;
+    let sched = guard.as_ref()?;
+    let total = sched.tasks.len();
+    let mut n = 0;
+    for t in sched.tasks.values() {
+        if n >= out.len() {
+            break;
+        }
+        let state = match t.state {
+            TaskState::Ready => 0,
+            TaskState::Running => 1,
+            TaskState::Sleeping(_) => 2,
+            TaskState::BlockedKeyboard => 3,
+            TaskState::BlockedWait => 4,
+            TaskState::BlockedOn(_) | TaskState::BlockedOnUntil(..) => 5,
+            TaskState::Zombie(_) => 6,
+        } | if t.stopped { 0x100 } else { 0 };
+        let mut name = [0u8; 32];
+        let take = t.name.len().min(31);
+        name[..take].copy_from_slice(&t.name.as_bytes()[..take]);
+        out[n] = CrashTask {
+            pid: t.pid, parent: t.parent, uid: t.uid, gid: t.gid,
+            state, home_cpu: t.home_cpu, name,
+        };
+        n += 1;
+    }
+    Some((n, total))
+}
+
 /// Вид задачи (None — нет такой или уже zombie).
 pub fn task_kind(pid: Pid) -> Option<TaskKind> {
     let guard = SCHED.lock();
@@ -1203,12 +1343,70 @@ pub fn task_owner(pid: Pid) -> Option<(TaskKind, u32)> {
     (!matches!(task.state, TaskState::Zombie(_))).then_some((task.kind, task.uid))
 }
 
+/// 15.5 строка 18: текущая задача внутри copy_from/to_user? `None` —
+/// SCHED занят (обработчик #PF копии повторит инструкцию, если только
+/// копия не идёт под взятым SCHED — это различает per-CPU маркер).
+pub fn current_copy_faultin() -> Option<bool> {
+    let guard = SCHED.try_lock()?;
+    let sched = guard.as_ref()?;
+    let current = percpu::current().current_pid.load(Ordering::Relaxed);
+    sched.tasks.get(&current).map(|t| t.copy_faultin)
+}
+
 /// Выполняет `f` над текущей задачей (под замком; `f` не должна блокироваться).
 pub fn with_current<R>(f: impl FnOnce(&mut Task) -> R) -> R {
     let mut guard = SCHED.lock();
     let sched = guard.as_mut().expect("scheduler is not running");
     let current = percpu::current().current_pid.load(Ordering::Relaxed);
     f(sched.tasks.get_mut(&current).expect("current task vanished"))
+}
+
+/// 15.5 строка 3: применяет правку VMA ко всем потокам одного адресного
+/// пространства. У каждого потока своя копия списка (clone её копирует),
+/// broadcast держит копии одинаковыми; mm-мьютекс пространства сериализует
+/// сами операции mmap/munmap/mprotect между потоками.
+pub fn with_sibling_vmas(space: &Arc<AddressSpace>, mut f: impl FnMut(&mut VmaList)) {
+    let mut guard = SCHED.lock();
+    let Some(sched) = guard.as_mut() else { return };
+    for task in sched.tasks.values_mut() {
+        if task.space.as_ref().is_some_and(|s| Arc::ptr_eq(s, space)) {
+            f(&mut task.vmas);
+        }
+    }
+}
+
+/// 15.5 строка 3: снимает PTE страниц MAP_SHARED объекта со смещением
+/// `>= from_offset` во всех задачах (усечение файла: доступ за новым EOF
+/// обязан дать SIGBUS, а не читать старый кадр). VMA и страницы остаются:
+/// рост файла поднимет PTE обратно по #PF. Сбор под SCHED, снятие — вне
+/// его (TLB/фреймы под SCHED не трогаем дольше необходимого).
+pub fn zap_mapped(object_id: u64, from_offset: u64) {
+    let mut targets: Vec<(Arc<AddressSpace>, u64)> = Vec::new();
+    {
+        let mut guard = SCHED.lock();
+        let Some(sched) = guard.as_mut() else { return };
+        for task in sched.tasks.values() {
+            let Some(space) = &task.space else { continue };
+            for vma in &task.vmas.areas {
+                let Some(backing) = &vma.backing else { continue };
+                if !backing.shared || backing.object.id != object_id {
+                    continue;
+                }
+                for (i, page) in vma.pages.iter().enumerate() {
+                    if let Some(page) = page {
+                        if page.offset >= from_offset {
+                            targets.push((space.clone(), vma.start + i as u64 * 4096));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets.sort_by_key(|(space, virt)| (Arc::as_ptr(space) as usize, *virt));
+    targets.dedup_by(|a, b| Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1);
+    for (space, virt) in targets {
+        space.unmap_remote(virt);
+    }
 }
 
 /// WP5.8: проверяет лимит памяти текущего процесса — можно ли добавить `add_pages`
@@ -1232,6 +1430,17 @@ pub fn set_mem_limit(pages: usize) -> Result<(), i64> {
         }
         t.mem_limit = pages;
         Ok(())
+    })
+}
+
+/// 15.5 строка 4 (WP5.8): RSS текущей задачи для `SYS_MEM_INFO` —
+/// (отображённые пользовательские страницы, пик, лимит страниц).
+/// Пик актуализируется тем же замером, что отдаётся вызывающему.
+pub fn mem_info() -> (usize, usize, usize) {
+    with_current(|t| {
+        let rss = t.space.as_deref().map(|s| s.user_pages()).unwrap_or(0);
+        t.rss_peak = t.rss_peak.max(rss);
+        (rss, t.rss_peak, t.mem_limit)
     })
 }
 
@@ -1374,6 +1583,46 @@ pub fn wait_on_timeout(key: u64, deadline: u64, still: impl FnOnce() -> bool) ->
     block
 }
 
+/// 15.5 row15: как [`wait_on_timeout`], но ожидание будится по ЛЮБОМУ из
+/// `keys` (poll нескольких FD: два сокета, канал и клавиатура независимы).
+/// Ключи пишутся в задачу под тем же замком SCHED, под которым проверяется
+/// `still` и под которым работает `wake_on`, — пробуждение не теряется.
+pub fn wait_on_timeout_multi(keys: &[u64], deadline: u64, still: impl FnOnce() -> bool) -> bool {
+    let irq = cpu::irq_save();
+    let block = {
+        let mut guard = SCHED.lock();
+        match guard.as_mut() {
+            None => false,
+            Some(sched) => {
+                let current = percpu::current().current_pid.load(Ordering::Relaxed);
+                let task = sched.tasks.get_mut(&current).expect("current task vanished");
+                let interrupted = task.killed || signal::effective(task.pending, task.blocked, &task.actions) != 0;
+                if interrupted || task.is_idle || !still() || crate::time::ticks() >= deadline {
+                    false
+                } else {
+                    task.wait_keys.clear();
+                    task.wait_keys.extend_from_slice(keys);
+                    task.state = TaskState::BlockedOnUntil(keys.first().copied().unwrap_or(0), deadline);
+                    true
+                }
+            }
+        }
+    };
+    if block {
+        schedule();
+        // Сон кончился (событие/таймер/сигнал): ключи больше не наши.
+        let mut guard = SCHED.lock();
+        if let Some(sched) = guard.as_mut() {
+            let current = percpu::current().current_pid.load(Ordering::Relaxed);
+            if let Some(task) = sched.tasks.get_mut(&current) {
+                task.wait_keys.clear();
+            }
+        }
+    }
+    cpu::irq_restore(irq);
+    block
+}
+
 /// WP6.6: будит всех, кто ждёт в очереди `key`. Состояние меняется под тем же
 /// замком, под которым найдено (без гонки «собрал PID — разбудил»).
 pub fn wake_on(key: u64) {
@@ -1389,7 +1638,8 @@ pub fn wake_on_count(key: u64) -> usize {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else { return 0 };
         for task in sched.tasks.values_mut() {
-            let waiting = matches!(task.state, TaskState::BlockedOn(k) | TaskState::BlockedOnUntil(k, _) if k == key);
+            let waiting = matches!(task.state, TaskState::BlockedOn(k) | TaskState::BlockedOnUntil(k, _) if k == key)
+                || (matches!(task.state, TaskState::BlockedOnUntil(..)) && task.wait_keys.contains(&key));
             if waiting {
                 task.state = TaskState::Ready;
                 woke += 1;
@@ -1501,22 +1751,37 @@ pub enum WaitEvent {
     Blocked,
 }
 
+/// 15.5 строка 6: кого ждёт waitpid (POSIX): любого потомка, конкретного
+/// или потомков группы процессов.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WaitFilter {
+    Any,
+    Pid(Pid),
+    Group(Pid),
+}
+
 /// WP11.3.2: одна попытка waitpid под замком планировщика. Порядок событий
 /// одного потомка: выход важнее незабранных stop/continued (зомби забирается
 /// целиком), незабранная остановка сообщается раньше продолжения, даже если
 /// SIGCONT уже пришёл. Каждое stop/continued-событие сообщается один раз и
 /// только при соответствующем флаге; без флага оно сохраняется, а не теряется.
-pub fn wait_child(filter: Option<Pid>, options: u64) -> WaitEvent {
+pub fn wait_child(filter: WaitFilter, options: u64) -> WaitEvent {
     use abi::sys::wait::{WCONTINUED, WNOHANG, WUNTRACED};
     let mut guard = SCHED.lock();
     let Some(sched) = guard.as_mut() else { return WaitEvent::NoChildren };
     let parent = percpu::current().current_pid.load(Ordering::Relaxed);
     let block = options & WNOHANG == 0;
     #[cfg(feature = "wp116-statusd-restart")]
-    if block && filter.is_none() && live_status::owner_live(sched, parent) {
+    if block && filter == WaitFilter::Any && live_status::owner_live(sched, parent) {
         sched.status_lane.owner_wait(parent);
     }
-    let matches = |t: &Task| t.parent == parent && t.pid != parent && filter.is_none_or(|p| p == t.pid);
+    let matches = |t: &Task| {
+        t.parent == parent && t.pid != parent && match filter {
+            WaitFilter::Any => true,
+            WaitFilter::Pid(p) => p == t.pid,
+            WaitFilter::Group(g) => g == t.pgid,
+        }
+    };
     let zombie = sched
         .tasks
         .values()
@@ -1542,8 +1807,9 @@ pub fn wait_child(filter: Option<Pid>, options: u64) -> WaitEvent {
             return WaitEvent::Continued(task.pid);
         }
     }
+    let gui_filter = match filter { WaitFilter::Pid(p) => Some(p), _ => None };
     if !sched.tasks.values().any(|t| matches(t))
-        && !sched.gui_reaper.wait_when_empty(parent, filter, block)
+        && !sched.gui_reaper.wait_when_empty(parent, gui_filter, block)
     {
         return WaitEvent::NoChildren;
     }
@@ -1617,6 +1883,30 @@ pub fn replace_current_alarm(seconds: u64) -> Result<u64, i64> {
     })
 }
 
+/// 15.5 строка 6: хочет ли родитель `SIGCHLD` об остановке/продолжении
+/// потомка (`SA_NOCLDSTOP` отменяет только эти уведомления; о выходе
+/// SIGCHLD посылается всегда). Вызывать под SCHED.
+fn parent_wants_stop_sigchld(sched: &Scheduler, parent: Pid) -> bool {
+    sched.tasks.get(&parent).is_none_or(|t| {
+        t.actions[(signal::SIGCHLD - 1) as usize].flags & signal::SA_NOCLDSTOP == 0
+    })
+}
+
+/// 15.5 строка 6: уведомление родителя об остановке/продолжении потомка.
+/// Без `SA_NOCLDSTOP` — SIGCHLD (будит wait/waitpid); с ним SIGCHLD нет,
+/// но блокирующий waitpid всё равно будится, событие не теряется.
+fn notify_parent_stop(parent: Pid) {
+    let wants = {
+        let guard = SCHED.lock();
+        guard.as_ref().is_none_or(|sched| parent_wants_stop_sigchld(sched, parent))
+    };
+    if wants {
+        request_signal(parent, signal::SIGCHLD);
+    } else {
+        wake_task(parent, TaskState::BlockedWait);
+    }
+}
+
 /// WP11.3.1: останавливает текущую задачу из `signal::deliver` (SIGTSTP по
 /// умолчанию, дошедший до доставки) и переключается прочь. Возврат — после
 /// SIGCONT/SIGKILL, когда задача снова будет выбрана планировщиком.
@@ -1633,9 +1923,9 @@ pub fn stop_current(sig: u32) {
         newly.then_some(t.parent)
     });
     if let Some(parent) = parent {
-        // Родитель узнаёт об остановке: SIGCHLD будит его wait/waitpid
-        // (WP11.3.2: статус stopped забирается waitpid(WUNTRACED)).
-        request_signal(parent, signal::SIGCHLD);
+        // Родитель узнаёт об остановке (WP11.3.2: статус stopped забирается
+        // waitpid(WUNTRACED); SA_NOCLDSTOP — без SIGCHLD, см. notify).
+        notify_parent_stop(parent);
     }
     schedule();
 }
@@ -1666,9 +1956,12 @@ pub fn request_signal(pid: Pid, sig: u32) -> Option<TaskKind> {
         // Остановка: SIGSTOP нельзя перехватить/заблокировать (set_action и
         // set_mask это гарантируют); SIGTSTP останавливает только по
         // умолчанию и без блокировки, иначе идёт обычным путём в pending.
+        // 15.5 строка 6: SIGTTIN/SIGTTOU по умолчанию останавливают так же,
+        // как SIGTSTP; перехваченный/заблокированный/игнорируемый идёт
+        // обычным путём в pending (tty-слой решает про EIO до отправки).
         let stop = task.kind == TaskKind::User
             && (sig == signal::SIGSTOP
-                || (sig == signal::SIGTSTP
+                || (matches!(sig, signal::SIGTSTP | signal::SIGTTIN | signal::SIGTTOU)
                     && task.actions[(sig - 1) as usize].handler == signal::SIG_DFL
                     && task.blocked & bit == 0));
         if stop {
@@ -1703,7 +1996,9 @@ pub fn request_signal(pid: Pid, sig: u32) -> Option<TaskKind> {
                 notify_parent = Some(task.parent);
             }
             // POSIX: SIGCONT отменяет ожидающие стоп-сигналы.
-            task.pending &= !(1u64 << (signal::SIGTSTP - 1));
+            task.pending &= !((1u64 << (signal::SIGTSTP - 1))
+                | (1u64 << (signal::SIGTTIN - 1))
+                | (1u64 << (signal::SIGTTOU - 1)));
             task.pending |= bit;
             if was_stopped {
                 // Явный обработчик SIGCONT должен исполниться (WP11.5):
@@ -1804,7 +2099,7 @@ pub fn request_signal(pid: Pid, sig: u32) -> Option<TaskKind> {
         percpu::current().need_resched.store(true, Ordering::Relaxed);
     }
     if let Some(parent) = notify_parent {
-        request_signal(parent, signal::SIGCHLD);
+        notify_parent_stop(parent);
     }
     kind
 }
@@ -1869,16 +2164,111 @@ pub fn request_kill(pid: Pid, code: i32) -> Option<TaskKind> {
     kind
 }
 
-/// Процесс переднего плана (получает ввод с клавиатуры и Ctrl+C).
+/// Процесс переднего плана (представитель группы: получает ввод с
+/// клавиатуры и Ctrl+C/Ctrl+Z адресуются всей его группе).
 pub fn foreground() -> Pid {
     SCHED.lock().as_ref().map(|s| s.foreground).unwrap_or(0)
 }
 
-/// Назначает процесс переднего плана (0 — никого).
+/// 15.5 строка 6: группа переднего плана tty (0 — никого).
+pub fn foreground_pgid() -> Pid {
+    SCHED.lock().as_ref().map(|s| s.foreground_pgid).unwrap_or(0)
+}
+
+/// Назначает процесс переднего плана (0 — никого); группа переднего плана
+/// берётся из pgid задачи.
 pub fn set_foreground(pid: Pid) {
     if let Some(sched) = SCHED.lock().as_mut() {
         sched.foreground = pid;
+        sched.foreground_pgid = sched.tasks.get(&pid).map(|t| t.pgid).unwrap_or(0);
     }
+}
+
+/// 15.5 строка 6: назначает группу переднего плана tty (`tcsetpgrp`).
+/// Представителем становится лидер группы, если он жив, иначе любой её
+/// живой член. `false` — такой группы нет.
+pub fn set_foreground_group(pgid: Pid) -> bool {
+    let mut guard = SCHED.lock();
+    let Some(sched) = guard.as_mut() else { return false };
+    let member = sched.tasks.values()
+        .filter(|t| t.pgid == pgid && !t.is_idle && !matches!(t.state, TaskState::Zombie(_)))
+        .map(|t| t.pid)
+        .min_by_key(|&pid| pid != pgid);
+    match member {
+        Some(pid) => {
+            sched.foreground = pid;
+            sched.foreground_pgid = pgid;
+            true
+        }
+        None => false,
+    }
+}
+
+/// 15.5 строка 6: pgid задачи (`None` — задачи нет или она zombie).
+pub fn task_pgid(pid: Pid) -> Option<Pid> {
+    let guard = SCHED.lock();
+    let task = guard.as_ref()?.tasks.get(&pid)?;
+    (!matches!(task.state, TaskState::Zombie(_))).then_some(task.pgid)
+}
+
+/// 15.5 строка 6: живые члены группы процессов (без idle и zombie).
+pub fn group_members(pgid: Pid) -> Vec<Pid> {
+    let guard = SCHED.lock();
+    let Some(sched) = guard.as_ref() else { return Vec::new() };
+    sched.tasks.values()
+        .filter(|t| t.pgid == pgid && !t.is_idle && !matches!(t.state, TaskState::Zombie(_)))
+        .map(|t| t.pid)
+        .collect()
+}
+
+/// 15.5 строка 6: все живые пользовательские задачи, кроме вызывающего
+/// (цель `kill(-1, sig)`; право на каждую проверяет вызывающий слой).
+pub fn all_user_pids_except(caller: Pid) -> Vec<Pid> {
+    let guard = SCHED.lock();
+    let Some(sched) = guard.as_ref() else { return Vec::new() };
+    sched.tasks.values()
+        .filter(|t| t.kind == TaskKind::User && t.pid != caller && !t.is_idle
+            && !matches!(t.state, TaskState::Zombie(_)))
+        .map(|t| t.pid)
+        .collect()
+}
+
+/// 15.5 строка 6: `setpgid` от имени вызывающего `caller`. Цель — сам
+/// вызывающий или его потомок (`ESRCH` иначе, как POSIX); `pgid = 0` —
+/// собственная группа цели; явный pgid обязан равняться pid цели или
+/// существующей группе (`EINVAL` иначе). Задачи ядра извне не трогаем
+/// (`EPERM`). Сессий нет, поэтому проверок сессии и «потомок уже exec»
+/// (EACCES) нет — честный остаток строки 6.
+pub fn setpgid(caller: Pid, pid: Pid, pgid: Pid) -> Result<(), i64> {
+    use abi::sys::errno::{EINVAL, EPERM, ESRCH};
+    let target = if pid == 0 { caller } else { pid };
+    let mut guard = SCHED.lock();
+    let sched = guard.as_mut().ok_or(ESRCH)?;
+    let (parent, kind) = match sched.tasks.get(&target) {
+        Some(t) if !matches!(t.state, TaskState::Zombie(_)) && !t.is_idle => (t.parent, t.kind),
+        _ => return Err(ESRCH),
+    };
+    if target != caller && parent != caller {
+        return Err(ESRCH);
+    }
+    if kind == TaskKind::Kernel && target != caller {
+        return Err(EPERM);
+    }
+    let new_pgid = if pgid == 0 { target } else { pgid };
+    if new_pgid != target
+        && !sched.tasks.values().any(|t| t.pgid == new_pgid && !t.is_idle
+            && !matches!(t.state, TaskState::Zombie(_)))
+    {
+        return Err(EINVAL);
+    }
+    if let Some(t) = sched.tasks.get_mut(&target) {
+        t.pgid = new_pgid;
+    }
+    // Группа переднего плана следует за представителем, если он переехал.
+    if sched.foreground == target {
+        sched.foreground_pgid = new_pgid;
+    }
+    Ok(())
 }
 
 /// Снимок всех задач.
@@ -1897,6 +2287,7 @@ pub fn snapshot() -> Vec<TaskInfo> {
             parent: t.parent,
             uid: t.uid,
             gid: t.gid,
+            pgid: t.pgid,
             name: t.name.clone(),
             kind: t.kind,
             state: t.state,

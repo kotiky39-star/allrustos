@@ -1,0 +1,93 @@
+"""Реестр 15.5 строка 9: воспроизводимые регрессии известных флаков смоука.
+
+dumpcat tail: шаг `dumpcat: console tail` ищет в журнале строку хвоста
+консоли из дампа (`    | qah:/$ crash panic`). Если паттерн ослабить до
+голого приглашения с командой, шаг начнёт матчиться на исходное эхо
+команды `crash panic` из предыдущей загрузки и перестанет доказывать,
+что dumpcat реально напечатал хвост. Этот тест фиксирует различие на
+хосте, без QEMU.
+
+screendump: асинхронное завершение кадра покрыто test_wp124_capture.py
+(в make unit); здесь только строгий read_ppm на усечённом кадре.
+"""
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+from smoketest import DUMP_TAIL_PROMPT, cpuinfo_counters, idle_timer_quiet
+from wp124_visual import read_ppm
+
+
+def search(expect, text):
+    """Как smoketest: префикс re: — регулярка, поиск по журналу."""
+    assert expect.startswith("re:")
+    return re.search(expect[3:], text, re.MULTILINE)
+
+
+class DumpcatTail(unittest.TestCase):
+    def test_matches_dump_tail_line(self):
+        journal = (
+            "crash dump #1: kernel panic on cpu 0\n"
+            "  console tail (4096 bytes saved, last 12 lines):\n"
+            "    | qah:/$ crash panic\n"
+            "    | KERNEL PANIC: deliberate panic\n"
+        )
+        self.assertIsNotNone(search(DUMP_TAIL_PROMPT, journal))
+
+    def test_does_not_match_original_command_echo(self):
+        # Эхо команды в исходной загрузке — не доказательство dumpcat.
+        journal = "qah:/$ crash panic\nKERNEL PANIC: deliberate panic\n"
+        self.assertIsNone(search(DUMP_TAIL_PROMPT, journal))
+
+    def test_does_not_match_bare_prompt_or_other_command(self):
+        self.assertIsNone(search(DUMP_TAIL_PROMPT, "    | qah:/$ ls\n"))
+        self.assertIsNone(search(DUMP_TAIL_PROMPT, "    | qah:/$\n"))
+
+
+class ScreendumpStrict(unittest.TestCase):
+    def test_truncated_ppm_rejected(self):
+        # 608256 байт — объём из упавшего лога SMP=8 KVM (см.
+        # test_wp124_capture.py): строгий критерий не ослабляется.
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "frame.ppm"
+            path.write_bytes(b"P6\n1024 768\n255\n" + b"\x00" * 608256)
+            with self.assertRaises(ValueError):
+                read_ppm(path, 1024, 768)
+
+
+class IdleApTimerQuiet(unittest.TestCase):
+    """15.5 строка 17: парсер cpuinfo и критерий тихого простоя AP."""
+
+    SNAPSHOT = (
+        "interrupts 5000, syscalls 10, context switches 20\n"
+        "scale: cpu slots 256, apic mode x2apic, unremapped irq dest limit 254 (ioapic/msi 8-bit), online 2\n"
+        "cpu 0: apic 0 timer-ap 0 irqs 4000 ipi 3 switches 20\n"
+        "cpu 1: apic 1 timer-ap 42 irqs 9 ipi 7 switches 11\n"
+    )
+
+    def test_parse_snapshot(self):
+        self.assertEqual(cpuinfo_counters(self.SNAPSHOT), (5000, {0: 0, 1: 42}))
+
+    def test_parse_takes_last_snapshot(self):
+        later = self.SNAPSHOT.replace("interrupts 5000", "interrupts 5200").replace(
+            "timer-ap 42", "timer-ap 43")
+        self.assertEqual(cpuinfo_counters(self.SNAPSHOT + later), (5200, {0: 0, 1: 43}))
+
+    def test_quiet_window_passes(self):
+        self.assertTrue(idle_timer_quiet((5000, {0: 0, 1: 42}), (5150, {0: 0, 1: 44})))
+
+    def test_periodic_ap_tick_fails(self):
+        # Поведение до строки 17: ~100 AP-тиков за то же окно.
+        self.assertFalse(idle_timer_quiet((5000, {0: 0, 1: 42}), (5150, {0: 0, 1: 142})))
+
+    def test_short_window_fails(self):
+        self.assertFalse(idle_timer_quiet((5000, {0: 0, 1: 42}), (5050, {0: 0, 1: 42})))
+
+    def test_missing_snapshot_fails(self):
+        self.assertIsNone(cpuinfo_counters("no counters here\n"))
+        self.assertFalse(idle_timer_quiet(None, (5150, {0: 0, 1: 44})))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

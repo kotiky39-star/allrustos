@@ -51,9 +51,16 @@
 //! дебаунса hotplug и как страховка). Без MSI/MSI-X — честный опрос
 //! той же задачей, режим виден в shell `usb` (irq=msi/msi-x/polling).
 //!
-//! Ограничения 13.2.5: хабы (downstream-порты за hub class) не
-//! реализованы — устройство за хабом не перечислится; один вектор
-//! interrupter 0; реальное железо — WP13.1, этап не DONE.
+//! Подэтап 13.2.6 — USB-хабы (hub class 9, USB2): hub descriptor,
+//! питание и сброс downstream-портов, перечисление устройств за хабом
+//! (route string и TT в slot context, Evaluate Context Hub/Number of
+//! Ports для самого хаба), interrupt endpoint статуса портов +
+//! периодический rescan, hotplug за хабом и рекурсивное отключение
+//! поддерева. Вложенные хабы — до предела route string (5 уровней).
+//!
+//! Ограничения 13.2.6: SuperSpeed-хабы (hub descriptor 0x2A, Set Hub
+//! Depth) не реализованы — такой хаб честно не активируется; один
+//! вектор interrupter 0; реальное железо — WP13.1, этап не DONE.
 //!
 //! Все DMA-структуры — отдельные кадры frame-аллокатора (физически
 //! непрерывные, выровненные на страницу), доступ ядра — через HHDM,
@@ -61,6 +68,10 @@
 //! acquire-fence после совпадения cycle-бита события.
 
 use core::sync::atomic::{AtomicBool, Ordering};
+
+use abi::usb::{
+    parse_config_header, parse_device_descriptor, parse_hid_keyboard, parse_mass_storage,
+};
 
 use crate::arch::pci;
 use crate::memory::{frame, paging};
@@ -163,7 +174,10 @@ pub const MAX_PORTS: usize = 64;
 /// Одновременно перечисленных устройств (13.2.5): слотов контроллера
 /// включаем 16, устройств держим до 8 — с запасом для QEMU (8 портов)
 /// и типового ноутбука; лишнее подключение честно отклоняется в лог.
-pub const MAX_DEVICES: usize = 8;
+pub const MAX_DEVICES: usize = 12;
+/// Downstream-портов хаба обслуживаем не больше этого: route string
+/// хранит номер порта в ниббле (1..=15), порты старше не перечисляются.
+pub const MAX_HUB_PORTS: usize = 15;
 /// Дебаунс hotplug: CCS обязан держаться столько опросов задачи
 /// (5 мс) подряд, прежде чем порт сбрасывается и перечисляется.
 const HOTPLUG_DEBOUNCE_POLLS: u8 = 10;
@@ -255,25 +269,25 @@ pub struct DeviceEntry {
     pub msc_vendor: [u8; 8],
     pub msc_product: [u8; 16],
     pub msc_error: Option<&'static str>,
+    /// Хаб активен (13.2.6): downstream-порты питаются и сканируются.
+    pub hub_active: bool,
+    pub hub_ports: u8,
+    pub hub_error: Option<&'static str>,
 }
 
-/// HID boot-клавиатура из дескриптора конфигурации (для 13.2.3).
+/// HID boot-клавиатура / mass storage BOT из дескриптора конфигурации:
+/// типы и разбор — общий abi::usb (хост-тесты и фаззер, реестр 15.5/9).
+pub type HidStatus = abi::usb::HidKeyboard;
+pub type MscStatus = abi::usb::MassStorage;
+
+/// Hub-интерфейс из дескриптора конфигурации (13.2.6): interrupt IN
+/// endpoint статуса портов (bitmap изменений).
 #[derive(Clone, Copy)]
-pub struct HidStatus {
+pub struct HubStatus {
     pub interface: u8,
     pub ep_addr: u8,
     pub max_packet: u16,
     pub interval: u8,
-}
-
-/// Mass storage BOT-интерфейс из дескриптора конфигурации (13.2.4).
-#[derive(Clone, Copy)]
-pub struct MscStatus {
-    pub interface: u8,
-    pub ep_in: u8,
-    pub ep_out: u8,
-    pub max_packet_in: u16,
-    pub max_packet_out: u16,
 }
 
 /// Перечисленное устройство (13.2.2) для shell `usb`.
@@ -293,6 +307,13 @@ pub struct DeviceStatus {
     pub num_interfaces: u8,
     pub hid: Option<HidStatus>,
     pub msc: Option<MscStatus>,
+    pub hub: Option<HubStatus>,
+    /// Route string xHCI (0 — устройство прямо на root-порту).
+    pub route: u32,
+    /// Слот родительского хаба (0 — root-порт) и его downstream-порт
+    /// (0 — root-порт).
+    pub parent_slot: u8,
+    pub hub_port: u8,
 }
 
 /// Кольцо TRB производителя: страница, индекс записи, cycle-бит.
@@ -347,6 +368,40 @@ struct UsbDevice {
     msc_vendor: [u8; 8],
     msc_product: [u8; 16],
     msc_error: Option<&'static str>,
+    /// Уровень в дереве: 0 — root-порт, 1 — за одним хабом и т.д.
+    tier: u8,
+    /// Transaction Translator для FS/LS за HS-хабом (0 — не нужен).
+    tt_slot: u8,
+    tt_port: u8,
+    ttt: u8,
+    /// Устройство — хаб: Hub-бит и Number of Ports в slot context.
+    is_hub: bool,
+    mtt: bool,
+    hub_ports: u8,
+    hub_ttt: u8,
+    hub_ring: Ring,
+    hub_buf: u64,
+    hub_dci: u32,
+    hub_active: bool,
+    hub_trbs: [(u64, u64); HUB_REPORT_BUFFERS],
+    hub_error: Option<&'static str>,
+    /// Downstream-порт с неудавшимся перечислением (индекс = порт).
+    hub_port_failed: [bool; MAX_HUB_PORTS + 1],
+    hub_port_stable: [u8; MAX_HUB_PORTS + 1],
+}
+
+/// Параметры перечисления: root-порт или downstream-порт хаба.
+#[derive(Clone, Copy)]
+struct EnumParams {
+    root_port: usize,
+    speed: u32,
+    route: u32,
+    parent_slot: u8,
+    hub_port: u8,
+    tier: u8,
+    tt_slot: u8,
+    tt_port: u8,
+    ttt: u8,
 }
 
 struct Xhci {
@@ -384,6 +439,10 @@ struct Xhci {
     /// (HID-отчёт во время BOT): задача разберёт их в poll_events.
     stash: [Option<(u64, u32, u32)>; EVENT_STASH],
     stash_dropped: u64,
+    /// Bitmap хаба сообщил об изменении портов: нужен scan (13.2.6).
+    hub_change_pending: bool,
+    /// Проходов задачи с последнего периодического scan хабов.
+    hub_scan_age: u32,
     msi: bool,
     msix: bool,
     enum_error: Option<&'static str>,
@@ -655,6 +714,35 @@ impl Xhci {
         Self::ctx_write(ctx, byte_off + 4, (value >> 32) as u32);
     }
 
+    /// Записывает slot context в input context по полям устройства:
+    /// route string, скорость, Hub/MTT, Context Entries, root-порт,
+    /// Number of Ports (хаб), TT Hub Slot/Port и TTT (13.2.6).
+    fn write_slot_ctx(input_ctx: u64, ctx: u64, dev: &UsbDevice, entries: u32) {
+        let st = &dev.status;
+        Self::ctx_write(
+            input_ctx,
+            ctx,
+            (st.route & 0xF_FFFF)
+                | (st.speed << 20)
+                | (u32::from(dev.mtt) << 25)
+                | (u32::from(dev.is_hub) << 26)
+                | (entries << 27),
+        );
+        Self::ctx_write(
+            input_ctx,
+            ctx + 4,
+            ((st.port as u32 + 1) << 16)
+                | if dev.is_hub { u32::from(dev.hub_ports) << 24 } else { 0 },
+        );
+        Self::ctx_write(
+            input_ctx,
+            ctx + 8,
+            u32::from(dev.tt_slot)
+                | (u32::from(dev.tt_port) << 8)
+                | (u32::from(dev.ttt & 0x3) << 16),
+        );
+    }
+
     /// Сброс порта и ожидание PED. USB3-порт — warm reset (WPR),
     /// USB2 — обычный PR; без Supported Protocol пробуем PR.
     fn reset_port(&self, port: usize) -> Result<u32, &'static str> {
@@ -684,24 +772,72 @@ impl Xhci {
         Err("xhci: port reset timeout")
     }
 
-    /// Перечисление устройства на порту (13.2.2). Ошибка не фатальна
-    /// для загрузки: вызывающий записывает её в enum_error.
+    /// Перечисление устройства на root-порту (13.2.2). Ошибка не
+    /// фатальна для загрузки: вызывающий записывает её в enum_error.
     fn enumerate(&mut self, port: usize) -> Result<UsbDevice, &'static str> {
         let portsc = self.reset_port(port)?;
         let speed = (portsc >> 10) & 0xF;
         if speed == 0 {
             return Err("xhci: port speed unknown after reset");
         }
+        self.enumerate_common(EnumParams {
+            root_port: port,
+            speed,
+            route: 0,
+            parent_slot: 0,
+            hub_port: 0,
+            tier: 0,
+            tt_slot: 0,
+            tt_port: 0,
+            ttt: 0,
+        })
+    }
+
+    /// Перечисление устройства за хабом (13.2.6): сброс downstream-
+    /// порта уже сделан hub class запросами вызывающим, скорость —
+    /// из GET_PORT_STATUS. Route string дополняется нибблом порта,
+    /// TT назначается для FS/LS за HS-хабом (иначе наследуется).
+    fn enumerate_downstream(
+        &mut self,
+        parent_idx: usize,
+        hub_port: u8,
+        speed: u32,
+    ) -> Result<UsbDevice, &'static str> {
+        let Some(parent) = self.devices[parent_idx] else {
+            return Err("xhci: parent hub vanished before enumeration");
+        };
+        if parent.tier >= 5 || hub_port == 0 || hub_port as usize > MAX_HUB_PORTS {
+            return Err("xhci: hub depth/port beyond route string");
+        }
+        let route = parent.status.route | (u32::from(hub_port) << (4 * parent.tier));
+        let (tt_slot, tt_port, ttt) = if parent.status.speed == 3 && speed < 3 {
+            (parent.status.slot, hub_port, parent.hub_ttt)
+        } else {
+            (parent.tt_slot, parent.tt_port, parent.ttt)
+        };
+        self.enumerate_common(EnumParams {
+            root_port: parent.status.port,
+            speed,
+            route,
+            parent_slot: parent.status.slot,
+            hub_port,
+            tier: parent.tier + 1,
+            tt_slot,
+            tt_port,
+            ttt,
+        })
+    }
+
+    /// Enable Slot + адресация/дескрипторы; ошибка откатывает слот и
+    /// кадры, чтобы hotplug не утекал ресурсами.
+    fn enumerate_common(&mut self, params: EnumParams) -> Result<UsbDevice, &'static str> {
         let (code, slot) = self.command(0, 0, trb_type(TRB_TYPE_ENABLE_SLOT))?;
         if code != COMPLETION_SUCCESS || slot == 0 || slot > self.slots_enabled {
             return Err("xhci: Enable Slot failed");
         }
-        // Дальше любая ошибка обязана откатить слот и кадры: при
-        // hotplug неудачное перечисление не должно утекать ресурсами
-        // и блокировать повторное подключение того же порта.
         let mut frames = [0u64; 4];
         let mut nframes = 0usize;
-        match self.enumerate_addressed(port, speed, slot, &mut frames, &mut nframes) {
+        match self.enumerate_addressed(params, slot, &mut frames, &mut nframes) {
             Ok(dev) => Ok(dev),
             Err(e) => {
                 let _ = self.disable_slot(slot);
@@ -739,12 +875,13 @@ impl Xhci {
     /// записываются в `frames` для отката вызывающим при ошибке.
     fn enumerate_addressed(
         &mut self,
-        port: usize,
-        speed: u32,
+        params: EnumParams,
         slot: u8,
         frames: &mut [u64; 4],
         nframes: &mut usize,
     ) -> Result<UsbDevice, &'static str> {
+        let port = params.root_port;
+        let speed = params.speed;
         let mut alloc = |what: &'static str| -> Result<u64, &'static str> {
             let f = frame::alloc_zeroed().ok_or(what)?;
             frames[*nframes] = f;
@@ -775,10 +912,22 @@ impl Xhci {
         let fill_input = |add_flags: u32, ep0_max: u16| {
             Self::ctx_write(input_ctx, 0, 0); // drop flags
             Self::ctx_write(input_ctx, 4, add_flags);
-            // Slot context: скорость, Context Entries=1 (только EP0).
-            Self::ctx_write(input_ctx, ctx, (speed << 20) | (1 << 27));
+            // Slot context: route string, скорость, Context Entries=1
+            // (только EP0), root-порт, TT. Hub-бит хаба выставит
+            // Evaluate Context после hub descriptor (13.2.6).
+            Self::ctx_write(
+                input_ctx,
+                ctx,
+                (params.route & 0xF_FFFF) | (speed << 20) | (1 << 27),
+            );
             Self::ctx_write(input_ctx, ctx + 4, ((port as u32 + 1) << 16) as u32);
-            Self::ctx_write(input_ctx, ctx + 8, 0); // interrupter target 0
+            Self::ctx_write(
+                input_ctx,
+                ctx + 8,
+                u32::from(params.tt_slot)
+                    | (u32::from(params.tt_port) << 8)
+                    | (u32::from(params.ttt & 0x3) << 16),
+            );
             // EP0 context: CErr=3, тип Control, max packet, dequeue+DCS.
             let ep = input_ctx + 2 * ctx;
             Self::ctx_write(ep, 0, 0);
@@ -808,15 +957,15 @@ impl Xhci {
         if got < 18 {
             return Err("xhci: short device descriptor");
         }
-        let dev = read_dma(data_buf, 18);
-        if dev[0] != 18 || dev[1] != 1 {
+        let dev_bytes = read_dma(data_buf, 18);
+        let Some(dev) = parse_device_descriptor(&dev_bytes) else {
             return Err("xhci: bogus device descriptor");
-        }
-        let bcd_usb = u16::from_le_bytes([dev[2], dev[3]]);
+        };
+        let bcd_usb = dev.bcd_usb;
         let real_ep0 = if speed >= 4 {
-            1u16 << dev[7].min(9) // SS: bMaxPacketSize0 — степень двойки
+            1u16 << dev.ep0_max_packet_raw.min(9) // SS: bMaxPacketSize0 — степень двойки
         } else {
-            u16::from(dev[7])
+            u16::from(dev.ep0_max_packet_raw)
         };
         if real_ep0 != 0 && real_ep0 != ep0_max {
             ep0_max = real_ep0;
@@ -842,14 +991,13 @@ impl Xhci {
         if got < 9 {
             return Err("xhci: short configuration descriptor");
         }
-        let head = read_dma(data_buf, 9);
-        if head[0] != 9 || head[1] != 2 {
+        let head_bytes = read_dma(data_buf, 9);
+        // parse_config_header проверяет и тип, и wTotalLength 9..=1024;
+        // прежние две ошибки слиты в одну строку диагностики.
+        let Some(head) = parse_config_header(&head_bytes) else {
             return Err("xhci: bogus configuration descriptor");
-        }
-        let total = u16::from_le_bytes([head[2], head[3]]);
-        if total < 9 || total > 1024 {
-            return Err("xhci: configuration descriptor size out of bounds");
-        }
+        };
+        let total = head.total_len;
         let got = self.control_transfer(
             slot,
             &mut ep0_ring,
@@ -862,23 +1010,28 @@ impl Xhci {
         let cfg = read_dma(data_buf, total as usize);
         let hid = parse_hid_keyboard(&cfg);
         let msc = parse_mass_storage(&cfg);
+        let hub = parse_hub(&cfg);
 
         Ok(UsbDevice {
             status: DeviceStatus {
                 slot,
                 port,
                 speed,
-                vendor: u16::from_le_bytes([dev[8], dev[9]]),
-                product: u16::from_le_bytes([dev[10], dev[11]]),
+                vendor: dev.vendor,
+                product: dev.product,
                 bcd_usb,
-                class: dev[4],
-                subclass: dev[5],
-                protocol: dev[6],
+                class: dev.class,
+                subclass: dev.subclass,
+                protocol: dev.protocol,
                 ep0_max_packet: ep0_max,
-                config_value: head[5],
-                num_interfaces: head[4],
+                config_value: head.config_value,
+                num_interfaces: head.num_interfaces,
                 hid,
                 msc,
+                hub,
+                route: params.route,
+                parent_slot: params.parent_slot,
+                hub_port: params.hub_port,
             },
             input_ctx,
             device_ctx,
@@ -905,6 +1058,22 @@ impl Xhci {
             msc_vendor: [b' '; 8],
             msc_product: [b' '; 16],
             msc_error: None,
+            tier: params.tier,
+            tt_slot: params.tt_slot,
+            tt_port: params.tt_port,
+            ttt: params.ttt,
+            is_hub: false,
+            mtt: false,
+            hub_ports: 0,
+            hub_ttt: 0,
+            hub_ring: Ring::empty(),
+            hub_buf: 0,
+            hub_dci: 0,
+            hub_active: false,
+            hub_trbs: [(0, 0); HUB_REPORT_BUFFERS],
+            hub_error: None,
+            hub_port_failed: [false; MAX_HUB_PORTS + 1],
+            hub_port_stable: [0; MAX_HUB_PORTS + 1],
         })
     }
 
@@ -944,17 +1113,7 @@ impl Xhci {
         let ctx = self.ctx_size();
         Self::ctx_write(dev.input_ctx, 0, 0);
         Self::ctx_write(dev.input_ctx, 4, (1 << 0) | (1 << dci));
-        Self::ctx_write(
-            dev.input_ctx,
-            ctx,
-            (dev.status.speed << 20) | (entries << 27),
-        );
-        Self::ctx_write(
-            dev.input_ctx,
-            ctx + 4,
-            ((dev.status.port as u32 + 1) << 16) as u32,
-        );
-        Self::ctx_write(dev.input_ctx, ctx + 8, 0);
+        Self::write_slot_ctx(dev.input_ctx, ctx, &dev, entries);
         // Interval: HS/SS bInterval — степень двойки микрофреймов,
         // поле xHCI на единицу меньше; FS/LS bInterval — миллисекунды,
         // период 2^Interval * 125 мкс, аппроксимация fls(bInterval)+2.
@@ -1038,6 +1197,403 @@ impl Xhci {
         r.map(|_| ())
     }
 
+
+    /// Hub class запрос по EP0 хаба (копия устройства туда-обратно,
+    /// как в configure_*): SET/CLEAR_FEATURE порта и GET_PORT_STATUS.
+    fn hub_feature(&mut self, idx: usize, set: bool, feature: u16, port: u8) -> Result<(), &'static str> {
+        let Some(mut dev) = self.devices[idx] else {
+            return Err("xhci: hub vanished during feature request");
+        };
+        // bmRequestType 0x23: host-to-device, class, other (порт).
+        let r = self.control_transfer(
+            dev.status.slot,
+            &mut dev.ep0_ring,
+            Self::setup_packet(0x23, if set { 3 } else { 1 }, feature, u16::from(port), 0),
+            None,
+        );
+        self.devices[idx] = Some(dev);
+        r.map(|_| ())
+    }
+
+    /// GET_PORT_STATUS downstream-порта: (wPortStatus, wPortChange).
+    fn hub_port_status(&mut self, idx: usize, port: u8) -> Result<(u16, u16), &'static str> {
+        let Some(mut dev) = self.devices[idx] else {
+            return Err("xhci: hub vanished during port status");
+        };
+        let r = self.control_transfer(
+            dev.status.slot,
+            &mut dev.ep0_ring,
+            // 0xA3: device-to-host, class, other; GET_STATUS=0.
+            Self::setup_packet(0xA3, 0, 0, u16::from(port), 4),
+            Some((dev.data_buf, 4, true)),
+        );
+        let buf = dev.data_buf;
+        self.devices[idx] = Some(dev);
+        let got = r?;
+        if got < 4 {
+            return Err("xhci: short hub port status");
+        }
+        let raw = read_dma(buf, 4);
+        Ok((
+            u16::from_le_bytes([raw[0], raw[1]]),
+            u16::from_le_bytes([raw[2], raw[3]]),
+        ))
+    }
+
+    /// Подъём хаба (13.2.6): hub descriptor, Evaluate Context
+    /// (Hub-бит + Number of Ports + MTT), Configure Endpoint
+    /// interrupt IN статуса портов, питание downstream-портов.
+    /// SET_CONFIGURATION уже сделан в setup_device. SuperSpeed-хаб
+    /// (descriptor 0x2A/Set Hub Depth) честно не активируется.
+    fn configure_hub(&mut self, idx: usize) -> Result<(), &'static str> {
+        let Some(mut dev) = self.devices[idx] else {
+            return Err("xhci: no enumerated device for hub");
+        };
+        if dev.status.speed >= 4 {
+            return Err("xhci: SuperSpeed hub not supported (13.2.6 is USB2 hub)");
+        }
+        let slot = dev.status.slot;
+        // GET_DESCRIPTOR hub: wValue 0x2900, длина до 16 байт.
+        let got = self.control_transfer(
+            slot,
+            &mut dev.ep0_ring,
+            Self::setup_packet(0xA0, 6, 0x2900, 0, 16),
+            Some((dev.data_buf, 16, true)),
+        )?;
+        if got < 7 {
+            self.devices[idx] = Some(dev);
+            return Err("xhci: short hub descriptor");
+        }
+        let desc = read_dma(dev.data_buf, 16);
+        if desc[1] != 0x29 {
+            self.devices[idx] = Some(dev);
+            return Err("xhci: bogus hub descriptor type");
+        }
+        let ports = desc[2];
+        if ports == 0 {
+            self.devices[idx] = Some(dev);
+            return Err("xhci: hub descriptor reports zero ports");
+        }
+        let characteristics = u16::from_le_bytes([desc[3], desc[4]]);
+        dev.hub_ports = ports.min(MAX_HUB_PORTS as u8);
+        dev.hub_ttt = ((characteristics >> 5) & 0x3) as u8;
+        // bDeviceProtocol: 1 — один TT, 2 — несколько TT (MTT-бит).
+        dev.mtt = dev.status.protocol == 2;
+        dev.is_hub = true;
+        // Evaluate Context: только slot context (add flag A0).
+        let ctx = self.ctx_size();
+        Self::ctx_write(dev.input_ctx, 0, 0);
+        Self::ctx_write(dev.input_ctx, 4, 1 << 0);
+        Self::write_slot_ctx(dev.input_ctx, ctx, &dev, 1);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let (code, _) = self.command(
+            dev.input_ctx,
+            0,
+            trb_type(TRB_TYPE_EVALUATE_CONTEXT) | (u32::from(slot) << 24),
+        )?;
+        if code != COMPLETION_SUCCESS {
+            self.devices[idx] = Some(dev);
+            return Err("xhci: Evaluate Context (hub) failed");
+        }
+        // Interrupt IN endpoint статуса портов, если хаб его дал.
+        if let Some(hub) = dev.status.hub {
+            let alloc = |what: &'static str| frame::alloc_zeroed().ok_or(what);
+            dev.hub_ring = Ring::new(alloc("xhci: no memory for hub ring")?);
+            dev.hub_buf = alloc("xhci: no memory for hub status buffers")?;
+            let dci = u32::from(hub.ep_addr & 0x0F) * 2 + 1;
+            dev.hub_dci = dci;
+            Self::ctx_write(dev.input_ctx, 0, 0);
+            Self::ctx_write(dev.input_ctx, 4, (1 << 0) | (1 << dci));
+            Self::write_slot_ctx(dev.input_ctx, ctx, &dev, dci);
+            let interval: u32 = if dev.status.speed >= 3 {
+                u32::from(hub.interval.saturating_sub(1)).min(15)
+            } else {
+                (31 - u32::from(hub.interval.max(1)).leading_zeros()) + 2
+            };
+            let ep = dev.input_ctx + u64::from(dci + 1) * ctx;
+            Self::ctx_write(ep, 0, interval << 16);
+            Self::ctx_write(
+                ep,
+                4,
+                (3 << 1) | (7 << 3) | (u32::from(hub.max_packet) << 16),
+            );
+            Self::ctx_write64(ep, 8, dev.hub_ring.phys | 1);
+            Self::ctx_write(
+                ep,
+                16,
+                u32::from(hub.max_packet) | (u32::from(hub.max_packet) << 16),
+            );
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let (code, _) = self.command(
+                dev.input_ctx,
+                0,
+                trb_type(TRB_TYPE_CONFIGURE_ENDPOINT) | (u32::from(slot) << 24),
+            )?;
+            if code != COMPLETION_SUCCESS {
+                self.devices[idx] = Some(dev);
+                return Err("xhci: Configure Endpoint (hub) failed");
+            }
+            for i in 0..HUB_REPORT_BUFFERS {
+                let buf = dev.hub_buf + i as u64 * 64;
+                let trb = Self::enqueue(
+                    &mut dev.hub_ring,
+                    buf,
+                    u32::from(hub.max_packet.max(1)),
+                    trb_type(TRB_TYPE_NORMAL) | TRB_IOC,
+                );
+                dev.hub_trbs[i] = (trb, buf);
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            self.write32(self.doorbell + u64::from(slot) * 4, dci);
+        }
+        dev.hub_active = true;
+        let hub_ports = dev.hub_ports;
+        let pwr_good = desc[5];
+        self.devices[idx] = Some(dev);
+        // Питание downstream-портов (PORT_POWER=8) и ожидание
+        // bPwrOn2PwrGood * 2 мс спин-циклом (тиков при загрузке нет;
+        // QEMU питает мгновенно, железу даём запас как в reset_port).
+        for port in 1..=hub_ports {
+            self.hub_feature(idx, true, 8, port)?;
+        }
+        for _ in 0..u32::from(pwr_good).saturating_mul(400_000).min(4_000_000) {
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    /// Сброс downstream-порта хаба и скорость устройства за ним
+    /// (xHCI speed id из битов wPortStatus: low/high, иначе full).
+    fn hub_reset_port(&mut self, idx: usize, port: u8) -> Result<u32, &'static str> {
+        // PORT_RESET=4.
+        self.hub_feature(idx, true, 4, port)?;
+        for _ in 0..WAIT_LIMIT {
+            let (status, _change) = self.hub_port_status(idx, port)?;
+            if status & 0x0001 == 0 {
+                return Err("xhci: device disconnected during hub port reset");
+            }
+            // PORT_ENABLE=bit1, PORT_RESET=bit4: сброс завершён.
+            if status & 0x0010 == 0 && status & 0x0002 != 0 {
+                // Recovery после сброса, как у root-порта.
+                for _ in 0..200_000 {
+                    core::hint::spin_loop();
+                }
+                // Чистим change-биты сброса/подключения/включения.
+                for feature in [20u16, 16, 17] {
+                    let _ = self.hub_feature(idx, false, feature, port);
+                }
+                let speed = if status & 0x0200 != 0 {
+                    2 // low
+                } else if status & 0x0400 != 0 {
+                    3 // high
+                } else {
+                    1 // full
+                };
+                return Ok(speed);
+            }
+            core::hint::spin_loop();
+        }
+        Err("xhci: hub port reset timeout")
+    }
+
+    /// Перечисление и настройка устройства за хабом в свободную
+    /// ячейку devices. Возвращает индекс ячейки.
+    fn attach_downstream(
+        &mut self,
+        parent_idx: usize,
+        hub_port: u8,
+        speed: u32,
+    ) -> Result<usize, &'static str> {
+        let Some(idx) = self.devices.iter().position(|d| d.is_none()) else {
+            return Err("xhci: too many USB devices (MAX_DEVICES reached)");
+        };
+        let dev = self.enumerate_downstream(parent_idx, hub_port, speed)?;
+        self.devices[idx] = Some(dev);
+        self.setup_device(idx);
+        if let Some(dev) = self.devices[idx] {
+            crate::log_ok!(
+                "xhci: downstream attach root-port {} hub-slot {} hub-port {} slot {} speed={} vid:pid={:04x}:{:04x} class={:02x}/{:02x}/{:02x} route={:#x}{}",
+                dev.status.port + 1,
+                dev.status.parent_slot,
+                dev.status.hub_port,
+                dev.status.slot,
+                speed_name(dev.status.speed),
+                dev.status.vendor,
+                dev.status.product,
+                dev.status.class,
+                dev.status.subclass,
+                dev.status.protocol,
+                dev.status.route,
+                if dev.hid_active {
+                    " hid active"
+                } else if dev.msc_active {
+                    " mass storage active"
+                } else if dev.hub_active {
+                    " hub active"
+                } else {
+                    ""
+                }
+            );
+            if let Some(e) = dev.hid_error {
+                crate::log_warn!("xhci: HID setup failed: {}", e);
+            }
+            if let Some(e) = dev.msc_error {
+                crate::log_warn!("xhci: mass storage setup failed: {}", e);
+            }
+            if let Some(e) = dev.hub_error {
+                crate::log_warn!("xhci: hub setup failed: {}", e);
+            }
+        }
+        Ok(idx)
+    }
+
+    /// Scan downstream-портов одного хаба (13.2.6): подключение после
+    /// дебаунса (initial scan при подъёме — сразу) перечисляется,
+    /// отключение разбирает поддерево. Change-биты чистятся после
+    /// обработки, failed-порт не повторяется до отключения.
+    fn scan_hub(
+        &mut self,
+        idx: usize,
+        initial: bool,
+        out: &mut [(u8, bool, bool); 32],
+        n: &mut usize,
+    ) {
+        let Some(hub) = self.devices[idx] else { return };
+        if !hub.hub_active {
+            return;
+        }
+        let hub_slot = hub.status.slot;
+        for port in 1..=hub.hub_ports {
+            let Ok((status, change)) = self.hub_port_status(idx, port) else {
+                continue;
+            };
+            let connected = status & 0x0001 != 0;
+            let known = self.devices.iter().position(|d| {
+                d.map_or(false, |d| {
+                    d.status.parent_slot == hub_slot && d.status.hub_port == port
+                })
+            });
+            match (known, connected) {
+                (Some(child), false) => {
+                    if let Some(h) = self.devices[idx].as_mut() {
+                        h.hub_port_stable[port as usize] = 0;
+                        h.hub_port_failed[port as usize] = false;
+                    }
+                    self.detach_device(child, out, n);
+                }
+                (None, true) => {
+                    let failed = self.devices[idx]
+                        .map_or(true, |h| h.hub_port_failed[port as usize]);
+                    if !failed {
+                        let stable = if initial {
+                            HOTPLUG_DEBOUNCE_POLLS
+                        } else if let Some(h) = self.devices[idx].as_mut() {
+                            h.hub_port_stable[port as usize] =
+                                h.hub_port_stable[port as usize].saturating_add(1);
+                            h.hub_port_stable[port as usize]
+                        } else {
+                            0
+                        };
+                        // Хаб сам дебаунсит подключение (~100 мс по
+                        // USB spec), двух scan-ов достаточно.
+                        if stable >= 2 {
+                            if let Some(h) = self.devices[idx].as_mut() {
+                                h.hub_port_stable[port as usize] = 0;
+                            }
+                            let attached = self
+                                .hub_reset_port(idx, port)
+                                .and_then(|speed| self.attach_downstream(idx, port, speed));
+                            match attached {
+                                Ok(_) => {
+                                    if !initial {
+                                        self.attaches += 1;
+                                    }
+                                }
+                                Err(e) => {
+                                    if let Some(h) = self.devices[idx].as_mut() {
+                                        h.hub_port_failed[port as usize] = true;
+                                    }
+                                    self.enum_error = Some(e);
+                                    crate::log_warn!(
+                                        "xhci: downstream enumeration failed hub-slot {} hub-port {}: {}",
+                                        hub_slot,
+                                        port,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                (None, false) => {
+                    if let Some(h) = self.devices[idx].as_mut() {
+                        h.hub_port_stable[port as usize] = 0;
+                        h.hub_port_failed[port as usize] = false;
+                    }
+                }
+                (Some(_), true) => {}
+            }
+            // C_PORT_CONNECTION/ENABLE/SUSPEND/OVER_CURRENT/RESET.
+            for (bit, feature) in [(0u16, 16u16), (1, 17), (2, 18), (3, 19), (4, 20)] {
+                if change & (1 << bit) != 0 {
+                    let _ = self.hub_feature(idx, false, feature, port);
+                }
+            }
+            // Хаб мог исчезнуть вместе с родителем во время scan.
+            if self.devices[idx].map_or(true, |h| h.status.slot != hub_slot) {
+                return;
+            }
+        }
+    }
+
+    /// Scan всех активных хабов задачей: по bitmap-событию сразу и
+    /// периодически как страховка от потерянного события.
+    fn service_hubs(&mut self, out: &mut [(u8, bool, bool); 32], n: &mut usize) {
+        self.hub_scan_age = self.hub_scan_age.saturating_add(1);
+        if !self.hub_change_pending && self.hub_scan_age < 20 {
+            return;
+        }
+        self.hub_change_pending = false;
+        self.hub_scan_age = 0;
+        for idx in 0..MAX_DEVICES {
+            if self.devices[idx].map_or(false, |d| d.hub_active) {
+                self.scan_hub(idx, false, out, n);
+            }
+        }
+    }
+
+    /// Bitmap статуса портов хаба: содержимое не разбираем по битам —
+    /// авторитетен GET_PORT_STATUS в scan_hub; событие лишь будит
+    /// scan, буфер возвращается в кольцо endpoint.
+    fn handle_hub_event(&mut self, eparam: u64) -> bool {
+        for idx in 0..MAX_DEVICES {
+            let Some(mut dev) = self.devices[idx] else { continue };
+            if !dev.hub_active {
+                continue;
+            }
+            let Some(slot_idx) = dev.hub_trbs.iter().position(|&(t, _)| t == eparam) else {
+                continue;
+            };
+            let buf = dev.hub_trbs[slot_idx].1;
+            let max_packet = dev.status.hub.map_or(1, |h| h.max_packet.max(1));
+            let trb = Self::enqueue(
+                &mut dev.hub_ring,
+                buf,
+                u32::from(max_packet),
+                trb_type(TRB_TYPE_NORMAL) | TRB_IOC,
+            );
+            dev.hub_trbs[slot_idx] = (trb, buf);
+            let slot = dev.status.slot;
+            let dci = dev.hub_dci;
+            self.devices[idx] = Some(dev);
+            self.hub_change_pending = true;
+            core::sync::atomic::fence(Ordering::SeqCst);
+            self.write32(self.doorbell + u64::from(slot) * 4, dci);
+            return true;
+        }
+        false
+    }
+
     /// Подъём mass storage BOT (13.2.4): Configure Endpoint bulk
     /// IN/OUT, SCSI INQUIRY и READ CAPACITY(10). SET_CONFIGURATION
     /// уже сделан в init. Ошибка не фатальна для загрузки.
@@ -1066,17 +1622,7 @@ impl Xhci {
                 4,
                 (1 << 0) | (1 << dev.msc_in_dci) | (1 << dev.msc_out_dci),
             );
-            Self::ctx_write(
-                dev.input_ctx,
-                ctx,
-                (dev.status.speed << 20) | (entries << 27),
-            );
-            Self::ctx_write(
-                dev.input_ctx,
-                ctx + 4,
-                ((dev.status.port as u32 + 1) << 16) as u32,
-            );
-            Self::ctx_write(dev.input_ctx, ctx + 8, 0);
+            Self::write_slot_ctx(dev.input_ctx, ctx, &dev, entries);
             // Типы endpoints xHCI: bulk OUT=2, bulk IN=6; CErr=3.
             for (dci, ep_type, max_packet, ring) in [
                 (dev.msc_out_dci, 2u32, msc.max_packet_out, dev.msc_out_ring.phys),
@@ -1495,7 +2041,9 @@ impl Xhci {
         let mut n = 0;
         for i in 0..EVENT_STASH {
             if let Some((eparam, estatus, _)) = self.stash[i].take() {
-                self.handle_hid_event(eparam, estatus, out, &mut n);
+                if !self.handle_hub_event(eparam) {
+                    self.handle_hid_event(eparam, estatus, out, &mut n);
+                }
             }
         }
         loop {
@@ -1503,7 +2051,11 @@ impl Xhci {
                 break;
             };
             match (econtrol >> 10) & 0x3F {
-                EVT_TRANSFER => self.handle_hid_event(eparam, estatus, out, &mut n),
+                EVT_TRANSFER => {
+                    if !self.handle_hub_event(eparam) {
+                        self.handle_hid_event(eparam, estatus, out, &mut n);
+                    }
+                }
                 EVT_PORT_STATUS_CHANGE => {
                     self.port_changes += 1;
                 }
@@ -1522,7 +2074,8 @@ impl Xhci {
         let Some(dev) = self.devices[idx] else { return };
         let wants_hid = dev.status.hid.is_some();
         let wants_msc = dev.status.msc.is_some();
-        if !wants_hid && !wants_msc {
+        let wants_hub = dev.status.class == 9;
+        if !wants_hid && !wants_msc && !wants_hub {
             return;
         }
         match self.set_configuration(idx) {
@@ -1541,6 +2094,22 @@ impl Xhci {
                         }
                     }
                 }
+                if wants_hub {
+                    match self.configure_hub(idx) {
+                        Ok(()) => {
+                            // Устройства за хабом перечисляются сразу;
+                            // клавиш отпускать некому (детей ещё нет).
+                            let mut keys = [(0u8, false, false); 32];
+                            let mut n = 0;
+                            self.scan_hub(idx, true, &mut keys, &mut n);
+                        }
+                        Err(e) => {
+                            if let Some(d) = self.devices[idx].as_mut() {
+                                d.hub_error = Some(e);
+                            }
+                        }
+                    }
+                }
             }
             Err(e) => {
                 if let Some(d) = self.devices[idx].as_mut() {
@@ -1549,6 +2118,9 @@ impl Xhci {
                     }
                     if wants_msc {
                         d.msc_error = Some(e);
+                    }
+                    if wants_hub {
+                        d.hub_error = Some(e);
                     }
                 }
             }
@@ -1577,6 +2149,17 @@ impl Xhci {
         n: &mut usize,
     ) {
         let Some(dev) = self.devices[idx].take() else { return };
+        // Поддерево хаба разбирается раньше самого хаба (13.2.6):
+        // слоты детей отключаются, пока их родитель ещё известен.
+        if dev.is_hub {
+            loop {
+                let child = self.devices.iter().position(|d| {
+                    d.map_or(false, |d| d.status.parent_slot == dev.status.slot)
+                });
+                let Some(child) = child else { break };
+                self.detach_device(child, out, n);
+            }
+        }
         if dev.hid_active && dev.prev_report != [0; 8] {
             *n += decode_report(&dev.prev_report, &[0; 8], &mut out[*n..]);
         }
@@ -1591,6 +2174,8 @@ impl Xhci {
             dev.msc_in_ring.phys,
             dev.msc_out_ring.phys,
             dev.msc_buf,
+            dev.hub_ring.phys,
+            dev.hub_buf,
         ] {
             if f != 0 {
                 frame::free(f);
@@ -1598,12 +2183,15 @@ impl Xhci {
         }
         self.detaches += 1;
         crate::log_warn!(
-            "xhci: hotplug detach port {} slot {} vid:pid={:04x}:{:04x}{}",
+            "xhci: hotplug detach port {} slot {} vid:pid={:04x}:{:04x}{} route={:#x} parent-slot={} hub-port={}",
             dev.status.port + 1,
             dev.status.slot,
             dev.status.vendor,
             dev.status.product,
-            if disable.is_ok() { " slot disabled" } else { " (Disable Slot failed)" }
+            if disable.is_ok() { " slot disabled" } else { " (Disable Slot failed)" },
+            dev.status.route,
+            dev.status.parent_slot,
+            dev.status.hub_port
         );
     }
 
@@ -1618,10 +2206,13 @@ impl Xhci {
                 self.portsc_write(port, 0, PORTSC_CHANGES);
             }
             let connected = portsc & PORTSC_CCS != 0;
-            let known = self
-                .devices
-                .iter()
-                .position(|d| d.map_or(false, |d| d.status.port == port));
+            // Только root-устройство порта: устройства за хабом делят
+            // root-порт родителя и разбираются scan_hub (13.2.6).
+            let known = self.devices.iter().position(|d| {
+                d.map_or(false, |d| {
+                    d.status.port == port && d.status.parent_slot == 0
+                })
+            });
             match (known, connected) {
                 (Some(idx), false) => {
                     self.port_stable[port] = 0;
@@ -1751,6 +2342,9 @@ impl Xhci {
                     msc_vendor: d.msc_vendor,
                     msc_product: d.msc_product,
                     msc_error: d.msc_error,
+                    hub_active: d.hub_active,
+                    hub_ports: d.hub_ports,
+                    hub_error: d.hub_error,
                 });
             }
         }
@@ -1783,6 +2377,8 @@ impl Xhci {
 
 /// Буферов boot report в кольце HID endpoint одновременно.
 const HID_REPORT_BUFFERS: usize = 4;
+/// Буферов bitmap статуса портов в кольце hub endpoint одновременно.
+const HUB_REPORT_BUFFERS: usize = 2;
 
 /// HID usage -> скан-код набора 1 (+ признак префикса 0xE0).
 /// None — клавиша без пары в декодере PS/2 (пропускается честно).
@@ -1900,13 +2496,12 @@ fn read_dma(phys: u64, len: usize) -> [u8; 1024] {
     out
 }
 
-/// Разбор цепочки дескрипторов конфигурации: HID boot-клавиатура
-/// (interface class 3, subclass 1, protocol 1, alt 0) и её interrupt
-/// IN endpoint. Все длины проверяются, битая цепочка — None.
-fn parse_hid_keyboard(cfg: &[u8]) -> Option<HidStatus> {
+/// Разбор цепочки дескрипторов конфигурации: hub-интерфейс
+/// (class 9, alt 0) и его interrupt IN endpoint статуса портов.
+/// Все длины проверяются, битая цепочка — None.
+fn parse_hub(cfg: &[u8]) -> Option<HubStatus> {
     let mut off = 0usize;
-    let mut current_iface: Option<u8> = None;
-    let mut hid_iface: Option<u8> = None;
+    let mut hub_iface: Option<u8> = None;
     while off + 2 <= cfg.len() {
         let len = cfg[off] as usize;
         let ty = cfg[off + 1];
@@ -1916,88 +2511,24 @@ fn parse_hid_keyboard(cfg: &[u8]) -> Option<HidStatus> {
         let d = &cfg[off..off + len];
         match ty {
             4 if len >= 9 => {
-                // Interface: номер, alt, класс/подкласс/протокол.
-                current_iface = Some(d[2]);
-                if d[3] == 0 && d[5] == 3 && d[6] == 1 && d[7] == 1 {
-                    hid_iface = Some(d[2]);
-                } else if hid_iface == Some(d[2]) && d[3] != 0 {
-                    // Другой alt того же интерфейса — не наш endpoint дальше.
-                    current_iface = None;
+                if d[3] == 0 && d[5] == 9 {
+                    hub_iface = Some(d[2]);
+                } else if hub_iface == Some(d[2]) {
+                    hub_iface = None;
                 }
             }
             5 if len >= 7 => {
-                // Endpoint: адрес, атрибуты (interrupt=3), max packet, interval.
-                if current_iface.is_some()
-                    && current_iface == hid_iface
-                    && d[2] & 0x80 != 0
-                    && d[3] & 0x3 == 3
-                {
-                    return Some(HidStatus {
-                        interface: hid_iface.unwrap_or(0),
-                        ep_addr: d[2],
-                        max_packet: u16::from_le_bytes([d[4], d[5]]) & 0x7FF,
-                        interval: d[6],
-                    });
-                }
-            }
-            _ => {}
-        }
-        off += len;
-    }
-    None
-}
-
-
-/// Разбор цепочки дескрипторов конфигурации: mass storage BOT
-/// (interface class 8, subclass 6 SCSI, protocol 0x50, alt 0) и его
-/// bulk IN/OUT endpoints. Все длины проверяются, битая цепочка — None.
-fn parse_mass_storage(cfg: &[u8]) -> Option<MscStatus> {
-    let mut off = 0usize;
-    let mut msc_iface: Option<u8> = None;
-    let mut ep_in: Option<(u8, u16)> = None;
-    let mut ep_out: Option<(u8, u16)> = None;
-    while off + 2 <= cfg.len() {
-        let len = cfg[off] as usize;
-        let ty = cfg[off + 1];
-        if len < 2 || off + len > cfg.len() {
-            return None;
-        }
-        let d = &cfg[off..off + len];
-        match ty {
-            4 if len >= 9 => {
-                // Interface: новый интерфейс закрывает предыдущий набор
-                // endpoints, если пара bulk ещё не собрана целиком.
-                if d[3] == 0 && d[5] == 8 && d[6] == 6 && d[7] == 0x50 {
-                    msc_iface = Some(d[2]);
-                    ep_in = None;
-                    ep_out = None;
-                } else if msc_iface.is_some() && (ep_in.is_none() || ep_out.is_none()) {
-                    msc_iface = None;
-                    ep_in = None;
-                    ep_out = None;
-                }
-            }
-            5 if len >= 7 => {
-                // Endpoint: bulk (атрибуты & 3 == 2) текущего MSC-интерфейса.
-                if msc_iface.is_some() && d[3] & 0x3 == 2 {
+                if hub_iface.is_some() && d[2] & 0x80 != 0 && d[3] & 0x3 == 3 {
                     let max_packet = u16::from_le_bytes([d[4], d[5]]) & 0x7FF;
                     if max_packet == 0 {
                         return None;
                     }
-                    if d[2] & 0x80 != 0 {
-                        ep_in = Some((d[2], max_packet));
-                    } else {
-                        ep_out = Some((d[2], max_packet));
-                    }
-                    if let (Some((ia, ip)), Some((oa, op))) = (ep_in, ep_out) {
-                        return Some(MscStatus {
-                            interface: msc_iface.unwrap_or(0),
-                            ep_in: ia,
-                            ep_out: oa,
-                            max_packet_in: ip,
-                            max_packet_out: op,
-                        });
-                    }
+                    return Some(HubStatus {
+                        interface: hub_iface.unwrap_or(0),
+                        ep_addr: d[2],
+                        max_packet,
+                        interval: d[6],
+                    });
                 }
             }
             _ => {}
@@ -2133,6 +2664,8 @@ pub fn init() -> Result<Option<Status>, &'static str> {
         port_stable: [0; MAX_PORTS],
         stash: [None; EVENT_STASH],
         stash_dropped: 0,
+        hub_change_pending: false,
+        hub_scan_age: 0,
         msi: false,
         msix: false,
         enum_error: None,
@@ -2339,6 +2872,7 @@ pub extern "C" fn hid_task(_arg: u64) {
                 Some(x) => {
                     let mut n = x.poll_events(&mut keys);
                     x.service_ports(&mut keys, &mut n);
+                    x.service_hubs(&mut keys, &mut n);
                     n
                 }
                 None => 0,

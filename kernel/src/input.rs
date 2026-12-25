@@ -477,12 +477,16 @@ pub fn self_test() -> Result<&'static str, &'static str> {
 
 /// E2a: публикация мыши в очередь фокусного userland-окна (дедуп).
 fn publish_userland_mouse(mx: i32, my: i32, buttons: u8, pressed: u8) {
-    use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-    static LX: AtomicI32 = AtomicI32::new(i32::MIN);
-    static LY: AtomicI32 = AtomicI32::new(i32::MIN);
-    static LB: AtomicU32 = AtomicU32::new(u32::MAX);
-    let moved = LX.load(Ordering::Relaxed) != mx || LY.load(Ordering::Relaxed) != my;
-    let bch = LB.load(Ordering::Relaxed) != buttons as u32;
+    use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+    // Не i32::MIN/u32::MAX сентинелы: соседние статики 0x80000000,0xffffffff
+    // складываются в qword link-base и check_kernel_relocs видит «указатель».
+    static SEEN: AtomicBool = AtomicBool::new(false);
+    static LX: AtomicI32 = AtomicI32::new(0);
+    static LY: AtomicI32 = AtomicI32::new(0);
+    static LB: AtomicU32 = AtomicU32::new(0);
+    let seen = SEEN.swap(true, Ordering::Relaxed);
+    let moved = !seen || LX.load(Ordering::Relaxed) != mx || LY.load(Ordering::Relaxed) != my;
+    let bch = !seen || LB.load(Ordering::Relaxed) != buttons as u32;
     if !moved && !bch { return; }
     // E2b: маршрут по окну ПОД КУРСОРОМ (не по фокусу). Координаты — локальные
     // для окна (surface coords, ровно то, что ждёт window_fill). Движение шлём

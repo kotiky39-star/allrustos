@@ -14,6 +14,8 @@ pub mod boot;
 // WP16.3: opt-in observation of the GPT volume EFI read kernel.elf from.
 pub mod boot_source;
 pub mod elf;
+// 15.5 строка 10: явный ABI модулей ядра (набор символов; docs/module-abi.md).
+pub mod module_abi;
 // Kernel-side WP9.4 bookkeeping contract; no public C ABI yet.
 pub mod module_alloc;
 pub mod module_heap;
@@ -30,6 +32,8 @@ pub mod kexec_check;
 // WP9.7.2: план перехода kexec — синтез карты памяти/BootInfo, staging с откатом.
 pub mod kexec_plan;
 pub mod net;
+// Реестр 15.5 строка 9: разбор USB-дескрипторов для xHCI и хост-тестов.
+pub mod usb;
 pub mod sys;
 // WP11.1.3: раскладка статического TLS variant II (PT_TLS, TPOFF/DTPMOD/DTPOFF).
 pub mod tls;

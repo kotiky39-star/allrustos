@@ -8,7 +8,10 @@
 //!   из текущего каталога и /bin (расширение .elf можно не писать);
 //! * программа переднего плана получает клавиатуру, Ctrl+C и Ctrl+Z
 //!   (WP11.3.3: SIGTSTP, остановленная программа становится заданием
-//!   `jobs`/`fg`/`bg`), оболочка ждёт её через `waitpid(WUNTRACED)`;
+//!   `jobs`/`fg`/`bg`; 15.5 строка 6: каждое задание — собственная группа
+//!   процессов, конвейер — одна группа, Ctrl+C/Z и fg/bg действуют на всю
+//!   группу, у приглашения передний план — сама оболочка), оболочка ждёт
+//!   её через `waitpid(WUNTRACED)`;
 //!   коды фоновых процессов собираются перед каждым приглашением.
 
 use alloc::format;
@@ -47,7 +50,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ("hexdump", "hexdump <file> [bytes]: hex view of a file"),
     ("df", "file system usage"),
     ("sync", "flush cached writes to disk"),
-    ("fsck", "check the volume, free lost clusters"),
+    ("fsck", "fsck [mountpoint]: check and repair the root or a mounted volume"),
+    ("mount", "mount [ram <dir>]: list mounts or mount a fresh RAM FAT16 volume"),
+    ("umount", "umount <dir>: safely unmount a mounted volume (EBUSY while open)"),
     ("clear", "clear the screen"),
     ("uptime", "time since boot and CPU load"),
     ("date", "current date and time (RTC)"),
@@ -65,7 +70,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("jobs", "list shell background jobs; jobs -c clears completed"),
     ("fg", "fg [%n]: continue a job in the foreground and wait for it"),
     ("bg", "bg [%n]: continue a stopped job in the background"),
-    ("kill", "kill [-SIG] <pid|%n...>: send a signal (default KILL; STOP/CONT/TSTP/TERM/INT/USR1/USR2)"),
+    ("kill", "kill [-SIG] <pid|-pgid|%n...>: send a signal (default KILL; STOP/CONT/TSTP/TTIN/TTOU/TERM/INT/USR1/USR2)"),
     ("run", "run <program> [args]: start an ELF program"),
     ("sleep", "sleep <ms>: pause the shell"),
     #[cfg(feature="wp87-witness")]
@@ -82,20 +87,23 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ping6", "ping6 [addr]: ICMPv6 echo (default gateway fec0::2)"),
     ("affinity", "affinity [pid [mask]]: show/set allowed CPUs"),
     ("lockbench", "lockbench: MCS vs ticket lock under load"),
-    ("irq", "irq: IRQ routing and per-CPU counters"),
+    ("irq", "irq [set <ahci|e1000|xhci|irqN> <cpu>|balance]: IRQ routing, retarget, balance"),
     ("usb", "usb [ls [path]|cat <path>]: xHCI status; read-only FAT on USB mass storage (WP13.2)"),
     ("liveram", "liveram: Live/RAM zero-write barrier status (WP13.1)"),
     ("acpi", "acpi: AML namespace, _S5/_PTS, SCI and power button (WP13.3)"),
-    ("nslookup", "nslookup <name> [server [port]]: resolve A record via DNS (default: DHCP server)"),
+    ("nslookup", "nslookup [-6] <name> [server [port]]: resolve A/AAAA via DNS (default: DHCP servers, fallback+cache)"),
     ("insmod", "insmod <file.ko>: load a kernel module"),
     ("rmmod", "rmmod <name>: unload a kernel module (frees pages and tables)"),
     ("lsmod", "list loaded kernel modules"),
     ("modcall", "modcall <module> <symbol>: call a u64 fn() exported by a module"),
+    ("modabi", "modabi: supported kernel-module ABI version and symbol set (docs/module-abi.md)"),
+    ("modsym", "modsym <module> <symbol>: address of a module export and its symbolized form"),
     ("livepatch", "livepatch [status|test|apply <module>|apply <fn> <mod>:<sym>|revert <fn>|stacks <fn|module>|sleep-spawn|sleep-call|sleep-wake|sleep-kill]: hot-swap kernel code (ABI-checked, WP9.2; sleeper bench WP9.3.1; stack scanner WP9.3.2; drain WP9.3.3; hardening WP9.3.4)"),
     ("kexec", "kexec --check <path>: validate a kernel image; kexec --stage <path>: build transition staging and roll it back, no transition (WP9.7.1/9.7.2)"),
     ("crash", "crash <bp|ud|pf|df|panic|hang-ap|stack-smash|marker>: exception/panic; hang-ap arms an IF=0 test; marker arms a heap page for dumpcat mem"),
     ("dumpcat", "dumpcat [clear|mem <phys> [len]]: show (or clear) the crash dump; mem reads saved RAM by physical address"),
     ("diskbench", "read 512 KiB with multi-sector commands and 64 KiB sector by sector"),
+    ("storage", "storage [test|check]: diag/counters; test = 1 MiB file, flush, cold raw read, out-of-range errors; check after cold reboot (15.5 row12)"),
     ("ktest", "ktest [name|all]: run kernel self-tests"),
     ("uname", "system information"),
     ("reboot", "restart the machine"),
@@ -457,11 +465,16 @@ impl Shell {
         let mut output = None;
         let mut pids = Vec::with_capacity(commands.len());
         // WP11.3.3: место в таблице заданий резервируем до запуска: Ctrl+Z
-        // остановит первую стадию (она foreground), и shell зарегистрирует
-        // её как stopped job вместо зависания в wait. Остальные стадии без
-        // групп процессов не останавливаются и соберутся reap_background.
+        // остановит всю группу конвейера (15.5 строка 6), и shell
+        // зарегистрирует первую стадию как stopped job вместо зависания
+        // в wait; fg продолжит группу целиком.
         let can_register = self.jobs.reserve_start().is_ok();
         tty::flush();
+        // 15.5 строка 6: весь конвейер — одна группа процессов. Потребители
+        // стартуют первыми, поэтому группу создаёт последняя стадия
+        // (Some(0) — собственная), остальные присоединяются к ней;
+        // представитель переднего плана — первая стадия.
+        let mut job_pgid: Option<Pid> = None;
         // Start consumers first. Each endpoint moves straight into its owner's
         // descriptor table: the shell never retains a spare writer that hides EOF.
         for (index, (path, args)) in commands.into_iter().enumerate().rev() {
@@ -474,8 +487,14 @@ impl Shell {
                 files.set(0, vfs::Handle::Pipe(read)).expect("stdin slot");
                 output = Some(write);
             }
-            match process::spawn_with_files(&path, &args, &self.cwd, files, index == 0) {
-                Ok(pid) => pids.push((pid, args[0].clone())),
+            let pgid = match job_pgid { None => Some(0), Some(g) => Some(g) };
+            match process::spawn_with_files(&path, &args, &self.cwd, files, index == 0, pgid) {
+                Ok(pid) => {
+                    if job_pgid.is_none() {
+                        job_pgid = Some(pid);
+                    }
+                    pids.push((pid, args[0].clone()));
+                }
                 Err(e) => {
                     drop(output);
                     for &(pid, _) in &pids {
@@ -507,13 +526,15 @@ impl Shell {
     /// Продолжение извне (WCONTINUED) ожидание не прерывает.
     fn wait_foreground(&mut self, pid: Pid, name: &str, can_register: bool) -> bool {
         let result = loop {
-            match process::waitpid(Some(pid),
+            match process::waitpid(scheduler::WaitFilter::Pid(pid),
                 abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
                 Ok(Some((_, status))) if abi::sys::wait::wifcontinued(status) => continue,
                 other => break other,
             }
         };
-        scheduler::set_foreground(0);
+        // У приглашения передний план — сама оболочка (15.5 строка 6):
+        // фоновое чтение tty получит SIGTTIN, а не ввод shell.
+        scheduler::set_foreground(scheduler::current_pid());
         match result {
             Ok(Some((_, status))) if abi::sys::wait::wifstopped(status) => {
                 let sig = abi::sys::wait::wstopsig(status);
@@ -569,11 +590,13 @@ impl Shell {
         // Foreground PID ставится при вставке задачи, до её первого запуска:
         // Ctrl+Z/Ctrl+C и tty-ввод с самого начала адресованы программе, а не
         // теряются в окне между spawn и set_foreground.
+        // 15.5 строка 6: задание — собственная группа процессов и в фоне,
+        // и на переднем плане (иначе Ctrl+C адресовался бы группе shell).
         let spawned = if background {
-            process::spawn(&path, &argv, &self.cwd)
+            process::spawn_with_files(&path, &argv, &self.cwd, vfs::FileTable::new_std(), false, Some(0))
         } else {
             tty::flush();
-            process::spawn_with_files(&path, &argv, &self.cwd, vfs::FileTable::new_std(), true)
+            process::spawn_with_files(&path, &argv, &self.cwd, vfs::FileTable::new_std(), true, Some(0))
         };
         let pid = match spawned {
             Ok(pid) => pid,
@@ -623,7 +646,7 @@ impl Shell {
         // accent/net/affinity) проверяют root в точке мутации, чтение
         // у них открыто; kill идёт через проверку владельца в process.
         const ROOT_ONLY: &[&str] = &[
-            "fsck", "kaslr", "screenshot", "crash", "dumpcat", "diskbench",
+            "fsck", "mount", "umount", "kaslr", "screenshot", "crash", "dumpcat", "diskbench",
             "insmod", "rmmod", "modcall", "livepatch", "kexec", "ktest",
             "wp86check", "demo", "lockbench", "pmsleepcheck",
             "idleirqcheck", "reboot", "shutdown", "poweroff", "halt",
@@ -665,7 +688,9 @@ impl Shell {
             "hexdump" | "xxd" => self.cmd_hexdump(args),
             "df" => self.cmd_df(),
             "sync" => self.cmd_sync(),
-            "fsck" => self.cmd_fsck(),
+            "fsck" => self.cmd_fsck(args),
+            "mount" => self.cmd_mount(args),
+            "umount" => self.cmd_umount(args),
             "clear" | "cls" => console::clear(),
             "uptime" => self.cmd_uptime(),
             "date" => {
@@ -712,11 +737,14 @@ impl Shell {
             "crash" => self.cmd_crash(args),
             "dumpcat" => self.cmd_dumpcat(args),
             "diskbench" => self.cmd_diskbench(),
+            "storage" => self.cmd_storage(args),
             "net" => self.cmd_net(args),
             "insmod" => self.cmd_insmod(args),
             "rmmod" => self.cmd_rmmod(args),
             "lsmod" => self.cmd_lsmod(),
             "modcall" => self.cmd_modcall(args),
+            "modabi" => self.cmd_modabi(),
+            "modsym" => self.cmd_modsym(args),
             "livepatch" => self.cmd_livepatch(args),
             "kexec" => self.cmd_kexec(args),
             "ktest" => self.cmd_ktest(args),
@@ -724,7 +752,7 @@ impl Shell {
             "ping6" => self.cmd_ping6(args),
             "affinity" => self.cmd_affinity(args),
             "lockbench" => self.cmd_lockbench(),
-            "irq" => self.cmd_irq(),
+            "irq" => self.cmd_irq(args),
             "usb" => self.cmd_usb(args),
             "liveram" => self.cmd_liveram(),
             "acpi" => self.cmd_acpi(args),
@@ -934,6 +962,9 @@ impl Shell {
                     cs,
                     stats.partition_start
                 );
+                for (point, source, label) in vfs::mount_list() {
+                    outln!(self, "{} '{}' on {} (fat16)", source, label, point);
+                }
                 outln!(self, "metadata cache: {} hits, {} misses", hits, misses);
                 outln!(self, "data cache: {} hits, {} misses", data_hits, data_misses);
                 for i in 0..4 {
@@ -955,13 +986,51 @@ impl Shell {
         }
     }
 
-    /// WP6.7: проверка тома вручную.
-    fn cmd_fsck(&mut self) {
-        match vfs::fsck() {
-            Ok((lost, cross)) => {
-                outln!(self, "fsck: {} lost cluster(s) freed, {} cross-link(s) found", lost, cross)
-            }
+    /// WP6.7 + строка 13: проверка и ремонт корня или смонтированного тома.
+    fn cmd_fsck(&mut self, args: &[&str]) {
+        let result = match args {
+            [] => vfs::fsck(),
+            [point] => vfs::fsck_at(&self.cwd, point),
+            _ => return errln!("usage: fsck [mountpoint]"),
+        };
+        match result {
+            Ok(report) => outln!(
+                self,
+                "fsck: {} lost cluster(s) freed, {} cross-link(s) repaired, {} directory repair(s)",
+                report.lost_freed, report.cross_links, report.dir_repairs
+            ),
             Err(e) => errln!("fsck: {}", errno::describe(e)),
+        }
+    }
+
+    /// Строка 13: таблица монтирования; `mount ram <dir>` — второй том.
+    fn cmd_mount(&mut self, args: &[&str]) {
+        match args {
+            [] => {
+                for line in vfs::proc_mounts().lines() {
+                    outln!(self, "{}", line);
+                }
+            }
+            [source, point] => match vfs::mount(&self.cwd, source, point) {
+                Ok(line) => outln!(self, "{}", line),
+                Err(e) => errln!("mount: {}: {}", point, errno::describe(e)),
+            },
+            _ => errln!("usage: mount [ram <dir>]"),
+        }
+    }
+
+    /// Строка 13: безопасное размонтирование; cwd внутри тома — EBUSY.
+    fn cmd_umount(&mut self, args: &[&str]) {
+        let [point] = args else {
+            return errln!("usage: umount <dir>");
+        };
+        let abs = vfs::resolve(&self.cwd, point);
+        if self.cwd == abs || self.cwd.starts_with(&format!("{abs}/")) {
+            return errln!("umount: {}: {}", point, errno::describe(errno::EBUSY));
+        }
+        match vfs::unmount(&self.cwd, point) {
+            Ok(()) => outln!(self, "umount: {} unmounted (synced, clean)", abs),
+            Err(e) => errln!("umount: {}: {}", point, errno::describe(e)),
         }
     }
 
@@ -1227,16 +1296,17 @@ impl Shell {
         let ticks = time::ticks().max(1);
         let tasks = scheduler::snapshot();
         let fg = scheduler::foreground();
-        outln!(self, "{:>4} {:>4} {:>5} {:>5}  {:<6} {:<7} {:>5} {:>9} {:>7} {:>7} {:>4}  NAME", "PID", "PPID", "UID", "GID", "TYPE", "STATE", "CPU%", "TIME", "RSS", "PEAK", "HOME");
+        outln!(self, "{:>4} {:>4} {:>5} {:>5} {:>5}  {:<6} {:<7} {:>5} {:>9} {:>7} {:>7} {:>4}  NAME", "PID", "PPID", "UID", "GID", "PGID", "TYPE", "STATE", "CPU%", "TIME", "RSS", "PEAK", "HOME");
         for t in tasks {
             let life = ticks.saturating_sub(t.start_tick).max(1);
             outln!(
                 self,
-                "{:>4} {:>4} {:>5} {:>5}  {:<6} {:<7} {:>5} {:>9} {:>5}K {:>5}K {:>4}  {}{}",
+                "{:>4} {:>4} {:>5} {:>5} {:>5}  {:<6} {:<7} {:>5} {:>9} {:>5}K {:>5}K {:>4}  {}{}",
                 t.pid,
                 t.parent,
                 t.uid,
                 t.gid,
+                t.pgid,
                 if t.kind == TaskKind::User { "user" } else { "kernel" },
                 if t.stopped { "stopped" } else { t.state.label() },
                 (t.cpu_ticks * 100 / life).min(100),
@@ -1296,7 +1366,7 @@ impl Shell {
         // приниматься за новую остановку после нашего SIGCONT. Выход,
         // случившийся прямо сейчас, не теряем: задание помечается done.
         loop {
-            match process::waitpid(Some(pid), abi::sys::wait::WNOHANG
+            match process::waitpid(scheduler::WaitFilter::Pid(pid), abi::sys::wait::WNOHANG
                 | abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
                 Ok(Some((_, status))) if abi::sys::wait::wifexited(status) => {
                     let code = abi::sys::wait::wexitstatus(status);
@@ -1308,24 +1378,33 @@ impl Shell {
                 _ => break,
             }
         }
-        if let Err(e) = process::signal(pid, abi::sys::signals::SIGCONT) {
+        // 15.5 строка 6: SIGCONT всей группе задания; при fg сначала
+        // передний план, потом SIGCONT — иначе проснувшееся задание,
+        // читающее tty, остановит себя SIGTTIN.
+        let pgid = scheduler::task_pgid(pid).unwrap_or(pid);
+        if foreground {
+            outln!(self, "fg: %{} {}", id, name);
+            tty::flush();
+            scheduler::set_foreground(pid);
+        }
+        if let Err(e) = process::signal_target(-(pgid as i64), abi::sys::signals::SIGCONT) {
+            if foreground {
+                scheduler::set_foreground(scheduler::current_pid());
+            }
             return errln!("{}: %{}: {}", cmd, id, errno::describe(e));
         }
         if !foreground {
             outln!(self, "bg: %{} {} running in background", id, name);
             return;
         }
-        outln!(self, "fg: %{} {}", id, name);
-        tty::flush();
-        scheduler::set_foreground(pid);
         let result = loop {
-            match process::waitpid(Some(pid), abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
+            match process::waitpid(scheduler::WaitFilter::Pid(pid), abi::sys::wait::WUNTRACED | abi::sys::wait::WCONTINUED) {
                 // Продолжение от нашего SIGCONT — ждём дальше.
                 Ok(Some((_, status))) if abi::sys::wait::wifcontinued(status) => continue,
                 other => break other,
             }
         };
-        scheduler::set_foreground(0);
+        scheduler::set_foreground(scheduler::current_pid());
         match result {
             Ok(Some((_, status))) if abi::sys::wait::wifstopped(status) => {
                 outln!(self, "[%{}] {} stopped (signal {})", id, name, abi::sys::wait::wstopsig(status));
@@ -1350,12 +1429,14 @@ impl Shell {
                     "STOP" => abi::sys::signals::SIGSTOP,
                     "CONT" => abi::sys::signals::SIGCONT,
                     "TSTP" => abi::sys::signals::SIGTSTP,
+                    "TTIN" => abi::sys::signals::SIGTTIN,
+                    "TTOU" => abi::sys::signals::SIGTTOU,
                     "TERM" => abi::sys::signals::SIGTERM,
                     "INT" => abi::sys::signals::SIGINT,
                     "USR1" => abi::sys::signals::SIGUSR1,
                     "USR2" => abi::sys::signals::SIGUSR2,
                     other => match other.parse::<u32>() {
-                        Ok(n) if (1..21).contains(&n) => n,
+                        Ok(n) if (1..23).contains(&n) => n,
                         _ => return errln!("kill: {}: unknown signal", first),
                     },
                 };
@@ -1364,32 +1445,29 @@ impl Shell {
             _ => (abi::sys::signals::SIGKILL, args),
         };
         if targets.is_empty() {
-            return errln!("usage: kill [-SIG] <pid|%n...>");
+            return errln!("usage: kill [-SIG] <pid|-pgid|%n...>");
         }
         for arg in targets {
-            let pid = if arg.starts_with('%') {
+            // 15.5 строка 6: отрицательная цель — группа процессов -pgid.
+            let target: i64 = if arg.starts_with('%') {
                 match self.resolve_job("kill", Some(arg)) {
-                    Some((_, pid, _)) => pid,
+                    Some((_, pid, _)) => i64::from(pid),
                     None => continue,
                 }
             } else {
-                match arg.parse::<Pid>() {
-                    Ok(pid) => pid,
-                    Err(_) => {
+                match arg.parse::<i64>() {
+                    Ok(target) if target != 0 => target,
+                    _ => {
                         errln!("kill: {}: not a pid", arg);
                         continue;
                     }
                 }
             };
-            let sent = if sig == abi::sys::signals::SIGKILL {
-                process::kill(pid)
-            } else {
-                process::signal(pid, sig)
-            };
+            let sent = process::signal_target(target, sig);
             match sent {
-                Ok(()) if sig == abi::sys::signals::SIGKILL => outln!(self, "kill: sent to {}", pid),
-                Ok(()) => outln!(self, "kill: signal {} sent to {}", sig, pid),
-                Err(e) => errln!("kill: {}: {}", pid, errno::describe(e)),
+                Ok(()) if sig == abi::sys::signals::SIGKILL => outln!(self, "kill: sent to {}", target),
+                Ok(()) => outln!(self, "kill: signal {} sent to {}", sig, target),
+                Err(e) => errln!("kill: {}: {}", target, errno::describe(e)),
             }
         }
     }
@@ -1460,6 +1538,28 @@ impl Shell {
             None => outln!(self, "e1000 msi: vector {:#x}, {} interrupts", interrupts::VECTOR_E1000, crate::net::irq_count()),
         }
         outln!(self, "tlb epoch: {}", crate::tlb::epoch());
+        // 15.5 строка 17: масштаб штатного профиля и честные пределы
+        // адресации рядом, чтобы 256 слотов не читались как обещание
+        // 256 адресатов внешних IRQ без interrupt remapping.
+        outln!(
+            self,
+            "scale: cpu slots {}, apic mode {}, unremapped irq dest limit 254 (ioapic/msi 8-bit), online {}",
+            percpu::CPU_SLOTS,
+            interrupts::apic::mode_name(),
+            crate::smp::online_cpus()
+        );
+        percpu::for_each_cpu(|pc| {
+            outln!(
+                self,
+                "cpu {}: apic {} timer-ap {} irqs {} ipi {} switches {}",
+                pc.cpu_id,
+                pc.apic_id(),
+                pc.timer_ap_received.load(Ordering::Relaxed),
+                pc.irqs.load(Ordering::Relaxed),
+                pc.ipi_received.load(Ordering::Relaxed),
+                pc.context_switches.load(Ordering::Relaxed)
+            );
+        });
     }
 
     fn cmd_colors(&mut self) {
@@ -1607,7 +1707,7 @@ impl Shell {
                 desktop::push_notification(&format!("lkm: {} loaded", m.name));
                 outln!(
                     self,
-                    "lkm: {} loaded at {:#x}-{:#x} (slot {}): {} pages, {} relocations, {} imported symbols, {} RELRO page(s); dependencies: {}",
+                    "lkm: {} loaded at {:#x}-{:#x} (slot {}): {} pages, {} relocations, {} imported symbols, {} RELRO page(s); dependencies: {}; {} exported symbol(s) in symbolization snapshot; journal #{}",
                     m.name,
                     m.start,
                     m.end,
@@ -1616,7 +1716,9 @@ impl Shell {
                     m.relocs,
                     m.imports,
                     m.relro_pages,
-                    if m.deps.is_empty() { String::from("none") } else { m.deps.join(", ") }
+                    if m.deps.is_empty() { String::from("none") } else { m.deps.join(", ") },
+                    m.symbols,
+                    m.journal_seq
                 );
             }
             Err(e) => {
@@ -1640,14 +1742,16 @@ impl Shell {
             Ok(u) => {
                 outln!(
                     self,
-                    "lkm: {} unloaded: freed {} frames ({} pages + {} page table), {} frames leaked, slot {}; module frames in use: {}",
+                    "lkm: {} unloaded: freed {} frames ({} pages + {} page table), {} frames leaked, slot {}; module frames in use: {}; released dependencies: {}; journal #{}",
                     name,
                     u.pages + u.tables,
                     u.pages,
                     u.tables,
                     u.leaked,
                     if u.slot_clear { "clear" } else { "NOT CLEAR" },
-                    crate::lkm::frames_in_use()
+                    crate::lkm::frames_in_use(),
+                    if u.released_deps.is_empty() { String::from("none") } else { u.released_deps.join(", ") },
+                    u.journal_seq
                 );
                 #[cfg(feature = "wp94-module-heap")]
                 if let Some(bytes) = u.reclaimed_heap_bytes {
@@ -1693,6 +1797,42 @@ impl Shell {
             );
         }
         outln!(self, "{} module(s), {} frames held by modules", modules.len(), crate::lkm::frames_in_use());
+    }
+
+    /// 15.5 строка 10: явный ABI модулей в госте — тот же набор, что
+    /// `abi::module_abi` и `docs/module-abi.md` (сверяется check-modules).
+    fn cmd_modabi(&mut self) {
+        use abi::module_abi as m;
+        outln!(self, "module ABI v{}: kernel exports: {}", m::MODULE_ABI_VERSION, m::KERNEL_EXPORT_NAMES.join(" "));
+        outln!(self, "module ABI v{}: runtime symbols: {}", m::MODULE_ABI_VERSION, m::RUNTIME_SYMBOL_NAMES.join(" "));
+        outln!(self, "module ABI v{}: heap profile exports: {}", m::MODULE_ABI_VERSION, m::HEAP_EXPORT_NAMES.join(" "));
+        outln!(self, "module ABI v{}: entry points: {} (exit optional); heap hooks: {}",
+            m::MODULE_ABI_VERSION, m::MODULE_ENTRY_NAMES.join(" "), m::HEAP_HOOK_NAMES.join(" "));
+    }
+
+    /// 15.5 строка 10: адрес экспорта и его символизация тем же снимком,
+    /// что использует бэктрейс паники и dumpcat.
+    fn cmd_modsym(&mut self, args: &[&str]) {
+        let [name, symbol] = args else {
+            errln!("usage: modsym <module> <symbol>");
+            return;
+        };
+        match crate::lkm::symbol_addr(name, symbol) {
+            Ok(addr) => {
+                let sym = crate::lkm::symbolize(addr);
+                let sym4 = crate::lkm::symbolize(addr + 4);
+                outln!(
+                    self,
+                    "modsym: {}.{} at {:#x} symbolizes as {}; +4 as {}",
+                    name,
+                    symbol,
+                    addr,
+                    sym.as_ref().map_or("<none>", |s| s.as_str()),
+                    sym4.as_ref().map_or("<none>", |s| s.as_str())
+                );
+            }
+            Err(e) => Self::lkm_error("modsym", name, &e),
+        }
     }
 
     fn cmd_modcall(&mut self, args: &[&str]) {
@@ -1887,6 +2027,21 @@ impl Shell {
         }
     }
 
+    fn cmd_storage(&mut self, args: &[&str]) {
+        match args {
+            [] => outln!(self, "{}", vfs::storage_report()),
+            ["test"] => match vfs::storage_test() {
+                Ok(line) => outln!(self, "{}", line),
+                Err(e) => errln!("storage test: {}", errno::describe(e)),
+            },
+            ["check"] => match vfs::storage_check() {
+                Ok(line) => outln!(self, "{}", line),
+                Err(e) => errln!("storage check: {}", errno::describe(e)),
+            },
+            _ => errln!("usage: storage [test|check]"),
+        }
+    }
+
     fn cmd_diskbench(&mut self) {
         let (irqs, waits) = (crate::ahci::irq_count(), crate::ahci::irq_waits());
         // Таймер — 10 мс: 512 КиБ достаточно, чтобы замер уложился в десятки мс,
@@ -2004,10 +2159,19 @@ impl Shell {
         outln!(self, "net: MAC {} link {}", crate::net::mac_str(&crate::net::mac()),
             if crate::net::link_up() { "up" } else { "down" });
         let c = crate::net::config();
-        outln!(self, "net: IP {} netmask {} gateway {} DNS {}",
+        outln!(self, "net: IP {} netmask {} gateway {} DNS {} DNS2 {}",
             crate::net::ip_str(c.ip), crate::net::ip_str(c.netmask),
-            crate::net::ip_str(c.gateway), crate::net::ip_str(c.dns));
+            crate::net::ip_str(c.gateway), crate::net::ip_str(c.dns),
+            crate::net::ip_str(c.dns2));
         outln!(self, "net: RX {} TX {} errors {}", rx, tx, errs);
+        // 15.5 row15: бэкенд и его прерывания видны снаружи (virtio INTx).
+        outln!(self, "net: backend {} irq {} {} interrupts",
+            crate::net::backend_name().unwrap_or("none"),
+            if crate::net::irq_enabled() { "on" } else { "off" },
+            crate::net::irq_count());
+        outln!(self, "net: IPv6 {} link-local {}",
+            crate::net::ipv6::addr_str(crate::net::ipv6::our_addr()),
+            crate::net::ipv6::addr_str(crate::net::ipv6::link_local()));
     }
 
     fn cmd_liveram(&mut self) {
@@ -2088,11 +2252,22 @@ impl Shell {
             let dev = entry.status;
             outln!(
                 self,
-                "usb: device slot {} port {} speed={} vid:pid={:04x}:{:04x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={}",
+                "usb: device slot {} port {} speed={} vid:pid={:04x}:{:04x} class={:02x}/{:02x}/{:02x} ep0={} config={} interfaces={} route={:#x} parent-slot={} hub-port={}",
                 dev.slot, dev.port + 1, crate::xhci::speed_name(dev.speed),
                 dev.vendor, dev.product, dev.class, dev.subclass, dev.protocol,
-                dev.ep0_max_packet, dev.config_value, dev.num_interfaces
+                dev.ep0_max_packet, dev.config_value, dev.num_interfaces,
+                dev.route, dev.parent_slot, dev.hub_port
             );
+            if dev.class == 9 {
+                outln!(self, "usb: hub ports={} {} downstream={}",
+                    entry.hub_ports,
+                    if entry.hub_active { "active" } else { "inactive" },
+                    st.devices.iter().flatten()
+                        .filter(|d| d.status.parent_slot == dev.slot).count());
+            }
+            if let Some(e) = entry.hub_error {
+                outln!(self, "usb: hub setup failed: {}", e);
+            }
             if let Some(hid) = dev.hid {
                 outln!(self, "usb: hid boot keyboard interface {} ep {:#04x} maxpacket={} interval={} {} reports={}",
                     hid.interface, hid.ep_addr, hid.max_packet, hid.interval,
@@ -2116,7 +2291,7 @@ impl Shell {
         if let Some(e) = st.enum_error {
             outln!(self, "usb: enumeration failed: {}", e);
         }
-        outln!(self, "usb: {} of {} ports connected; {} device(s) enumerated; hotplug attach={} detach={} irq={} irqs={} (WP13.2.5: hubs pending)",
+        outln!(self, "usb: {} of {} ports connected; {} device(s) enumerated; hotplug attach={} detach={} irq={} irqs={} (WP13.2.6: hubs active)",
             connected, st.max_ports, st.device_count, st.attaches, st.detaches,
             if st.msix { "msi-x" } else if st.msi { "msi" } else { "polling" }, st.irqs);
     }
@@ -2249,55 +2424,42 @@ impl Shell {
         }
     }
 
-    /// Показываем отдельно назначение и число доставок именно этого
-    /// вектора на назначенный CPU. Значения не суммируются с другими IRQ.
-    fn cmd_irq(&mut self) {
-        use crate::interrupts::{IRQ_BASE, apic, msi};
-        let received = |dest: u32, vector: u8| {
-            let mut receipt = None;
-            crate::arch::percpu::for_each_cpu(|pc| {
-                if pc.apic_id() == dest {
-                    receipt = Some((pc.cpu_id, pc.irq_vectors[(vector - IRQ_BASE) as usize].load(Ordering::Relaxed)));
-                }
-            });
-            receipt
-        };
-        if apic::ioapic_active() {
-            outln!(self, "irq: IOAPIC routing (irq -> apic id):");
-            for irq in 0..16u8 {
-                if let Some(dest) = apic::irq_dest(irq) {
-                    let vector = IRQ_BASE + irq;
-                    if let Some((cpu, count)) = received(dest, vector) {
-                        outln!(self, "  irq {:2} -> apic {} vector {:#x} cpu {} handled {}", irq, dest, vector, cpu, count);
-                    } else {
-                        outln!(self, "  irq {:2} -> apic {} vector {:#x} has no online receipt", irq, dest, vector);
-                    }
+    /// 15.5 строка 16: маршруты IRQ видны и проверяемы (`irq`,
+    /// `/proc/interrupts`), переназначаемы на другой CPU с проверкой
+    /// чтением обратно (`irq set`, root) и балансируются по онлайн CPU
+    /// (`irq balance`, root). Счётчик — доставки именно этого вектора
+    /// именно на CPU назначения.
+    fn cmd_irq(&mut self, args: &[&str]) {
+        match args {
+            [] => {
+                for line in interrupts::routes_text().lines() {
+                    outln!(self, "{}", line);
                 }
             }
-        } else {
-            outln!(self, "irq: IOAPIC inactive (8259A virtual wire)");
-        }
-        for route in msi::ROUTES {
-            if let Some(dest) = route.destination() {
-                if let Some((cpu, count)) = received(dest, route.vector) {
-                    outln!(self, "  msi {} -> apic {} vector {:#x} cpu {} handled {}",
-                           route.name, dest, route.vector, cpu, count);
-                } else {
-                    outln!(self, "  msi {} -> apic {} vector {:#x} has no online receipt", route.name, dest, route.vector);
+            ["set", name, cpu] => {
+                if !self.require_root("irq") {
+                    return;
+                }
+                let Ok(slot) = cpu.parse::<u32>() else {
+                    errln!("irq: invalid cpu '{}'", cpu);
+                    return;
+                };
+                match interrupts::retarget(name, slot) {
+                    Ok(msg) => outln!(self, "{}", msg),
+                    Err(e) => errln!("irq: {}", e),
                 }
             }
+            ["balance"] => {
+                if !self.require_root("irq") {
+                    return;
+                }
+                match interrupts::balance() {
+                    Ok(msg) => outln!(self, "{}", msg),
+                    Err(e) => errln!("irq: {}", e),
+                }
+            }
+            _ => errln!("usage: irq [set <ahci|e1000|xhci|irqN> <cpu>|balance]"),
         }
-        outln!(self, "irq: external NMIs {}", crate::smp::EXTERNAL_NMIS.load(Ordering::Relaxed));
-        outln!(self, "irq: per-CPU external IRQs:");
-        crate::arch::percpu::for_each_cpu(|pc| {
-            outln!(
-                self,
-                "  cpu {}: {} irqs (last vector {:#x})",
-                pc.cpu_id,
-                pc.irqs.load(Ordering::Relaxed),
-                pc.last_irq.load(Ordering::Relaxed)
-            );
-        });
     }
 
     /// WP8.3: гоняет `entry` на `cpus` потоках (по одному на CPU) и возвращает тики.
@@ -2377,20 +2539,26 @@ impl Shell {
         outln!(self, "{} packets transmitted, {} received", 3, received);
     }
 
-    /// WP7.3: A-запись через DNS-сервер из DHCP; необязательные сервер и
-    /// порт позволяют направить запрос на явный сервер (смоук-тест — на
-    /// локальный ответчик хоста, без внешнего DNS).
+    /// WP7.3 + строка 14: A/AAAA через DNS-серверы из DHCP (основной и
+    /// резервный, повторы, кэш по TTL); необязательные сервер и порт
+    /// направляют запрос на явный сервер (смоук-тест — на локальный
+    /// ответчик хоста, без внешнего DNS). `-6` — AAAA вместо A.
     fn cmd_nslookup(&mut self, args: &[&str]) {
         if !crate::net::is_ready() {
             errln!("nslookup: no network device");
             return;
         }
+        let (aaaa, args) = match args.first() {
+            Some(&"-6") => (true, &args[1..]),
+            _ => (false, args),
+        };
         let Some(name) = args.first() else {
-            errln!("usage: nslookup <name> [server [port]]");
+            errln!("usage: nslookup [-6] <name> [server [port]]");
             return;
         };
-        let result = match (args.get(1), args.get(2), args.get(3)) {
-            (None, None, None) => crate::net::dns::resolve(name),
+        // Явный сервер/порт, если заданы; None — серверы из DHCP.
+        let explicit = match (args.get(1), args.get(2), args.get(3)) {
+            (None, None, None) => None,
             (Some(server), port, None) => {
                 let parsed_port = match port {
                     None => Some(53),
@@ -2404,22 +2572,36 @@ impl Shell {
                     Some(_) => None,
                 };
                 match (crate::net::parse_ip(server), parsed_port) {
-                    (Some(server), Some(port)) => {
-                        crate::net::dns::resolve_at(name, server, port)
-                    }
+                    (Some(server), Some(port)) => Some((server, port)),
                     _ => {
-                        errln!("usage: nslookup <name> [server [port]]");
+                        errln!("usage: nslookup [-6] <name> [server [port]]");
                         return;
                     }
                 }
             }
             _ => {
-                errln!("usage: nslookup <name> [server [port]]");
+                errln!("usage: nslookup [-6] <name> [server [port]]");
                 return;
             }
         };
+        let result = match (aaaa, explicit) {
+            (false, None) => crate::net::dns::resolve(name)
+                .map(|(ip, cached)| (crate::net::ip_str(ip), cached)),
+            (false, Some((server, port))) => crate::net::dns::resolve_at(name, server, port)
+                .map(|(ip, cached)| (crate::net::ip_str(ip), cached)),
+            (true, None) => crate::net::dns::resolve6(name)
+                .map(|(ip, cached)| (crate::net::dns::ip6_str(ip), cached)),
+            (true, Some((server, port))) => crate::net::dns::resolve6_at(name, server, port)
+                .map(|(ip, cached)| (crate::net::dns::ip6_str(ip), cached)),
+        };
         match result {
-            Ok(ip) => outln!(self, "nslookup: {} -> {}", name, crate::net::ip_str(ip)),
+            Ok((addr, cached)) => outln!(
+                self,
+                "nslookup: {} -> {}{}",
+                name,
+                addr,
+                if cached { " (cached)" } else { "" }
+            ),
             Err(e) => errln!("{}", e),
         }
     }
@@ -2447,6 +2629,8 @@ impl Shell {
 
 /// Точка входа задачи оболочки.
 pub extern "C" fn shell_main(_arg: u64) {
+    // 15.5 строка 6: у приглашения группа переднего плана tty — оболочка.
+    scheduler::set_foreground(scheduler::current_pid());
     let mut shell = Shell::new();
     crate::println!();
     crate::println!("\x1b[1;36mWelcome to QAH!\x1b[0m Type \x1b[1mhelp\x1b[0m for commands. Try: \x1b[1mls /bin\x1b[0m, \x1b[1mhello\x1b[0m, \x1b[1mgreet\x1b[0m, \x1b[1mspin 5 &\x1b[0m, \x1b[1mps\x1b[0m");

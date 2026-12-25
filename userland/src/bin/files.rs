@@ -168,6 +168,12 @@ fn main(args: Args) -> i32 {
         "files: dbl-click open, Enter open, Backspace up, wheel scroll, F5 refresh, Q/Esc quit"
     );
     loop {
+        // 15.5 строка 8: программы, открытые из Files (notes/.elf), — дети
+        // Files; пожинаем их здесь, иначе закрытый ребёнок остаётся zombie
+        // в ps, пока жив сам Files.
+        while let Ok(Some((pid, status))) = userland::process::try_reap_any() {
+            println!("files: reaped pid={} status={}", pid, status.raw());
+        }
         let ev = get_event(win);
         if (ev as i64) < 0 {
             break;

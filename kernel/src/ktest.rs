@@ -32,6 +32,7 @@ static TESTS: &[TestEntry] = &[
     TestEntry { name: "tlb",      run: wrap_tlb },
     TestEntry { name: "tlbsync",  run: wrap_tlb_sync },
     TestEntry { name: "livepatch",run: wrap_livepatch },
+    TestEntry { name: "mounts",   run: wrap_mounts },
 ];
 
 // У ядра нет хостового тестового запуска. Проверяем реестр при каждой сборке:
@@ -125,4 +126,8 @@ pub fn run_all() -> (usize, usize, Option<&'static str>) {
 /// Запуск одного самотеста по имени.
 pub fn run_one(name: &str) -> Option<TestResult> {
     TESTS.iter().find(|t| t.name == name).map(|t| (t.run)())
+}
+
+fn wrap_mounts() -> TestResult {
+    crate::vfs::mounts_self_test()
 }

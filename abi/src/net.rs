@@ -138,7 +138,10 @@ pub struct Ipv6Packet<'a> {
     pub payload: &'a [u8],
 }
 
-/// Разбирает IPv6-пакет: версия 6 и границы длины (заголовок 40 байт).
+/// Разбирает IPv6-пакет: версия 6, границы длины и цепочка расширенных
+/// заголовков (Hop-by-Hop 0, Routing 43, Fragment 44 без пересборки,
+/// AH 51, Destination Options 60). Фрагменты (offset != 0 или M=1)
+/// отклоняются: пересборки нет, и молча отдавать кусок нельзя.
 pub fn parse_ipv6(packet: &[u8]) -> Option<Ipv6Packet<'_>> {
     if packet.len() < 40 || packet[0] >> 4 != 6 {
         return None;
@@ -151,7 +154,348 @@ pub fn parse_ipv6(packet: &[u8]) -> Option<Ipv6Packet<'_>> {
     let mut dst = [0u8; 16];
     src.copy_from_slice(&packet[8..24]);
     dst.copy_from_slice(&packet[24..40]);
-    Some(Ipv6Packet { next_header: packet[6], src, dst, payload: &packet[40..total] })
+    let mut next = packet[6];
+    let mut off = 40usize;
+    for _ in 0..8 {
+        let hdr_len = match next {
+            0 | 43 | 60 => {
+                if off + 2 > total {
+                    return None;
+                }
+                (usize::from(packet[off + 1]) + 1) * 8
+            }
+            44 => {
+                if off + 8 > total {
+                    return None;
+                }
+                let frag = u16::from_be_bytes([packet[off + 2], packet[off + 3]]);
+                if frag & 0xFFF9 != 0 {
+                    return None; // не первый/не единственный фрагмент
+                }
+                8
+            }
+            51 => {
+                if off + 2 > total {
+                    return None;
+                }
+                (usize::from(packet[off + 1]) + 2) * 4
+            }
+            _ => break,
+        };
+        if off + hdr_len > total {
+            return None;
+        }
+        next = packet[off];
+        off += hdr_len;
+    }
+    Some(Ipv6Packet { next_header: next, src, dst, payload: &packet[off..total] })
+}
+
+/// Разобранный Router Advertisement (ICMPv6 type 134) для SLAAC/DHCPv6.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouterAdvert {
+    /// Флаг M: адреса выдаёт DHCPv6.
+    pub managed: bool,
+    /// Флаг O: прочая конфигурация — DHCPv6.
+    pub other: bool,
+    /// Первый автономный префикс (Prefix Information, A=1): префикс,
+    /// длина, valid lifetime, preferred lifetime (секунды).
+    pub prefix: Option<([u8; 16], u8, u32, u32)>,
+}
+
+/// Разбирает тело ICMPv6 RA (без заголовка IPv6). `None` — не RA или
+/// битые опции; опции с нулевой длиной отклоняют весь пакет (RFC 4861).
+pub fn parse_router_advert(msg: &[u8]) -> Option<RouterAdvert> {
+    if msg.len() < 16 || msg[0] != 134 {
+        return None;
+    }
+    let flags = msg[5];
+    let mut out = RouterAdvert { managed: flags & 0x80 != 0, other: flags & 0x40 != 0, prefix: None };
+    let mut off = 16usize;
+    while off + 2 <= msg.len() {
+        let (kind, olen) = (msg[off], usize::from(msg[off + 1]) * 8);
+        if olen == 0 || off + olen > msg.len() {
+            return None;
+        }
+        if kind == 3 && olen >= 32 && out.prefix.is_none() {
+            let plen = msg[off + 2];
+            let autonomous = msg[off + 3] & 0x40 != 0;
+            let valid = u32::from_be_bytes([msg[off + 4], msg[off + 5], msg[off + 6], msg[off + 7]]);
+            let preferred =
+                u32::from_be_bytes([msg[off + 8], msg[off + 9], msg[off + 10], msg[off + 11]]);
+            if autonomous && plen <= 128 && valid > 0 {
+                let mut prefix = [0u8; 16];
+                prefix.copy_from_slice(&msg[off + 16..off + 32]);
+                out.prefix = Some((prefix, plen, valid, preferred));
+            }
+        }
+        off += olen;
+    }
+    Some(out)
+}
+
+/// Адрес из IA_NA/IAADDR в ответе DHCPv6 (Advertise/Reply): первый
+/// IAADDR внутри IA_NA. `None` — нет адреса или битые опции.
+pub fn parse_dhcpv6_addr(msg: &[u8]) -> Option<[u8; 16]> {
+    // Заголовок: type(1) + transaction-id(3), дальше опции TLV.
+    if msg.len() < 4 || !matches!(msg[0], 2 | 7) {
+        return None;
+    }
+    let mut off = 4usize;
+    while off + 4 <= msg.len() {
+        let code = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let len = usize::from(u16::from_be_bytes([msg[off + 2], msg[off + 3]]));
+        let body = msg.get(off + 4..off + 4 + len)?;
+        if code == 3 {
+            // IA_NA: IAID(4)+T1(4)+T2(4), затем вложенные опции.
+            let mut inner = 12usize;
+            while inner + 4 <= body.len() {
+                let icode = u16::from_be_bytes([body[inner], body[inner + 1]]);
+                let ilen = usize::from(u16::from_be_bytes([body[inner + 2], body[inner + 3]]));
+                let ibody = body.get(inner + 4..inner + 4 + ilen)?;
+                if icode == 5 && ibody.len() >= 16 {
+                    let mut addr = [0u8; 16];
+                    addr.copy_from_slice(&ibody[..16]);
+                    return Some(addr);
+                }
+                inner += 4 + ilen;
+            }
+        }
+        off += 4 + len;
+    }
+    None
+}
+
+/// Контрольная сумма TCP с псевдозаголовком IPv4 (RFC 793), без аллокаций.
+/// Для принятого сегмента с верной суммой результат — 0.
+pub fn tcp_checksum(src: Ipv4, dst: Ipv4, seg: &[u8]) -> u16 {
+    // Псевдозаголовок: src, dst, 0, PROTO_TCP, длина (u16, как в ядре до
+    // выноса: сегменты длиннее 64 КиБ в стек не попадают, длина усекается).
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src);
+    pseudo[4..8].copy_from_slice(&dst);
+    pseudo[9] = PROTO_TCP;
+    pseudo[10..12].copy_from_slice(&(seg.len() as u16).to_be_bytes());
+    // Сумма двух частей одной функцией: склеиваем логически через
+    // дополнение нечётного хвоста псевдозаголовка (он чётной длины).
+    let mut sum = 0u32;
+    for part in [&pseudo[..], seg] {
+        let mut chunks = part.chunks_exact(2);
+        for c in &mut chunks {
+            sum += u32::from(u16::from_be_bytes([c[0], c[1]]));
+        }
+        if let [last] = chunks.remainder() {
+            sum += u32::from(u16::from_be_bytes([*last, 0]));
+        }
+    }
+    while sum >> 16 != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Разобранный TCP-сегмент (контрольная сумма проверена).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TcpSegment<'a> {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    pub window: u16,
+    pub data: &'a [u8],
+}
+
+/// Разбирает TCP-сегмент: заголовок >= 20, data offset в границах,
+/// контрольная сумма с псевдозаголовком равна нулю.
+pub fn parse_tcp<'a>(src: Ipv4, dst: Ipv4, payload: &'a [u8]) -> Option<TcpSegment<'a>> {
+    if payload.len() < 20 {
+        return None;
+    }
+    let off = usize::from(payload[12] >> 4) * 4;
+    if off < 20 || off > payload.len() {
+        return None;
+    }
+    if tcp_checksum(src, dst, payload) != 0 {
+        return None;
+    }
+    Some(TcpSegment {
+        src_port: u16::from_be_bytes([payload[0], payload[1]]),
+        dst_port: u16::from_be_bytes([payload[2], payload[3]]),
+        seq: u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]),
+        ack: u32::from_be_bytes([payload[8], payload[9], payload[10], payload[11]]),
+        flags: payload[13],
+        window: u16::from_be_bytes([payload[14], payload[15]]),
+        data: &payload[off..],
+    })
+}
+
+/// Кодирует доменное имя метками DNS в `out`; возвращает длину или `None`
+/// (пустая/слишком длинная метка, не влезает). Имя из одной точки и пустое
+/// имя не принимаются, как и раньше в ядре.
+pub fn encode_dns_name(name: &str, out: &mut [u8]) -> Option<usize> {
+    let mut n = 0usize;
+    for label in name.split('.') {
+        let len = label.len();
+        if len == 0 || len > 63 || n + 1 + len >= out.len() {
+            return None;
+        }
+        out[n] = len as u8;
+        out[n + 1..n + 1 + len].copy_from_slice(label.as_bytes());
+        n += 1 + len;
+    }
+    if n >= out.len() {
+        return None;
+    }
+    out[n] = 0;
+    Some(n + 1)
+}
+
+/// Пропускает имя в DNS-ответе (метки или указатель сжатия).
+fn skip_dns_name(data: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        let len = *data.get(i)?;
+        if len == 0 {
+            return Some(i + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            // Указатель — два байта; усечённый указатель не принимаем.
+            data.get(i + 1)?;
+            return Some(i + 2);
+        }
+        if len & 0xC0 != 0 {
+            return None; // зарезервированные типы меток 01/10
+        }
+        i = i.checked_add(1 + usize::from(len))?;
+        if i > data.len() {
+            return None;
+        }
+    }
+}
+
+/// Первый адрес типа `qtype` (A=1 — 4 байта, AAAA=28 — 16) и его TTL
+/// из DNS-ответа с совпадающим id; `None` при ошибке сервера, не-ответе,
+/// усечении (TC) или любой границе вне буфера (15.5 строки 9+14).
+pub fn parse_dns_answer_typed<'a>(data: &'a [u8], id: u16, qtype: u16) -> Option<(&'a [u8], u32)> {
+    if data.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([data[0], data[1]]) != id {
+        return None;
+    }
+    let flags = u16::from_be_bytes([data[2], data[3]]);
+    if flags & 0x8000 == 0 || flags & 0x0200 != 0 || flags & 0x000F != 0 {
+        return None;
+    }
+    let want_len = match qtype {
+        1 => 4,
+        28 => 16,
+        _ => return None,
+    };
+    let qd = usize::from(u16::from_be_bytes([data[4], data[5]]));
+    let an = usize::from(u16::from_be_bytes([data[6], data[7]]));
+    let mut i = 12usize;
+    for _ in 0..qd {
+        i = skip_dns_name(data, i)?.checked_add(4)?;
+        if i > data.len() {
+            return None;
+        }
+    }
+    for _ in 0..an {
+        i = skip_dns_name(data, i)?;
+        if i + 10 > data.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([data[i], data[i + 1]]);
+        let ttl = u32::from_be_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]);
+        let rdlen = usize::from(u16::from_be_bytes([data[i + 8], data[i + 9]]));
+        i += 10;
+        if i + rdlen > data.len() {
+            return None;
+        }
+        if rtype == qtype && rdlen == want_len {
+            return Some((&data[i..i + rdlen], ttl));
+        }
+        i += rdlen;
+    }
+    None
+}
+
+/// Первый A-адрес из DNS-ответа с совпадающим id.
+pub fn parse_dns_answer(data: &[u8], id: u16) -> Option<Ipv4> {
+    let (addr, _) = parse_dns_answer_typed(data, id, 1)?;
+    addr.try_into().ok()
+}
+
+/// Магическая cookie BOOTP/DHCP (RFC 2131).
+pub const DHCP_MAGIC: u32 = 0x6382_5363;
+
+/// Разобранный DHCP-ответ сервера (BOOTP + опции). Отсутствующие опции —
+/// нули; решение о фазе/аренде принимает ядро, здесь только разбор.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DhcpReply {
+    pub xid: u32,
+    pub yiaddr: Ipv4,
+    pub msg_type: u8,
+    pub server: Ipv4,
+    pub netmask: Ipv4,
+    pub router: Ipv4,
+    pub dns: Ipv4,
+    /// Второй DNS из опции 6 (15.5 строка 14), `0.0.0.0` если нет.
+    pub dns2: Ipv4,
+    pub lease_s: u32,
+    pub t1_s: u32,
+    pub t2_s: u32,
+}
+
+/// Разбирает DHCP-ответ: BOOTREPLY, cookie, опции до End (255) или конца
+/// буфера; усечённая опция обрывает разбор опций, а не паникует.
+pub fn parse_dhcp_reply(data: &[u8]) -> Option<DhcpReply> {
+    if data.len() < 240 || data[0] != 2 {
+        return None;
+    }
+    if u32::from_be_bytes([data[236], data[237], data[238], data[239]]) != DHCP_MAGIC {
+        return None;
+    }
+    let mut r = DhcpReply {
+        xid: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+        yiaddr: data[16..20].try_into().unwrap_or([0; 4]),
+        ..DhcpReply::default()
+    };
+    let opt_ip = |v: &[u8]| -> Ipv4 { v[..4].try_into().unwrap_or([0; 4]) };
+    let mut i = 240usize;
+    while i < data.len() {
+        let code = data[i];
+        i += 1;
+        if code == 255 {
+            break;
+        }
+        if code == 0 {
+            continue;
+        }
+        let Some(&len) = data.get(i) else { break };
+        let len = usize::from(len);
+        i += 1;
+        let Some(v) = data.get(i..i + len) else { break };
+        i += len;
+        match code {
+            53 if len >= 1 => r.msg_type = v[0],
+            54 if len == 4 => r.server = opt_ip(v),
+            1 if len == 4 => r.netmask = opt_ip(v),
+            3 if len >= 4 => r.router = opt_ip(v),
+            6 if len >= 4 => {
+                r.dns = opt_ip(v);
+                if len >= 8 {
+                    r.dns2 = opt_ip(&v[4..]);
+                }
+            }
+            51 if len == 4 => r.lease_s = u32::from_be_bytes(opt_ip(v)),
+            58 if len == 4 => r.t1_s = u32::from_be_bytes(opt_ip(v)),
+            59 if len == 4 => r.t2_s = u32::from_be_bytes(opt_ip(v)),
+            _ => {}
+        }
+    }
+    Some(r)
 }
 
 #[cfg(test)]
@@ -214,6 +558,65 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_extension_headers_and_ra_dhcpv6() {
+        // Hop-by-Hop (8 байт) -> UDP.
+        let mut p = allocless_packet();
+        p[6] = 0;
+        p[40] = PROTO_UDP;
+        p[41] = 0;
+        let v6 = parse_ipv6(&p).expect("hop-by-hop");
+        assert_eq!(v6.next_header, PROTO_UDP);
+        assert_eq!(v6.payload.len(), 8);
+        // Фрагмент со смещением отклоняется.
+        p[6] = 44;
+        p[40] = PROTO_UDP;
+        p[42] = 0;
+        p[43] = 0x08;
+        assert!(parse_ipv6(&p).is_none());
+
+        // RA с автономным префиксом fec0::/64 и флагом M.
+        let mut ra = [0u8; 16 + 32];
+        ra[0] = 134;
+        ra[5] = 0x80;
+        ra[16] = 3;
+        ra[17] = 4;
+        ra[18] = 64;
+        ra[19] = 0xC0;
+        ra[20..24].copy_from_slice(&3600u32.to_be_bytes());
+        ra[24..28].copy_from_slice(&1800u32.to_be_bytes());
+        ra[32] = 0xfe;
+        ra[33] = 0xc0;
+        let parsed = parse_router_advert(&ra).expect("ra");
+        assert!(parsed.managed && !parsed.other);
+        let (prefix, plen, valid, _) = parsed.prefix.expect("prefix");
+        assert_eq!((prefix[0], prefix[1], plen, valid), (0xfe, 0xc0, 64, 3600));
+        ra[17] = 0;
+        assert!(parse_router_advert(&ra).is_none());
+
+        // DHCPv6 Reply с IA_NA/IAADDR fec0::99.
+        let mut msg = [0u8; 4 + 4 + 12 + 4 + 24];
+        msg[0] = 7;
+        msg[4..6].copy_from_slice(&3u16.to_be_bytes());
+        msg[6..8].copy_from_slice(&40u16.to_be_bytes());
+        msg[20..22].copy_from_slice(&5u16.to_be_bytes());
+        msg[22..24].copy_from_slice(&24u16.to_be_bytes());
+        msg[24] = 0xfe;
+        msg[25] = 0xc0;
+        msg[39] = 0x99;
+        assert_eq!(parse_dhcpv6_addr(&msg).map(|a| a[15]), Some(0x99));
+        msg[0] = 1;
+        assert!(parse_dhcpv6_addr(&msg).is_none());
+    }
+
+    fn allocless_packet() -> [u8; 56] {
+        let mut p = [0u8; 56];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&16u16.to_be_bytes());
+        p[7] = 64;
+        p
+    }
+
+    #[test]
     fn rejects_malformed_packets() {
         assert!(parse_arp(&[0; 27]).is_none());
         let mut ip = [0u8; 20];
@@ -221,5 +624,104 @@ mod tests {
         ip[2..4].copy_from_slice(&19u16.to_be_bytes());
         assert!(parse_ipv4(&ip).is_none());
         assert!(parse_udp(&[0, 1, 0, 2, 0, 4, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn tcp_segment_roundtrip_and_checksum_gate() {
+        let src = [10, 0, 2, 15];
+        let dst = [10, 0, 2, 2];
+        let mut seg = [0u8; 25];
+        seg[0..2].copy_from_slice(&1234u16.to_be_bytes());
+        seg[2..4].copy_from_slice(&80u16.to_be_bytes());
+        seg[4..8].copy_from_slice(&0xDEAD_BEEFu32.to_be_bytes());
+        seg[12] = 5 << 4;
+        seg[13] = 0x18; // PSH|ACK
+        seg[14..16].copy_from_slice(&4096u16.to_be_bytes());
+        seg[20..].copy_from_slice(b"hello");
+        let sum = tcp_checksum(src, dst, &seg);
+        seg[16..18].copy_from_slice(&sum.to_be_bytes());
+        let p = parse_tcp(src, dst, &seg).expect("valid tcp");
+        assert_eq!((p.src_port, p.dst_port, p.seq), (1234, 80, 0xDEAD_BEEF));
+        assert_eq!(p.data, b"hello");
+        // Чужая пара адресов, битый байт и усечения — отказ, не паника.
+        assert!(parse_tcp(src, [10, 0, 2, 3], &seg).is_none());
+        let mut bad = seg;
+        bad[20] ^= 1;
+        assert!(parse_tcp(src, dst, &bad).is_none());
+        assert!(parse_tcp(src, dst, &seg[..19]).is_none());
+        let mut off = seg;
+        off[12] = 4 << 4; // data offset < 20
+        assert!(parse_tcp(src, dst, &off).is_none());
+        off[12] = 15 << 4; // data offset за буфером
+        assert!(parse_tcp(src, dst, &off).is_none());
+    }
+
+    #[test]
+    fn dns_answer_with_compression_and_rejects() {
+        // Ответ: вопрос example.com A, ответ — указатель 0xC00C, A 93.184.216.34.
+        let mut q = [0u8; 64];
+        q[0..2].copy_from_slice(&0x434Fu16.to_be_bytes());
+        q[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        q[4..6].copy_from_slice(&1u16.to_be_bytes());
+        q[6..8].copy_from_slice(&1u16.to_be_bytes());
+        let n = encode_dns_name("example.com", &mut q[12..]).expect("encode");
+        let mut i = 12 + n;
+        q[i..i + 4].copy_from_slice(&[0, 1, 0, 1]);
+        i += 4;
+        q[i..i + 2].copy_from_slice(&[0xC0, 0x0C]);
+        i += 2;
+        q[i..i + 10].copy_from_slice(&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
+        i += 10;
+        q[i..i + 4].copy_from_slice(&[93, 184, 216, 34]);
+        i += 4;
+        assert_eq!(parse_dns_answer(&q[..i], 0x434F), Some([93, 184, 216, 34]));
+        assert_eq!(parse_dns_answer(&q[..i], 0x434E), None); // чужой id
+        assert_eq!(parse_dns_answer(&q[..i - 1], 0x434F), None); // усечён rdata
+        let mut nx = q;
+        nx[3] = 0x83; // NXDOMAIN
+        assert_eq!(parse_dns_answer(&nx[..i], 0x434F), None);
+        let mut reserved = q;
+        reserved[12] = 0x40; // зарезервированный тип метки
+        assert_eq!(parse_dns_answer(&reserved[..i], 0x434F), None);
+        let mut out = [0u8; 8];
+        assert_eq!(encode_dns_name("a..b", &mut out), None);
+        assert_eq!(encode_dns_name("", &mut out), None);
+        assert_eq!(encode_dns_name("toolong.example", &mut out), None);
+    }
+
+    #[test]
+    fn dhcp_reply_options_and_truncation() {
+        let mut p = [0u8; 300];
+        p[0] = 2;
+        p[4..8].copy_from_slice(&0x434F_5301u32.to_be_bytes());
+        p[16..20].copy_from_slice(&[10, 0, 2, 15]);
+        p[236..240].copy_from_slice(&DHCP_MAGIC.to_be_bytes());
+        let opts: &[u8] = &[
+            53, 1, 2, // OFFER
+            54, 4, 10, 0, 2, 2, // server
+            1, 4, 255, 255, 255, 0, // netmask
+            3, 4, 10, 0, 2, 2, // router
+            6, 4, 10, 0, 2, 3, // dns
+            51, 4, 0, 0, 0x0E, 0x10, // lease 3600
+            0, // pad
+            255,
+        ];
+        p[240..240 + opts.len()].copy_from_slice(opts);
+        let r = parse_dhcp_reply(&p).expect("offer");
+        assert_eq!(r.msg_type, 2);
+        assert_eq!(r.yiaddr, [10, 0, 2, 15]);
+        assert_eq!(r.dns, [10, 0, 2, 3]);
+        assert_eq!(r.lease_s, 3600);
+        // BOOTREQUEST, битая cookie и усечённая опция.
+        let mut bad = p;
+        bad[0] = 1;
+        assert!(parse_dhcp_reply(&bad).is_none());
+        bad = p;
+        bad[239] ^= 1;
+        assert!(parse_dhcp_reply(&bad).is_none());
+        assert!(parse_dhcp_reply(&p[..239]).is_none());
+        let cut = parse_dhcp_reply(&p[..245]).expect("truncated option stops, header kept");
+        assert_eq!(cut.msg_type, 2);
+        assert_eq!(cut.server, [0; 4]);
     }
 }

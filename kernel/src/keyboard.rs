@@ -53,6 +53,10 @@ impl Queue {
         true
     }
 
+    fn any(&self, f: impl Fn(&KeyEvent) -> bool) -> bool {
+        (0..self.len).any(|i| f(&self.events[(self.head + i) % QUEUE_CAPACITY]))
+    }
+
     fn pop(&mut self) -> Option<KeyEvent> {
         if self.len == 0 {
             return None;
@@ -233,6 +237,8 @@ fn deliver(event: KeyEvent) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
     crate::scheduler::wake_keyboard_waiters();
+    // 15.5 row15: poll(stdin) спит на ключе tty, а не опрашивает.
+    crate::scheduler::wake_on(crate::tty::wait_key());
 }
 
 /// WP13.2.3: скан-код набора 1 от USB HID клавиатуры — тот же
@@ -308,4 +314,12 @@ pub fn read_key() -> KeyEvent {
 /// Счётчики: скан-коды, события, потерянные события.
 pub fn stats() -> (u64, u64, u64) {
     (SCANCODES.load(Ordering::Relaxed), EVENTS.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed))
+}
+
+/// 15.5 row15: в очереди клавиатуры есть завершённая строка (Enter или
+/// Ctrl+D) — `read(0)` вернёт данные/EOF без ожидания, значит poll(stdin)
+/// вправе дать POLLIN. Незавершённая строка POLLIN не даёт (канонический
+/// режим), но пробуждение по каждой клавише заставляет poll перепроверить.
+pub fn line_ready() -> bool {
+    KEYBOARD.lock().queue.any(|e| e.pressed && matches!(e.key, Key::Enter | Key::Char('\x04')))
 }

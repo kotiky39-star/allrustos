@@ -45,6 +45,13 @@ ifneq ($(WP163_ROOT_OBSERVATION),)
 VOLUME_SMOKE += --wp163-root-observation
 endif
 WP163_MODE := $(strip $(WP163_FEATURES))
+# 15.5 строка 8 (WP11.6): ring-3 statusd под супервизором включён штатно,
+# а не opt-in профилем: убитый statusd-user пожинается init и перезапускается
+# с новым PID в обычном make test. Ядерный statusd остаётся владельцем экрана
+# (ring-3 — зеркальный форматтер), поэтому его смерть экран не ломает.
+ifeq ($(filter wp116-statusd-restart,$(subst $(WP163_COMMA), ,$(KERNEL_FEATURES))),)
+KERNEL_FEATURES := $(strip $(KERNEL_FEATURES) wp116-statusd-restart)
+endif
 MEM ?= 256M
 SMP ?= 2
 KVM ?= 0
@@ -53,7 +60,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest pipetest threadtest cowtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv stdlibtest uidtest permtest
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight slot-preview boot-health cert-inspect assistant-preview ls grep getenv stdlibtest uidtest permtest texttest irqtest copytest
 WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
 WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
 ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
@@ -127,8 +134,16 @@ SO_DIR := build/so
 # WP11.1.3: libtls — PT_TLS initial-exec, libtlsuser — global-dynamic с
 # DT_NEEDED libtls; libtlsbad1/libtlsbad2 — копии libtls с битым PT_TLS
 # (tools/tls_break.py: filesz > memsz и align не степень двойки).
+# 15.5 строка 7: liblazy (-z lazy + слабые символы, DT_NEEDED liba),
+# liblazymissing/libnowmissing (один исходник, отсутствующий сильный
+# символ: lazy грузится, now отклоняется), libifunc (IFUNC/IRELATIVE),
+# libbadabi-* — копии libdemo с неподдерживаемым ABI (tools/elf_abi_break.py).
 SO_NAMES := libdemo liba libb libneedmissing libcyca libcycb libgnu libgnubad \
-	libtls libtlsuser libtlsbad1 libtlsbad2 libfinia libfinib
+	libtls libtlsuser libtlsbad1 libtlsbad2 libfinia libfinib \
+	liblazy liblazymissing libnowmissing libifunc \
+	libbadabi-osabi libbadabi-flags1 libbadabi-symbolic libbadabi-verneed \
+	libbadabi-textrel libbadabi-relr libbadabi-rpath libbadabi-execstack \
+	libbadabi-hidden
 SO_LIBS := $(addprefix $(SO_DIR)/,$(addsuffix .so,$(SO_NAMES)))
 # Стабы только для линковки стендов: soname задаёт DT_NEEDED, в образ не идут.
 SO_STUB_DIR := build/so-stub
@@ -143,6 +158,8 @@ SO_RUSTC := rustc --edition 2024 --target x86_64-unknown-none --crate-type lib -
 # allow-partial: precompiled core для x86_64-unknown-none без канарейки.
 MOD_RUSTC := $(SO_RUSTC) -Z stack-protector=strong -Z allow-partial-mitigations=stack-protector
 SO_LINK := $(RUST_LLD) -flavor gnu -shared --hash-style=sysv -z relro -z now
+# 15.5 строка 7: ленивое связывание PLT (без DF_BIND_NOW/DF_1_NOW).
+SO_LINK_LAZY := $(RUST_LLD) -flavor gnu -shared --hash-style=sysv -z relro -z lazy
 # WP11.1.2: стенд только с GNU hash — DT_HASH в файле нет вообще.
 SO_LINK_GNU := $(RUST_LLD) -flavor gnu -shared --hash-style=gnu -z relro -z now
 # WP11.2.1: PIE-программа без зависимостей (ET_DYN, -pie) для /bin:
@@ -154,8 +171,10 @@ SO_LINK_GNU := $(RUST_LLD) -flavor gnu -shared --hash-style=gnu -z relro -z now
 PIE_DIR := build/pie
 PIE_ELFS := $(PIE_DIR)/pietest.elf $(PIE_DIR)/piebad.elf $(PIE_DIR)/piedep.elf \
 	$(PIE_DIR)/piemissing.elf $(PIE_DIR)/piecycle.elf $(PIE_DIR)/piecopy.elf \
-	$(PIE_DIR)/pietls.elf
+	$(PIE_DIR)/pietls.elf $(PIE_DIR)/pielazy.elf
 PIE_LINK := $(RUST_LLD) -flavor gnu -pie --hash-style=sysv -z relro -z now -e _start
+# 15.5 строка 7: PIE с ленивым связыванием главного образа.
+PIE_LINK_LAZY := $(RUST_LLD) -flavor gnu -pie --hash-style=sysv -z relro -z lazy -e _start
 
 # WP3.1: модули ядра (.ko) — тот же PIC ET_DYN, но под требования ядра:
 # x86_64-unknown-none уже soft-float и без red zone; frame pointer нужен для
@@ -183,7 +202,7 @@ kernel:
 		$(CARGO) build -p kernel --release --target $(KERNEL_TARGET) $(BUILD_STD) $(if $(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE)),--features "$(strip $(KERNEL_FEATURES) $(VOLUME_FEATURE))")
 	$(call check_soft_float,$(KERNEL_ELF))
 
-# Only this opt-in feature stages the byte-pinned payloads before kernel build.
+# The standard statusd profile stages the byte-pinned payloads before kernel build.
 WP116_COMMA := ,
 ifneq ($(filter wp116-boot-elf-pair wp116-statusd-restart,$(subst $(WP116_COMMA), ,$(KERNEL_FEATURES))),)
 kernel: wp116-boot-elf-inputs
@@ -207,6 +226,49 @@ user:
 
 tools:
 	$(CARGO) build -p mkimage --release --target $(HOST)
+
+# 15.5 строка 1: Legacy BIOS образ. MBR (boot/mbr.S) + stage2
+# (legacy-stub: real mode E820/VBE/FAT32 -> long mode -> тот же BootInfo)
+# + FAT32-раздел с тем же корнем, что UEFI-образ. UEFI-путь не трогается.
+# Нужны host as/ld/objcopy (binutils) в дополнение к обычным требованиям.
+AS ?= as
+LD ?= ld
+OBJCOPY ?= objcopy
+LEGACY_IMG := build/legacy.img
+LEGACY_STAGE2_ELF := target/x86_64-unknown-none/release/legacy-stub
+SEABIOS ?= $(firstword $(wildcard /usr/share/seabios/bios.bin /usr/share/qemu/bios.bin))
+
+.PHONY: legacy legacy-stub run-legacy test-legacy
+legacy-stub:
+	@mkdir -p build
+	RUSTFLAGS="-C relocation-model=static -C link-arg=-Tlegacy-stub/link.ld" \
+		$(CARGO) build -p legacy-stub --release --target x86_64-unknown-none
+	$(OBJCOPY) -O binary $(LEGACY_STAGE2_ELF) build/stage2.bin
+	@python3 -c "import subprocess,sys; out=subprocess.run(['nm','$(LEGACY_STAGE2_ELF)'],capture_output=True,text=True).stdout; end=[int(l.split()[0],16) for l in out.splitlines() if l.endswith(' __bss_end')]; assert end and end[0] < 0x60000, f'stage2 image end {end} overlaps bounce buffer 0x60000'; print(f'stage2: build/stage2.bin, image end {end[0]:#x} (< 0x60000 bounce)')"
+	$(AS) --32 boot/mbr.S -o build/mbr.o
+	$(LD) -m elf_i386 -Ttext=0x7c00 build/mbr.o -o build/mbr.elf
+	$(OBJCOPY) -O binary build/mbr.elf build/mbr.bin
+	@test $$(stat -c%s build/mbr.bin) -le 446 || { echo "MBR code exceeds 446 bytes"; exit 1; }
+
+legacy: $(IMG) legacy-stub tools
+	rm -f build/legacy-part.img
+	mkfs.fat -F 32 -n COSDISK $(MKFS_FAT_INVARIANT) -i 51414831 -C build/legacy-part.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
+	$(MKIMAGE) put build/legacy-part.img build/root >/dev/null
+	python3 tools/mklegacy.py --mbr build/mbr.bin --stage2 build/stage2.bin \
+		--part build/legacy-part.img --out $(LEGACY_IMG)
+
+run-legacy: legacy
+	$(QEMU) -machine pc -m $(MEM) -smp $(SMP) -cpu qemu64,+smep,+smap,+rdrand \
+		$(if $(SEABIOS),-bios $(SEABIOS)) -boot order=c \
+		-device ich9-ahci,id=ahci \
+		-drive file=$(LEGACY_IMG),format=raw,if=none,id=sata0 \
+		-device ide-hd,bus=ahci.0,drive=sata0 \
+		-netdev user,id=net0 -device e1000,netdev=net0 \
+		-no-reboot -display sdl,show-cursor=off -serial stdio
+
+test-legacy: legacy
+	python3 tools/legacy_smoke.py --qemu "$(QEMU)" --image $(LEGACY_IMG) \
+		--mem $(MEM) --smp $(SMP) $(if $(SEABIOS),--bios $(SEABIOS))
 
 # Образ пересобирается только при изменении входных файлов, поэтому файлы,
 # созданные внутри ОС командой write, переживают повторный `make run`.
@@ -301,6 +363,31 @@ $(SO_DIR)/libtlsbad2.so: $(SO_DIR)/libtls.so tools/tls_break.py
 	python3 tools/tls_break.py align $@.tmp
 	mv $@.tmp $@
 
+# 15.5 строка 7: liblazy — ленивый PLT и слабые символы, DT_NEEDED liba.
+$(SO_DIR)/liblazy.so: userland/so/liblazy.rs $(SO_DIR)/liba.so
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name liblazy $< -o $(SO_DIR)/liblazy.o
+	$(SO_LINK_LAZY) -soname liblazy.so -o $@ $(SO_DIR)/liblazy.o $(SO_DIR)/liba.so
+
+# 15.5 строка 7: один исходник с отсутствующим сильным символом в двух
+# режимах связывания: lazy обязан загрузиться, now — отклонён при загрузке.
+$(SO_DIR)/liblazymissing.so: userland/so/libbindmissing.rs
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libbindmissing $< -o $(SO_DIR)/liblazymissing.o
+	$(SO_LINK_LAZY) -soname liblazymissing.so -o $@ $(SO_DIR)/liblazymissing.o
+
+$(SO_DIR)/libnowmissing.so: userland/so/libbindmissing.rs
+	@mkdir -p $(SO_DIR)
+	$(SO_RUSTC) --crate-name libbindmissing $< -o $(SO_DIR)/libnowmissing.o
+	$(SO_LINK) -soname libnowmissing.so -o $@ $(SO_DIR)/libnowmissing.o
+
+# 15.5 строка 7: libbadabi-* — копии libdemo с неподдерживаемым ABI.
+$(SO_DIR)/libbadabi-%.so: $(SO_DIR)/libdemo.so tools/elf_abi_break.py
+	@mkdir -p $(SO_DIR)
+	cp $(SO_DIR)/libdemo.so $@.tmp
+	python3 tools/elf_abi_break.py $* $@.tmp
+	mv $@.tmp $@
+
 # WP11.2.1: pietest — PIE без DT_NEEDED; piebad — битый DT_RELA (ENOEXEC).
 $(PIE_DIR)/pietest.elf: userland/pie/pietest.rs
 	@mkdir -p $(PIE_DIR)
@@ -339,6 +426,13 @@ $(PIE_DIR)/pietls.elf: userland/pie/pietls.rs $(SO_DIR)/libtls.so
 	$(SO_RUSTC) --crate-name pietls $< -o $(PIE_DIR)/pietls.o
 	$(PIE_LINK) --dynamic-linker /lib/ld-qah.so -o $@ $(PIE_DIR)/pietls.o $(SO_DIR)/libtls.so
 
+# 15.5 строка 7: pielazy — ленивый PLT главного образа, слабые символы и
+# IFUNC главного образа; DT_NEEDED liba.
+$(PIE_DIR)/pielazy.elf: userland/pie/pielazy.rs $(SO_DIR)/liba.so
+	@mkdir -p $(PIE_DIR)
+	$(SO_RUSTC) --crate-name pielazy $< -o $(PIE_DIR)/pielazy.o
+	$(PIE_LINK_LAZY) --dynamic-linker /lib/ld-qah.so -o $@ $(PIE_DIR)/pielazy.o $(SO_DIR)/liba.so
+
 $(PIE_DIR)/piecopy.elf: userland/pie/piecopy.rs $(SO_DIR)/libb.so
 	@mkdir -p $(PIE_DIR)
 	rustc --edition 2024 --target x86_64-unknown-none --crate-type lib --emit=obj \
@@ -373,6 +467,9 @@ $(MOD_DIR)/wp95_heapdep.ko: kernel/modules/wp95_heapdep.rs $(MOD_DIR)/wp94_leakc
 .PHONY: check-modules
 check-modules: $(MOD_KOS)
 	$(call check_soft_float,$(MOD_KOS))
+	# 15.5 строка 10: импорты каждого .ko внутри явного ABI модулей
+	# (abi/src/module_abi.rs + docs/module-abi.md), badimport — негатив.
+	python3 -B tools/check_module_abi.py $(MOD_KOS)
 
 # Toggling feature can restore an older cached Cargo ELF. Repackage only
 # when the chosen mode changes, rather than reformatting on every build.
@@ -475,6 +572,8 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	build/wp122-input-test
 	rustc --edition=2024 --test -D warnings tools/wp142_icons_test.rs -o build/wp142-icons-test
 	build/wp142-icons-test
+	rustc --edition=2024 --test -D warnings userland/src/text.rs -o build/text-geometry-test
+	build/text-geometry-test
 	rustc --edition=2024 --test tools/wp165_cert_test.rs -o build/wp165-cert-test
 	build/wp165-cert-test
 	python3 -B tools/wp166_preview_fixtures.py
@@ -487,12 +586,19 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	python3 -B tools/test_demo.py
 	python3 -B tools/test_wp124_capture.py
 	python3 -B tools/test_wp94_module_smoke.py
+	python3 -B tools/test_check_module_abi.py
 	python3 -B tools/test_stamp_patch.py
 	python3 -B tools/test_gnu_hash_break.py
 	python3 -B tools/test_pie_break.py
 	python3 -B tools/test_tls_break.py
+	python3 -B tools/test_elf_abi_break.py
 	python3 -B tools/test_check_kernel_relocs.py
 	python3 -B tools/test_wp1512_frames.py
+	python3 -B tools/test_smoketest_regressions.py
+	cd tools && python3 -B -m unittest test_wp87_trace test_wp87_archive test_wp87_observer test_wp87_regression
+	python3 -B tools/test_inventory.py
+	rustc --edition=2024 --test -D warnings tools/wp155r19_fbmode_test.rs --extern abi=build/boot-health-test/libabi.rlib -o build/wp155r19-fbmode-test
+	build/wp155r19-fbmode-test
 
 .PHONY: unit-wp116-status
 unit-wp116-status:
@@ -508,11 +614,19 @@ unit-wp116-status:
 safety:
 	python3 tools/check_safety.py
 
-# WP4.4: фаззинг парсеров на хосте (ELF, FAT, сеть). `ITER=100000 make fuzz`.
+# WP4.4 + реестр 15.5/9: фаззинг парсеров на хосте (ELF, FAT, сеть
+# ARP/IPv4/UDP/IPv6/TCP/DNS/DHCP, GPT, USB-дескрипторы, AML).
+# `ITER=100000 make fuzz`; те же тесты с ITER по умолчанию и
+# фиксированными сидами входят в make unit (cargo test / wp133-aml).
 fuzz:
 	$(CARGO) test -p abi --test fuzz_elf -- --nocapture
 	$(CARGO) test -p abi --test fuzz_net -- --nocapture
+	$(CARGO) test -p abi --test fuzz_gpt -- --nocapture
+	$(CARGO) test -p abi --test fuzz_usb -- --nocapture
 	$(CARGO) test -p fat --test fuzz_fat -- --nocapture
+	@mkdir -p build
+	rustc --edition=2024 --test -D warnings tools/wp133_aml_test.rs -o build/wp133-aml-test
+	build/wp133-aml-test fuzz_aml --nocapture
 
 test: build check-ovmf unit safety
 	@test -d build/root || { echo "build/root missing: run make build first"; exit 1; }
@@ -560,6 +674,9 @@ help:
 	@echo "make test                automated smoke test (boot, shell commands, ring 3); runs make unit first"
 	@echo "make unit                host unit tests of abi, fat, crash dumps and demo smoke checks"
 	@echo "make image               recreate the disk image from scratch (FAT=16|32)"
+	@echo "make legacy              build Legacy BIOS image build/legacy.img (MBR+stage2+FAT32)"
+	@echo "make run-legacy          boot legacy image in QEMU/SeaBIOS (window + serial log)"
+	@echo "make test-legacy         legacy smoke: shell, desktop screendump, clear refusals"
 	@echo "make inspect [DIR=/bin]  list the image contents on the host"
 	@echo "make fsck                check the image with fsck.fat"
 	@echo "make addr2line ADDR=...  resolve a kernel address from a backtrace"

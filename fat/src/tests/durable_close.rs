@@ -210,9 +210,12 @@ fn clean_close_drains_note_before_marker_and_cold_reads_both_fats() {
 #[test]
 fn failed_drain_neither_flushes_nor_marks_clean_before_explicit_retry() {
     let (mut fs, dev) = base(16, "close-drain");
-    let bytes = pattern(2048, 41);
+    // 15.5 row12: целые секторы пишутся напрямую многосекторным запросом,
+    // поэтому отказ дренажа инжектится на частичный хвост, который до
+    // закрытия остаётся грязным в кэше.
+    let bytes = pattern(2000, 41);
     let data = write_new(&mut fs, &bytes);
-    dev.0.borrow_mut().fault = Some(Fault::Write { lba: data[2], persisted: false });
+    dev.0.borrow_mut().fault = Some(Fault::Write { lba: data[3], persisted: false });
     let failure = fs.close_durable().err().unwrap();
     assert_eq!(failure.reason(), DurableCloseError::Drain(FatError::Io));
     {

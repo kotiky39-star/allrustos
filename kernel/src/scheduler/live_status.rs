@@ -198,13 +198,8 @@ pub(super) fn mirror(packet: Packet) {
         pipe::wake_service_frame(channel);
     }
     drop(retired);
-    if effects.first && !effects.stop {
-        crate::serial::write_str(&alloc::format!(
-            "\nwp116-status-pair: first exact reply owner={} generation={} child={} epoch={}\n",
-            stamp.0.owner.pid,
-            stamp.0.owner.generation,
-            stamp.1,
-            stamp.0.epoch
-        ));
-    }
+    // 15.5 строка 8: первый точный ответ больше не пишется в консоль —
+    // в штатном профиле строка рвала prompt и хвост консоли в crashdump.
+    // Живость службы доказывают ps и пожинание/перезапуск в make test.
+    let _ = stamp;
 }

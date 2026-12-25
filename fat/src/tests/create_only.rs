@@ -155,7 +155,9 @@ fn path_validation_and_missing_parent_never_implicitly_create() {
     for path in ["/has\0nul", "/has:colon", "/docs/last.", "/docs/last ", "/bad\nparent/leaf"] {
         assert_eq!(fs.create_and_write_new_file(path, b"x"), Err(BeforePublish(FatError::InvalidName)), "{path:?}");
     }
-    let long_component = format!("/docs/{}", "é".repeat(128));
+    // Предел LFN — 255 единиц UTF-16 (15.5/5), не байт UTF-8: 128 букв
+    // é допустимы, 256 — нет.
+    let long_component = format!("/docs/{}", "é".repeat(256));
     assert_eq!(fs.create_and_write_new_file(&long_component, b"x"), Err(BeforePublish(FatError::InvalidName)));
     assert_eq!(fs.create_and_write_new_file("/absent/name", b"x"), Err(BeforePublish(FatError::NotFound)));
     assert_eq!(fs.create_and_write_new_file("/docs/absent/name", b"x"), Err(BeforePublish(FatError::NotFound)));

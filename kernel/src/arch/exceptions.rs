@@ -72,9 +72,17 @@ pub fn handle(frame: &mut TrapFrame) {
         if vector == 14 && crate::process::handle_cow_fault(frame) {
             return;
         }
-        // WP5.2: если #PF на отсутствие страницы внутри VMA — выделяем фрейм.
-        if vector == 14 && crate::process::handle_demand_page_fault(frame) {
-            return;
+        // WP5.2/15.5: #PF на отсутствие страницы внутри VMA — demand/file
+        // страница или SIGBUS за EOF.
+        if vector == 14 {
+            match crate::process::handle_page_fault(frame) {
+                crate::process::PageFault::Handled => return,
+                crate::process::PageFault::Sigbus => {
+                    crate::process::user_sigbus(frame);
+                    return;
+                }
+                crate::process::PageFault::Unhandled => {}
+            }
         }
         crate::process::user_fault(frame);
         return;
@@ -82,6 +90,46 @@ pub fn handle(frame: &mut TrapFrame) {
     // WP10.1: #PF на пробе чтения — ожидаемый отказ, а не сбой ядра.
     if vector == 14 && crate::arch::cpu::fixup_probe(frame) {
         return;
+    }
+    // 15.5 строка 18: #PF ядра на инструкции copy_from/to_user. Страница
+    // пользователя могла быть demand/COW/файловой (поднимаем тем же путём,
+    // что и #PF ring 3, и повторяем rep movsb с сохранённых rcx/rsi/rdi)
+    // либо её снял/защитил соседний поток между проверкой и копией —
+    // тогда fixup и вызывающий получит -EFAULT, а не остановку системы.
+    // Fault-in только когда copy_*_user явно разрешили (флаг per-CPU):
+    // обработчики берут SCHED/mm замки, под взятым SCHED это дедлок.
+    if vector == 14 && crate::arch::cpu::is_copy_user_insn(frame) {
+        let cr2 = cpu::read_cr2();
+        let no_faultin = crate::arch::percpu::ready()
+            && crate::arch::percpu::current()
+                .copy_no_faultin
+                .load(core::sync::atomic::Ordering::Relaxed);
+        // SCHED занят другим CPU — повторяем инструкцию: #PF случится
+        // снова, когда замок освободится. Под взятым SCHED на этом CPU
+        // (no_faultin) повтор был бы вечным, там сразу fixup.
+        if !no_faultin && crate::scheduler::current_copy_faultin().is_none() {
+            return;
+        }
+        let faultin = !no_faultin
+            && crate::scheduler::current_copy_faultin() == Some(true);
+        if faultin && cr2 < abi::sys::USER_END_ADDR {
+            // Обработчики требуют бит U в коде ошибки; доступ ядра от
+            // имени пользователя семантически тот же.
+            let saved = frame.error_code;
+            frame.error_code |= 0x04;
+            let handled = crate::process::handle_cow_fault(frame)
+                || matches!(
+                    crate::process::handle_page_fault(frame),
+                    crate::process::PageFault::Handled
+                );
+            frame.error_code = saved;
+            if handled {
+                return;
+            }
+        }
+        if crate::arch::cpu::fixup_copy_user(frame) {
+            return;
+        }
     }
     kernel_fault(frame);
 }
@@ -224,8 +272,15 @@ pub fn collect_backtrace(mut rbp: u64, out: &mut [u64]) -> usize {
 /// Одна строка бэктрейса: адрес и, если есть kallsyms (WP4.8), `имя+смещение`.
 /// Для адреса возврата имя ищется по `addr - 1`: после `call` в конце функции
 /// адрес возврата может указывать уже на следующую функцию.
+/// 15.5 строка 10: адрес внутри образа модуля символизируется снимком
+/// его экспортов (`<модуль>:<экспорт>+<смещение>`) раньше kallsyms —
+/// области не пересекаются, но имя модуля точнее сырого адреса.
 pub fn print_frame(depth: usize, addr: u64, is_return: bool) {
     let probe = if is_return { addr.wrapping_sub(1) } else { addr };
+    if let Some(sym) = crate::lkm::symbolize_frame(addr, is_return) {
+        crate::println!("  #{:<2} {:#018x} {}", depth, addr, sym.as_str());
+        return;
+    }
     match crate::kallsyms::lookup(probe) {
         Some((name, off)) => {
             let off = off + u64::from(is_return);

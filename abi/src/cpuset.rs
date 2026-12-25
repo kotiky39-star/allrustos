@@ -24,6 +24,12 @@ impl CpuSet {
         Some(result)
     }
 
+    /// Слова маски для ABI (`SYS_CPU_AFFINITY`): бит `i` слова `i/64`.
+    pub const fn words(self) -> [u64; 4] { self.0 }
+
+    /// Маска из слов ABI; биты вне онлайн-CPU ядро пересекает само.
+    pub const fn from_words(words: [u64; 4]) -> Self { Self(words) }
+
     pub fn insert(&mut self, slot: u32) -> Option<()> {
         let v = Self::only(slot)?;
         *self = self.union(v);

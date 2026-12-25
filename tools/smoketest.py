@@ -27,7 +27,7 @@ from wp124_visual import check_guest as check_wp124_guest
 from wp157_desktop_top import STEPS as WP157_STEPS, check_guest as check_wp157_guest
 from wp154_windows import STEPS as WP154_STEPS, check_guest as check_wp154_guest
 from wp156_launcher import STEPS as WP156_STEPS, check_guest as check_wp156_guest
-from wp1512_frames import check_guest as check_wp1512_guest
+from wp1512_frames import capture, check_guest as check_wp1512_guest, find_word
 from wp155_pinning import STEPS as WP155_STEPS, check_guest as check_wp155_guest, check_restart as check_wp155_restart
 from boot_health_smoke import STEPS as BOOT_HEALTH_STEPS, check_guest as check_boot_health_guest
 from wp166_preview_smoke import STEPS as ASSISTANT_PREVIEW_STEPS, check_guest as check_assistant_preview
@@ -88,6 +88,41 @@ def demo_error(text, n):
     if line != f"all demo threads finished: {count}":
         return f"wrong demo completion: {line}"
     return None
+
+
+def cpuinfo_counters(text):
+    """15.5 строка 17: счётчики из вывода cpuinfo (BSP interrupts + per-CPU).
+
+    Возвращает (bsp_interrupts, {slot: timer_ap}) по последнему полному
+    снимку в тексте или None, если снимка нет.
+    """
+    bsp = re.findall(r"(?m)^interrupts (\d+), syscalls \d+, context switches \d+$", text)
+    cpus = re.findall(r"(?m)^cpu (\d+): apic \d+ timer-ap (\d+) irqs \d+ ipi \d+ switches \d+$", text)
+    if not bsp or not cpus:
+        return None
+    # Последний снимок: строки cpu идут после строки interrupts того же вызова.
+    tail = text.rsplit(f"interrupts {bsp[-1]},", 1)[-1]
+    last = re.findall(r"(?m)^cpu (\d+): apic \d+ timer-ap (\d+) irqs \d+ ipi \d+ switches \d+$", tail)
+    if not last:
+        return None
+    return int(bsp[-1]), {int(slot): int(timer) for slot, timer in last}
+
+
+def idle_timer_quiet(before, after, min_bsp_delta=100, max_ap_delta=10):
+    """Простой AP без лишних IRQ: за окно, где BSP принял >=100 прерываний
+    (системный тик 100 Гц — окно ~1 с гостевого времени), таймер каждого
+    AP вырос не больше чем на max_ap_delta. До строки 17 периодический
+    AP-таймер давал ~100 за то же окно."""
+    if before is None or after is None:
+        return False
+    bsp_before, ap_before = before
+    bsp_after, ap_after = after
+    if bsp_after - bsp_before < min_bsp_delta:
+        return False
+    aps = [slot for slot in ap_after if slot != 0]
+    if not aps or any(slot not in ap_before for slot in aps):
+        return False
+    return all(ap_after[slot] - ap_before[slot] <= max_ap_delta for slot in aps)
 
 
 def launcher_notes_mouse_points(log):
@@ -156,13 +191,20 @@ class Machine:
         # WP13.2.5: usb="multi" — клавиатура и storage одновременно с
         # загрузки; usb="hotplug" — только контроллер и свободный drive
         # usbstick, устройства добавляет/убирает monitor (device_add/del).
+        # WP13.2.6: usb="hub" — usb-hub на root-порту 1, за ним
+        # usb-kbd (port=1.1) и usb-storage (port=1.2).
         usb_args = (["-device", "qemu-xhci,id=xhci"] +
                     (["-device", "usb-kbd,bus=xhci.0"]
                      if usb is True or usb == "multi" else []) +
+                    (["-device", "usb-hub,bus=xhci.0,port=1,id=hub",
+                      "-device", "usb-kbd,bus=xhci.0,port=1.1,id=hubkbd"]
+                     if usb == "hub" else []) +
                     (["-drive", f"file={usb_image},format=raw,if=none,id=usbstick"] +
                      (["-device", "usb-storage,bus=xhci.0,drive=usbstick,removable=true"]
-                      if usb in ("storage", "multi") else [])
-                     if usb in ("storage", "multi", "hotplug") else [])
+                      if usb in ("storage", "multi") else
+                      ["-device", "usb-storage,bus=xhci.0,port=1.2,drive=usbstick,id=hubstick,removable=true"]
+                      if usb == "hub" else [])
+                     if usb in ("storage", "multi", "hotplug", "hub") else [])
                     if usb else [])
         cmd = [args.qemu, "-machine", "pc", "-m", args.mem, "-smp", str(args.smp),
                "-cpu", "qemu64,+smep,+smap,+rdrand"] + shlex.split(args.firmware) + disk_args + (extra_args or []) + net_args + usb_args + [
@@ -375,6 +417,143 @@ def cyrillic_shell_smoke(machine, report):
            "Привет in /docs/тест.txt")
 
 
+def type_ru(machine, physical):
+    """Физические клавиши ЙЦУКЕН одной фразой: Alt+Shift туда и обратно."""
+    machine.chord("alt-shift")
+    machine.type(physical)
+    machine.chord("alt-shift")
+
+
+def click_window(machine, x, y):
+    """Фокус кликом по окну; указатель до этого в (0,0) и туда же возвращается,
+    чтобы WP12.3 ниже по-прежнему начинался с (0,0). Alt+Tab здесь не годится:
+    после destroy фокусного окна число нажатий зависит от прошлого состояния."""
+    machine.mouse_move(x, y)
+    machine.mouse_click()
+    machine.mouse_move(-1200, -900)
+    time.sleep(0.3)
+
+
+def notes_cyrillic_smoke(machine, report):
+    """15.5/5: кириллица в окне Notes — ввод, имя файла в диалоге, чтение.
+
+    pfvtnrf = «заметка» физическими клавишами; содержимое «Привет» (12 байт).
+    """
+    machine.mark()
+    machine.type("/bin/notes.elf --smoke-save &\n")
+    opened = machine.wait_for("notes: drag=select", 20)
+    saved = closed = readback = False
+    if opened:
+        click_window(machine, 400, 250)  # центр окна Notes (200,100,400,300)
+        type_ru(machine, "Ghbdtn")
+        machine.mark()
+        machine.chord("ctrl-s")
+        if machine.wait_for("notes: smoke save dialog ready", 10):
+            machine.mark()
+            type_ru(machine, "pfvtnrf")
+            machine.type(".txt\n")
+            saved = machine.wait_for("notes: smoke save complete (12 bytes)", 15)
+        machine.mark()
+        machine.chord("esc")
+        closed = machine.wait_for("notes: done", 10)
+        if saved and closed:
+            machine.mark()
+            machine.type("cat /docs/")
+            type_ru(machine, "pfvtnrf")
+            machine.type(".txt\n")
+            readback = machine.wait_for(r"re:^Привет$", 15)
+    report("gui: notes cyrillic input, save заметка.txt, read-back",
+           bool(opened and saved and closed and readback),
+           "Привет in /docs/заметка.txt via Notes window")
+
+
+def files_cyrillic_frame_smoke(machine, report, focus):
+    """15.5/5: окно Files показывает кириллические имена — глифы на кадре."""
+    machine.mark()
+    machine.type("files /docs\n")
+    opened = machine.wait_for("files: opening /docs", 20)
+    found = None
+    closed = False
+    if opened:
+        focus(2)
+        time.sleep(0.5)
+        try:
+            frame = capture(machine, 1024, 768)
+            # Фон окна Files в точке ниже строк каталога (окно 160,80,480,420).
+            bg = frame[3 * (480 * 1024 + 620):3 * (480 * 1024 + 620) + 3]
+            found = find_word(frame, "тест", bg) or find_word(frame, "заметка", bg)
+        except Exception as error:  # кадр не снялся — честный FAIL шага
+            print(f"files cyrillic frame: {error}")
+        machine.mark()
+        machine.type("q")
+        closed = machine.wait_for("files: done", 10)
+    report("gui: files window shows cyrillic names (frame glyphs)",
+           bool(opened and found and closed),
+           f"тест/заметка glyphs at {found}")
+
+
+def invalid_utf8_notes_smoke(machine, report):
+    """15.5/5: файл с невалидным UTF-8 (texttest) открывается в Notes и
+    печатается cat с заменой, shell и окно не ломаются."""
+    machine.mark()
+    machine.type("notes /docs/bad-utf8.txt &\n")
+    opened = machine.wait_for("notes: drag=select", 20)
+    closed = printed = False
+    if opened:
+        click_window(machine, 400, 250)
+        machine.mark()
+        machine.chord("esc")
+        closed = machine.wait_for("notes: done", 10)
+    if closed:
+        machine.mark()
+        machine.type("cat /docs/bad-utf8.txt\n")
+        if machine.wait_for(ROOT_PROMPT_EXPECT, 15):
+            out = machine.text()[machine.offset:]
+            printed = "bad " in out and "�" in out
+    report("gui: invalid utf8 file opens in Notes, cat replaces bytes",
+           bool(opened and closed and printed),
+           "notes done + cat bad � + prompt")
+
+
+def shell_cyrillic_cleanup_smoke(machine, report):
+    """15.5/5: ls видит кириллицу, cat по верхнему регистру, rm удаляет."""
+    machine.mark()
+    machine.type("ls /docs\n")
+    listed = machine.wait_for(ROOT_PROMPT_EXPECT, 15)
+    out = machine.text()[machine.offset:] if listed else ""
+    listed = listed and "тест.txt" in out and "заметка.txt" in out
+    report("shell: ls lists cyrillic names", listed, "тест.txt + заметка.txt in ls /docs")
+
+    machine.mark()
+    machine.type("cat /docs/")
+    type_ru(machine, "NTCN")  # ТЕСТ
+    machine.type(".txt\n")
+    upper = machine.wait_for(r"re:^Привет$", 15)
+    report("shell: cat by uppercase cyrillic name", upper, "Привет via /docs/ТЕСТ.txt")
+
+    machine.mark()
+    machine.type("rm /docs/")
+    type_ru(machine, "ntcn")
+    machine.type(".txt /docs/")
+    type_ru(machine, "pfvtnrf")
+    machine.type(".txt /docs/bad-utf8.txt\n")
+    removed = machine.wait_for(ROOT_PROMPT_EXPECT, 15)
+    gone = False
+    if removed:
+        machine.mark()
+        machine.type("ls /docs\n")
+        if machine.wait_for(ROOT_PROMPT_EXPECT, 15):
+            out = machine.text()[machine.offset:]
+            gone = "тест.txt" not in out and "заметка.txt" not in out
+        machine.mark()
+        machine.type("cat /docs/")
+        type_ru(machine, "ntcn")
+        machine.type(".txt\n")
+        gone = gone and machine.wait_for("cat: /docs/тест.txt:", 15)
+    report("shell: rm cyrillic names, gone from ls and cat",
+           bool(removed and gone), "тест.txt/заметка.txt removed")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qemu", default="qemu-system-x86_64")
@@ -385,7 +564,7 @@ def main():
     ap.add_argument("--keep-log", default="build/test-serial.log")
     ap.add_argument("--extra", default="", help="extra QEMU arguments, e.g. '-enable-kvm -cpu host'")
     ap.add_argument("--smp", type=int, default=2, help="number of CPUs (>= 2: SMP checks for every AP)")
-    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb,liveram,acpi (набор boot всегда включается)")
+    ap.add_argument("--only", default="", help="запустить только наборы: boot,smp,fs,ring3,net,tcp,dynlink,lkm,livepatch,crashdump,gui,virtio,nvme,netvirtio,usb,liveram,acpi,desktopsize (набор boot всегда включается)")
     ap.add_argument("--report", default="build/test-report.json", help="путь к JSON-отчёту, по умолчанию build/test-report.json")
     ap.add_argument("--volume-inventory", action="store_true")
     ap.add_argument("--wp163-root-observation", action="store_true",
@@ -444,8 +623,22 @@ def main():
         "irq routed to AP": {"smp"},
         "irq timer remains on bsp": {"smp"},
         "irq ahci msi on ap": {"smp"},
+        "irq affinity userland": {"smp"},
+        "irq proc routes ring3": {"smp"},
+        "irq affinity migration": {"smp"},
+        "irq affinity eperm": {"smp"},
+        "irq retarget ahci to bsp": {"smp"},
+        "irq balance restores ahci": {"smp"},
+        "proc interrupts snapshot": {"smp"},
         "msi route active": {"boot"},
         "smap self-test": {"boot"},
+        "protect bits bsp ap": {"smp"},
+        "process permissions": {"ring3"},
+        "crash dump file denied to non-root": {"ring3"},
+        "copy user fault-safe": {"ring3"},
+        "copy lazy fault-in": {"ring3"},
+        "copy cow copy_to": {"ring3"},
+        "copy thread munmap race": {"ring3"},
         "ioapic routing": {"boot"},
         "msi message format": {"boot"},
         "lkm region": {"lkm"},
@@ -457,6 +650,12 @@ def main():
         "ahci msi enabled": {"boot"},
         "e1000 link": {"net"},
         "dhcp lease": {"net"},
+        "dhcp nak rediscovery": {"net"},
+        "dhcp lease renewed": {"net"},
+        "nslookup fallback retry": {"net"},
+        "nslookup aaaa": {"net"},
+        "nslookup cache": {"net"},
+        "tcp client loss reorder": {"net"},
         "net config applied": {"net"},
         "e1000 irq delivery": {"net"},
         "net backend registered": {"net"},
@@ -495,6 +694,7 @@ def main():
         "sigtest v2 SA_NODEFER": {"ring3"},
         "sigtest stop/cont": {"ring3"},
         "sigtest waitpid": {"ring3"},
+        "sigtest posix groups": {"ring3"},
         "shell job start": {"ring3"},
         "shell job stop": {"ring3"},
         "shell job stop again": {"ring3"},
@@ -515,8 +715,19 @@ def main():
         "mmap kernel range rejected": {"ring3"},
         "mmap vma split": {"ring3"},
         "mmap independent shared files": {"ring3"},
+        "mmap pseudo ENODEV": {"ring3"},
+        "mmap unlink mapped": {"ring3"},
+        "mmap truncate SIGBUS regrow": {"ring3"},
+        "mmap threads shared map": {"ring3"},
         "userland heap": {"ring3"},
         "pipes and dup2": {"ring3"},
+        "poll multi-fd and ipv6 loopback": {"ring3"},
+        "poll second socket wake": {"ring3"},
+        "poll pipe hup": {"ring3"},
+        "udp ipv6 loopback": {"ring3"},
+        "tcp ipv6 loopback hup": {"ring3"},
+        "poll stdin waiting": {"ring3"},
+        "poll stdin keyboard wake": {"ring3"},
         "shell pipeline": {"ring3"},
         "shell nested pipeline": {"ring3"},
         "shell pipeline no match": {"ring3"},
@@ -528,9 +739,18 @@ def main():
         "shell expanded destination": {"ring3"},
         "pipes after migration": {"ring3", "smp"},
         "cow fork": {"ring3"},
+        "vm 15.5 row2": {"ring3"},
+        "vm stack growth": {"ring3"},
+        "vm cow mprotect isolation": {"ring3"},
+        "vm frames pt pd freed": {"ring3"},
+        "vm demand cow in thread": {"ring3"},
         "mem limit": {"ring3"},
         "elf dynamic linking": {"dynlink"},
         "insmod hello.ko": {"lkm"},
+        "modabi": {"lkm"},
+        "modabi heap profile": {"lkm"},
+        "modsym hello_answer": {"lkm"},
+        "modsym offset": {"lkm"},
         "notification appears on insmod": {"lkm"},
         "insmod linked": {"lkm"},
         "lsmod": {"lkm"},
@@ -572,6 +792,11 @@ def main():
         "wp95 insmod heap base": {"lkm"},
         "wp95 heap dependency refused": {"lkm"},
         "wp95 rmmod heap base": {"lkm"},
+        "wp95 journal load base": {"lkm"},
+        "wp95 journal load user deps": {"lkm"},
+        "wp95 journal unload user deps": {"lkm"},
+        "wp95 rmmod user released deps": {"lkm"},
+        "wp95 journal unload base": {"lkm"},
         "livepatch self-test": {"livepatch"},
         "livepatch stops all other CPUs": {"livepatch"},
         "livepatch wp restored": {"livepatch"},
@@ -696,8 +921,13 @@ def main():
         "tlb runtime shootdown": {"smp"},
         "ahci msi interrupts": {"boot"},
         "cpuinfo idle mode": {"boot", "smp"},
+        "scale cpu slots 256": {"boot", "smp"},
+        "idle ap timer quiet": {"smp"},
         "disk bench": {"fs", "smp"},
         "disk irq completion": {"fs"},
+        "storage ahci diag": {"fs"},
+        "storage test ahci": {"fs"},
+        "storage check ahci": {"fs"},
         "data cache": {"fs"},
         "fsck clean volume": {"fs"},
         "sync command": {"fs"},
@@ -705,6 +935,13 @@ def main():
         "devfs": {"fs"},
         "procfs meminfo": {"fs"},
         "procfs tasks": {"fs"},
+        "mounts two ram volumes": {"fs"},
+        "mounts distinct data": {"fs"},
+        "mounts fsck mounted": {"fs"},
+        "dev boundary and proc mounts": {"fs"},
+        "mounts umount one keeps other": {"fs"},
+        "mounts umount last root intact": {"fs"},
+        "ktest mounts": {"fs"},
         "kaslr relocations applied": {"boot"},
         "kaslr shell measurement": {"fs"},
         "kaslr proc redacted": {"fs"},
@@ -715,6 +952,9 @@ def main():
         "volume read-only inventory stable": {"fs"},
         "wp163 root observation": {"fs"},
         "ctrl-c": {"ring3"},
+        "wp116 statusd restart": {"ring3"},
+        "row8 gui: files reaps notes child": {"gui"},
+        "row8 gui: every menu launch reaped by init, no zombie": {"gui"},
         # WP11.2.1/WP11.2.2: PIE и зависимости/COPY — набор dynlink для ONLY-прогонов.
         "pie exec from shell": {"dynlink"},
         "pie loaded in window": {"dynlink"},
@@ -752,6 +992,23 @@ def main():
         "pie tls exec from shell": {"dynlink"},
         "pie tls clone thread": {"dynlink"},
         "pie tls all ok": {"dynlink"},
+        # 15.5 строка 7: ELF — режимы связывания, слабые символы, IFUNC,
+        # неподдерживаемый ABI.
+        "dynload lazy plt fork": {"dynlink"},
+        "dynload lazy plt parent": {"dynlink"},
+        "dynload weak missing": {"dynlink"},
+        "dynload weak override": {"dynlink"},
+        "dynload bind now missing": {"dynlink"},
+        "dynload bind lazy missing loads": {"dynlink"},
+        "dynload bind lazy missing call faults": {"dynlink"},
+        "dynload ifunc": {"dynlink"},
+        "dynload ifunc before ctor": {"dynlink"},
+        "dynload unsupported abi": {"dynlink"},
+        "dynload hidden symbol": {"dynlink"},
+        "pie lazy exec from shell": {"dynlink"},
+        "pie lazy plt": {"dynlink"},
+        "pie lazy weak missing": {"dynlink"},
+        "pie lazy all ok": {"dynlink"},
     }
 
     def step_sets(name):
@@ -814,7 +1071,7 @@ def main():
 
     steps = [
     ("boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
-        ("sync mcs lock", None, "force-unlock + waiters OK", 1),
+        ("sync mcs lock", None, "MCS lock: FIFO(40) + guard + force-unlock + waiters + recursive-diag OK", 1),
         # WP15.2: скруглённая растеризация (coverage/blend/rect_rounded/capsule)
         # и токены «Орбиты» — оба self-теста на загрузке.
         ("gfx rounded self-test", None, "gfx rounded: Rounded self-test passed", 1),
@@ -837,6 +1094,10 @@ def main():
         ("smap self-test", None, "SMAP: on (kernel read of a user page faults without stac", 1),
     ] + ap_steps + [
         ("smp cpus online", None, f"SMP: {n} CPUs online", 5),
+        # 15.5 строка 18: биты WP/SMEP/SMAP подтверждены чтением CR0/CR4
+        # на BSP и каждом AP (раньше самотест SMAP был только на BSP).
+        ("protect bits bsp ap", None,
+         r"re:protect: WP/SMEP/SMAP bits verified on [1-9][0-9]* CPUs \(BSP\+AP\)", 5),
         ("tlb shootdown coherent", None, "shootdown coherent", 10),
         ("reschedule ipi ack", None, "reschedule IPI: AP ack OK", 5),
         ("tlb sync self-test", None, "fresh no-op", 5),
@@ -862,11 +1123,14 @@ def main():
         ("msi route active", None, "msi: ahci vector 0x46 -> APIC 1", 5),
         # WP1.4: E1000, ARP/IPv4/ICMP и UDP-сокеты из ring 3.
         ("e1000 link", None, "e1000: MAC", 5),
+        # Строка 14: первый REQUEST локальная сеть отклоняет NAK-ом, гость
+        # начинает выбор заново и получает аренду (следующий шаг).
+        ("dhcp nak rediscovery", None, "dhcp: NAK, rediscovering", 10),
         # WP7.2: адрес, маска, шлюз и DNS получены по DHCP (локальная сеть).
         ("dhcp lease", None, "dhcp: lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3", 10),
         ("net backend registered", None, "net: backend e1000 (builtin)", 20),
         ("net icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
-        ("net config applied", "net\n", "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3", 10),
+        ("net config applied", "net\n", "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3 DNS2 10.0.2.100", 10),
         ("net ping command", "ping\n", "3 received", 15),
         # WP7.7: IPv6/NDP/ICMPv6 echo до шлюза локальной сети (fec0::2).
         ("net ping6 command", "ping6\n", "3 received", 15),
@@ -878,6 +1142,27 @@ def main():
          "re:netdemo: poll ->1 readable[\\s\\S]*netdemo: UDP reply \\d+ bytes "
          "from 10\\.0\\.2\\.100:53[\\s\\S]*"
          "netdemo: DNS A example\\.com -> 192\\.0\\.2\\.123", 20),
+        # Строка 14: основной DNS из DHCP (10.0.2.3) молчит, первый запрос
+        # резервному (10.0.2.100) локальная сеть теряет — гость обязан
+        # перейти на резервный и повторить, а не зависнуть.
+        ("nslookup fallback retry", "nslookup example.net\n",
+         "nslookup: example.net -> 192.0.2.124", 20),
+        # Строка 14: AAAA через те же серверы из DHCP.
+        ("nslookup aaaa", "nslookup -6 example.com\n",
+         "nslookup: example.com -> 2001:db8::123", 20),
+        # Строка 14: повторный запрос того же имени — из кэша по TTL
+        # (первый был шагом nslookup выше, явный сервер).
+        ("nslookup cache", "nslookup example.com 10.0.2.100 53\n",
+         "nslookup: example.com -> 192.0.2.123 (cached)", 15),
+        # Строка 14: короткая аренда (16 с, T1 8 с) продлевается unicast
+        # REQUEST-ом без нового DISCOVER.
+        ("dhcp lease renewed", None, "dhcp: lease renewed 10.0.2.15/24", 30),
+        # Строка 14: TCP против пира локальной сети — потеря первого
+        # сегмента, SACK/fast retransmit, MSS 512 пира, window scaling,
+        # ответ с перестановкой сегментов, TIME_WAIT re-ACK. Статистику
+        # пира проверяет отдельный блок ниже по имени шага.
+        ("tcp client loss reorder", "tcpdemo client 10.0.2.100 8080\n",
+         "tcpdemo: client ok sent 8192 received 4096", 40),
         # WP7.5: netd ждёт пакета во сне на прерывании, а не в цикле опроса.
         ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 10),
         # WP7.4: RX/TX обслуживаются по прерыванию (netd спит до IRQ).
@@ -894,7 +1179,7 @@ def main():
         ("ping refused while e1000 stopped", "ping\n", "ping: no network device", 10),
         ("e1000 restart", "net start\n", "e1000: restarted", 15),
         ("net config preserved after e1000 restart", "net\n",
-         "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3", 10),
+         "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3 DNS2 10.0.2.100", 10),
         ("ping after e1000 restart", "ping\n", "3 received", 25),
         # WP2.1: POSIX-подобные сигналы (sigaction, sigprocmask, sigreturn, kill_sig).
         ("sigtest signals", "sigtest\n", "SIGTEST: ALL OK", 15),
@@ -930,6 +1215,10 @@ def main():
         # WP11.3.2: waitpid WUNTRACED/WCONTINUED/WNOHANG, POSIX-статусы,
         # SIGCHLD при остановке и продолжении, EINVAL/ECHILD.
         ("sigtest waitpid", "sigtest waitpid\n", "WAITTEST: ALL OK", 25),
+        # 15.5 строка 6: группы процессов (setpgid/kill(-pgid)/waitpid по
+        # группе), SIGPIPE в конвейере, SIGTTIN/SIGTTOU, SA_RESETHAND/
+        # SA_NOCLDSTOP, дубликаты сокетов переживают закрытие оригинала.
+        ("sigtest posix groups", "sigtest posix\n", "POSIXTEST: ALL OK", 40),
         # WP11.3.2: job control в shell: фон -> SIGSTOP -> jobs stopped ->
         # bg -> jobs running -> снова STOP -> fg доводит до выхода с кодом 7.
         ("shell job start", "sigtest jobchild &\n", "sigtest started in background", 15),
@@ -963,14 +1252,39 @@ def main():
         # WP5.3: частичные munmap/mprotect режут VMA; MAP_FIXED заменяет; PROT_NONE.
         ("mmap vma split", None, "vma split: OK", 1),
         ("mmap independent shared files", None, "independent shared file mappings: OK", 1),
+        # 15.5 строка 3: псевдофайлы без фиктивных данных, unlink/truncate
+        # открытых отображений, SIGBUS за EOF, общая карта потоков.
+        ("mmap pseudo ENODEV", None, "pseudo mmap ENODEV: OK", 1),
+        ("mmap unlink mapped", None, "unlink mapped keeps object: OK", 1),
+        ("mmap truncate SIGBUS regrow", None, "truncate mapped + SIGBUS + regrow: OK", 1),
+        ("mmap threads shared map", None, "threads shared map + parallel mmap: OK", 1),
         # WP10.2: mmaptest exec-ит себя: базы mmap без подсказки и стека у
         # двух запусков разные и в своих окнах (проверяет гость, не парсинг).
         ("aslr mmap base", None, "ASLR mmap base different in window: OK", 1),
         ("aslr stack", None, "ASLR stack different in window: OK", 1),
         # WP5.5: куча процесса (alloc) поверх mmap: рост, переиспользование, возврат ядру.
         ("userland heap", "heaptest\n", "HEAPTEST: ALL OK", 15),
+        # 15.5 строка 4 (WP5.5/5.6/5.8): RSS/возврат арен и крупных блоков,
+        # выравнивание > страницы, параллельное выделение из потоков clone,
+        # сигнал на предвыделенном резерве без зависания.
+        ("allocator row4", "alloctest\n", "ALLOCTEST: ALL OK", 60),
+        ("allocator rss return", None, r"re:large RSS \d+ -> \d+ -> \d+ pages \(16 MiB load returned\): OK", 1),
+        ("allocator arena return", None, r"re:arenas \d+ -> \d+ -> \d+ KiB, RSS \d+ -> \d+ -> \d+ pages, returned \+\d+ KiB: OK", 1),
+        ("allocator big alignment", None, "alignment 8 KiB..1 MiB alloc/realloc/zeroed: OK", 1),
+        ("allocator threads", None, r"re:4 threads x 20000 parallel alloc/free \(done=4, errors=0, sums nonzero=4\): OK", 1),
+        ("allocator signal reserve", None, r"re:signal during heap load: handled=\d+ lost=0 reserve_free=16 iterations=\d+: OK", 1),
         # WP6.6: каналы (блокировка без опроса, EOF, EPIPE) и dup2.
         ("pipes and dup2", "pipetest\n", "PIPETEST: ALL OK", 15),
+        # 15.5 row15: poll двух сокетов+канала независимо, HUP/POLLOUT,
+        # UDP/TCP loopback IPv4 и IPv6.
+        ("poll multi-fd and ipv6 loopback", "poll6test\n", "POLL6TEST: ALL OK", 20),
+        ("poll second socket wake", None, "poll wakes on second socket only: OK", 1),
+        ("poll pipe hup", None, "poll pipe POLLHUP without writers: OK", 1),
+        ("udp ipv6 loopback", None, "udp ipv6 loopback: OK", 1),
+        ("tcp ipv6 loopback hup", None, "tcp POLLHUP and EOF after peer close: OK", 1),
+        # poll(stdin): программа ждёт, смоук печатает строку с клавиатуры.
+        ("poll stdin waiting", "poll6test stdin\n", "poll6test: waiting stdin", 15),
+        ("poll stdin keyboard wake", "hello-poll\n", "POLL6TEST STDIN: ALL OK", 15),
         # WP11.4: стандартная библиотека userland (env/process/time/directory/io).
         ("userland stdlib", 'export WP114_ENV="stdlib ok"\nstdlibtest\n',
          "STDLIBTEST: ALL OK", 15),
@@ -979,6 +1293,9 @@ def main():
         ("userland stdlib fs", None, "STDLIBTEST: fs write/read/remove PASS", 1),
         ("userland stdlib net", None, "STDLIBTEST: net addr parse/pack PASS", 1),
         ("userland stdlib args", None, "STDLIBTEST: args flag/value_after PASS", 1),
+        # 15.5 строка 8: неблокирующее пожинание детей в общей библиотеке.
+        ("userland stdlib try_reap", None,
+         "STDLIBTEST: try_reap_any nohang PASS", 1),
         # Match exactly one standalone filename, not the serial echo of the command.
         ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 15),
         ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 15),
@@ -999,6 +1316,13 @@ def main():
          "export WP113_FILE=wp113exp.txt\necho wp113 expanded redirect>$WP113_FILE\ncat $WP113_FILE\n",
          r"re:^wp113 expanded redirect$", 20),
         ("cow fork", "cowtest\n", "COWTEST: ALL OK", 15),
+        # 15.5/2: виртуальная память — рост стека, COW против mprotect,
+        # demand в потоке, MAP_FIXED поверх двух VMA, сверка фреймов.
+        ("vm 15.5 row2", "vmtest\n", "VMTEST: ALL OK", 20),
+        ("vm stack growth", None, "stack grows past 64KiB (deep recursion): OK", 1),
+        ("vm cow mprotect isolation", None, "cow+mprotect RW child writes own copy: OK", 1),
+        ("vm frames pt pd freed", None, "PT/PD/PDPT freed over 16 cycles: OK", 1),
+        ("vm demand cow in thread", None, "demand+COW fault in thread: OK", 1),
         ("mem limit", "memlimit\n", "MEMLIMIT: ALL OK", 15),
         # WP10.6.1: идентичность процесса. Shell — root; uidtest проверяет
         # наследование spawn/fork, сохранение при exec, сброс в 1000 и
@@ -1011,7 +1335,24 @@ def main():
         # системные настройки, не видит clipboard root, своих потомков
         # убивает; root убивает любого.
         ("process permissions", "permtest\n", "PERMTEST: ALL OK", 15),
-        ("ps shows uid", "ps\n", r"re:PID\s+PPID\s+UID\s+GID\s+TYPE", 15),
+        # 15.5 строка 11: актёр uid 1000 не открывает и не удаляет
+        # /crash.dmp напрямую (сырая RAM), а не только через dumpcat.
+        ("crash dump file denied to non-root", None, "PERMTEST: crash dump file denied to non-root", 5),
+        ("negative rights setuid proc", None,
+         "PERMTEST: negative rights (setuid/proc) denied", 1),
+        # 15.5 строка 18: copy_from/to_user с перехватом #PF — fault-in
+        # ленивого и COW-буфера, -EFAULT на плохих указателях, гонка
+        # munmap/mmap соседнего потока против копии (не падение ядра).
+        ("copy user fault-safe", "copytest\n", "COPYTEST: ALL OK", 20),
+        ("copy lazy fault-in", None, "COPYTEST lazy fault-in: OK", 1),
+        ("copy cow copy_to", None, "COPYTEST cow copy_to: OK", 1),
+        ("copy thread munmap race", None,
+         r"re:COPYTEST thread munmap race: OK \(ok=[0-9]+ efault=[0-9]+\)", 1),
+        # 15.5 строка 18: W^X (RWX/неизвестный prot — EINVAL, RW не
+        # исполняется, RX не пишется) и guard-страница под стеком.
+        ("wx mmap mprotect", None, "COPYTEST wx: OK", 1),
+        ("stack guard page", None, "COPYTEST guard page: OK", 1),
+        ("ps shows uid", "ps\n", r"re:PID\s+PPID\s+UID\s+GID\s+PGID\s+TYPE", 15),
         # WP2.3: загрузка .so, все типы релокаций, RELRO, наследование при fork.
         ("hexdump so", "hexdump /lib/libdemo.so 32\n", "7f 45 4c 46", 10),
         ("hexdump ko", "hexdump /lib/modules/hello.ko 32\n", "7f 45 4c 46", 10),
@@ -1038,6 +1379,22 @@ def main():
         ("dynload tls clone thread", None, "parent tls_get after clone = 44: OK", 5),
         ("dynload tls fork", None, "fork child: TLS values inherited = 42: OK", 5),
         ("dynload broken pt_tls", None, "load_so(broken PT_TLS align) = -8: OK", 5),
+        # 15.5 строка 7: ленивый PLT (первый вызов в потомке — COW GOT и
+        # сохранение аргументов, затем первый вызов родителя), слабые
+        # символы, режимы lazy/now на отсутствующем сильном символе,
+        # IFUNC/IRELATIVE до конструкторов, неподдерживаемый ABI — ENOEXEC,
+        # hidden-символ не экспортируется.
+        ("dynload lazy plt fork", None, "lazy PLT first call in fork child (args preserved) = 21: OK", 5),
+        ("dynload lazy plt parent", None, "lazy_answer() again (filled GOT) = 42: OK", 5),
+        ("dynload weak missing", None, "weak missing fn+data pointers are null = 3: OK", 5),
+        ("dynload weak override", None, "weak defined yields to strong liba = 42: OK", 5),
+        ("dynload bind now missing", None, "load_so(now missing symbol) = -8: OK", 5),
+        ("dynload bind lazy missing loads", None, "lazy missing: bind_answer() without missing symbol = 42: OK", 5),
+        ("dynload bind lazy missing call faults", None, "lazy missing: parent alive after child fault = 42: OK", 5),
+        ("dynload ifunc", None, "ifunc resolver called once per slot = 2: OK", 5),
+        ("dynload ifunc before ctor", None, "ifunc resolved before ctor = 42: OK", 5),
+        ("dynload unsupported abi", None, "load_so(unsupported ABI execstack) = -8: OK", 5),
+        ("dynload hidden symbol", None, "hidden lib cos_twice_add(20, 1) = 42: OK", 5),
         # WP11.1.4: fini при выходе потомка (FINI_ARRAY обратный порядок,
         # рекурсия из DT_FINI — EBUSY), каскад libfinib->libfinia
         # (зависимые раньше зависимостей), refcount живых зависимых,
@@ -1089,12 +1446,24 @@ def main():
         ("pie tls exec from shell", "pietls\n", "PIETLS: main local-exec template and ctor OK", 15),
         ("pie tls clone thread", None, "PIETLS: clone thread templates OK", 5),
         ("pie tls all ok", None, "PIETLS: ALL OK", 5),
+        # 15.5 строка 7: PIE с ленивым PLT главного образа, IFUNC до
+        # конструктора и слабым неопределённым указателем.
+        ("pie lazy exec from shell", "pielazy\n", "PIELAZY: ifunc resolved before ctor OK", 15),
+        ("pie lazy plt", None, "PIELAZY: lazy PLT liba_value=40 OK", 5),
+        ("pie lazy weak missing", None, "PIELAZY: weak missing OK", 5),
+        ("pie lazy all ok", None, "PIELAZY: ALL OK", 5),
         # WP3.1: модули ядра — загрузка, импорт экспортов ядра, вызов, выгрузка без утечек.
         ("insmod hello.ko", "insmod /lib/modules/hello.ko\n", "hello.ko: init (kernel symbols", 15),
         # WP15.8: уведомление-капсула при загрузке модуля — строка в журнале + капсула на экране.
         ("notification appears on insmod", None, "notification: lkm: hello loaded", 5),
         # WP10.5: 3 cos_* + __stack_chk_guard/__stack_chk_fail (канарейка модуля).
         ("insmod linked", None, "5 imported symbols, 1 RELRO page(s); dependencies: none", 5),
+        # 15.5 строка 10: явный ABI модулей и символизация экспорта тем же
+        # снимком, что бэктрейс паники/dumpcat.
+        ("modabi", "modabi\n", "module ABI v1: kernel exports: cos_log cos_log_u64 cos_uptime_ms cos_lp_sleeper_wait", 10),
+        ("modabi heap profile", None, "module ABI v1: heap profile exports: cos_alloc cos_free", 5),
+        ("modsym hello_answer", "modsym hello hello_answer\n", r"re:modsym: hello\.hello_answer at 0x[0-9a-f]+ symbolizes as hello:hello_answer\+0x0;", 10),
+        ("modsym offset", None, "hello:hello_answer+0x4", 5),
         ("lsmod", "lsmod\n", "1 module(s)", 10),
         ("modcall", "modcall hello hello_answer\n", "hello.hello_answer() = 42", 10),
         ("modcall count", "modcall hello hello_calls\n", "hello.hello_calls() = 1", 10),
@@ -1122,19 +1491,24 @@ def main():
         # heap-модуль зависимостью быть не может (контракт WP9.4).
         ("wp95 insmod user without base", "insmod /lib/modules/wp95_user.ko\n", "missing dependency 'wp95_base' (DT_NEEDED wp95_base.ko)", 10),
         ("wp95 insmod base", "insmod /lib/modules/wp95_base.ko\n", "wp95_base.ko: init (exports wp95_answer)", 15),
+        ("wp95 journal load base", None, r"re:lkm journal #\d+: load wp95_base deps=\[\]", 5),
         ("wp95 failuser init rollback", "insmod /lib/modules/wp95_failuser.ko\n", "cos_module_init returned 7", 10),
         ("wp95 rollback unpins base", "lsmod\n", r"re:^wp95_base\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+1\s+0\s+—\s+-$", 10),
         ("wp95 insmod user", "insmod /lib/modules/wp95_user.ko\n", "wp95_user.ko: init (dependency wp95_base resolved)", 15),
         ("wp95 user resolved base symbol", None, "wp95_user.ko: wp95_answer() = 90", 5),
         ("wp95 insmod user deps", None, "dependencies: wp95_base", 5),
+        ("wp95 journal load user deps", None, r"re:lkm journal #\d+: load wp95_user deps=\[wp95_base\]", 5),
         ("wp95 modcall through dependency", "modcall wp95_user wp95_user_answer\n", "wp95_user.wp95_user_answer() = 95", 10),
         ("wp95 lsmod base pinned", "lsmod\n", r"re:^wp95_base\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+1\s+1\s+—\s+-$", 10),
         ("wp95 lsmod user deps", None, r"re:^wp95_user\s+0x[0-9a-f]+-0x[0-9a-f]+\s+\d+\s+\d+\s+3\s+0\s+—\s+wp95_base$", 10),
         ("wp95 rmmod base busy", "rmmod wp95_base\n", "device or resource busy (1 user(s): active calls, live patches or dependent modules)", 10),
         ("wp95 rmmod user", "rmmod wp95_user\n", "wp95_user.ko: exit", 10),
         ("wp95 rmmod user unloaded", None, "wp95_user unloaded: freed", 5),
+        ("wp95 journal unload user deps", None, r"re:lkm journal #\d+: unload wp95_user deps=\[wp95_base\]", 5),
+        ("wp95 rmmod user released deps", None, "released dependencies: wp95_base", 5),
         ("wp95 rmmod base after user", "rmmod wp95_base\n", "wp95_base unloaded: freed", 10),
         ("wp95 frames back to zero", None, "0 frames leaked, slot clear; module frames in use: 0", 5),
+        ("wp95 journal unload base", None, r"re:lkm journal #\d+: unload wp95_base deps=\[\]", 5),
         ("wp95 insmod heap base", "insmod /lib/modules/wp94_leakcheck.ko\n", "wp94_leakcheck loaded at", 15),
         ("wp95 heap dependency refused", "insmod /lib/modules/wp95_heapdep.ko\n", "operation not permitted (dependency 'wp94_leakcheck' is a heap module", 10),
         ("wp95 rmmod heap base", "rmmod wp94_leakcheck\n", "lkm: wp94_leakcheck leaked 63 bytes, reclaimed 63 bytes", 10),
@@ -1303,6 +1677,24 @@ def main():
         ("devfs", "ls /dev\n", "null", 10),
         ("procfs meminfo", "cat /proc/meminfo\n", "MemTotal:", 10),
         ("procfs tasks", "cat /proc/tasks\n", "pid ppid", 10),
+        # Реестр 15.5, строка 13: таблица монтирования — корень и два RAM-тома
+        # одновременно, разные данные по одному имени, fsck смонтированного,
+        # граничное чтение бесконечного источника и безопасное размонтирование.
+        ("mounts two ram volumes", "mkdir /mnt /mnt2\nmount ram /mnt\nmount ram /mnt2\nmount\n",
+         r"re:/mnt ram fat16 rw[\s\S]*/mnt2 ram fat16 rw", 15),
+        ("mounts distinct data",
+         "write /mnt/hello.txt ram-one\nwrite /mnt2/hello.txt ram-two\ncat /mnt/hello.txt /mnt2/hello.txt /hello.txt\n",
+         r"re:ram-one\s+ram-two\s+Hello from FAT", 15),
+        ("mounts fsck mounted", "fsck /mnt\n",
+         "fsck: 0 lost cluster(s) freed, 0 cross-link(s) repaired, 0 directory repair(s)", 15),
+        ("dev boundary and proc mounts", "ls /dev\ncat /dev/zero\ncat /proc/mounts\n",
+         r"re:urandom[\s\S]*cat: /dev/zero: invalid argument[\s\S]*/ root fat rw[\s\S]*/mnt ram fat16 rw", 15),
+        ("mounts umount one keeps other", "umount /mnt2\ncat /mnt2/hello.txt\ncat /mnt/hello.txt\n",
+         r"re:umount: /mnt2 unmounted \(synced, clean\)[\s\S]*no such file[\s\S]*ram-one", 15),
+        ("mounts umount last root intact", "umount /mnt\ncat /mnt/hello.txt\ncat /hello.txt\nrm /mnt /mnt2\n",
+         r"re:umount: /mnt unmounted \(synced, clean\)[\s\S]*no such file[\s\S]*Hello from FAT", 15),
+        ("ktest mounts", "ktest mounts\n",
+         "ktest: mounts OK (root+ram volumes, EBUSY umount, dev/proc bounds, fsck copy lost=3 cross=1 dir=2 reread ok)", 30),
         # WP10.3.1: измерение KASLR без перемещения; база в /proc скрыта.
         ("kaslr shell measurement", "kaslr\n", r"re:kaslr: base 0xffffffff80000000 slide 0x0 span \d+ slots \d+ entropy \d+ bits enabled: no", 10),
         ("kaslr proc redacted", "cat /proc/kaslr\n", "slide: redacted", 10),
@@ -1317,7 +1709,7 @@ def main():
         ("wp163 root observation", 'cat /proc/volumes\n',
          r're:^QAHROOT/1 transport=(ahci|virtio|nvme|ata) address=[0-9a-f]+ unit=\d+ .*data=not-mounted efi=unbound$', 10),
     ] if args.wp163_root_observation else []) + [
-        ("ktest all", "ktest all\n", "ktest: 15/15 OK", 45),
+        ("ktest all", "ktest all\n", "ktest: 16/16 OK", 45),
         ("ktest heap", "ktest heap\n", "ktest: heap OK (heap self-test passed)", 10),
         ("ring 3 abi", "hello abi\n", "notification: ABI: ALL OK", 15),
         ("ring 3 hello", "hello a1 b2\n", "Bye!", 10),
@@ -1346,6 +1738,12 @@ def main():
         # Повторный обмен после нагрузки на планировщик.
         ("pipes after migration", "pipetest\n", "PIPETEST: ALL OK", 15),
         ("affinity mask", "affinity\n", "re:affinity: pid \\d+ mask 0x[0-9a-f]+", 10),
+        # 15.5 строка 16: userland affinity API (syscall 71) с миграцией,
+        # EINVAL/ESRCH/EPERM и маршруты IRQ из /proc/interrupts в ring 3.
+        ("irq affinity userland", "irqtest\n", "IRQTEST: ALL OK", 30),
+        ("irq proc routes ring3", None, "proc interrupts routes visible (irq 0, msi ahci, cpu totals): OK", 1),
+        ("irq affinity migration", None, "set_cpu_affinity cpu1 only migrates task: OK", 1),
+        ("irq affinity eperm", None, "affinity inherited by fork, foreign uid EPERM, own ok: OK", 1),
         # WP8.3: MCS-замок под нагрузкой не хуже ticket-замка.
         ("lockbench mcs vs ticket", "lockbench\n", "re:lockbench: \\d+ CPU x \\d+ iters: mcs \\d+ ticks, ticket \\d+ ticks \\(mcs <= ticket: (yes|no)\\)", 180),
         # WP8.4: QEMU нумерует AP последовательно. Требуем счётчик
@@ -1361,10 +1759,27 @@ def main():
         # mwait при MONITOR/MWAIT, иначе честный hlt (mwait unsupported).
         ("cpuinfo idle mode", "cpuinfo\n",
          r"re:idle: (mwait \(monitor line [0-9]+B, C1\)|hlt \(mwait unsupported\)) entries mwait=[0-9]+ hlt=[0-9]+", 5),
+        # 15.5 строка 17: штатный профиль — 256 слотов без wp86-scale,
+        # рядом честный предел адресата внешних IRQ без remapping.
+        ("scale cpu slots 256", "cpuinfo\n",
+         rf"re:scale: cpu slots 256, apic mode (x2apic|xapic), unremapped irq dest limit 254 \(ioapic/msi 8-bit\), online {n}", 5),
         # WP6.2: многосекторное чтение и завершение команд по прерыванию (без опроса).
         ("disk bench", "diskbench\n", "disk bench: 512 KiB in", 60),
         ("disk irq completion", None, "re:[1-9][0-9]* irq-completed commands", 15),
+        # 15.5 row12: матрица накопителя — 1 МиБ файл, FLUSH, холодное сырое
+        # чтение мимо кэша FAT, ошибки за концом диска; check удаляет файл.
+        ("storage ahci diag", "storage\n",
+         r"re:storage: ahci0 port [0-9]+ sectors [1-9][0-9]* cmds [1-9][0-9]* .*max-sectors-per-cmd [1-9][0-9]* flushes [0-9]+ errors [0-9]+ irq-waits [1-9][0-9]*", 15),
+        ("storage test ahci", "storage test\n",
+         r"re:storage test: ahci 1048576 bytes write\+flush\+read\+cold-raw ok fnv 0x[0-9a-f]+ max-sectors-per-req (3[2-9]|[4-9][0-9]|[0-9]{3,}) irq-waits-delta [1-9][0-9]* flushes-delta [1-9][0-9]* errors-delta 2 out-of-range read/write rejected", 60),
+        ("storage check ahci", "storage check\n",
+         r"re:storage check: ahci cold-boot file ok fnv 0x[0-9a-f]+", 60),
         ("irq ahci msi on ap", "irq\n", r"re:msi ahci -> apic 1 vector 0x46 cpu 1 handled [1-9]\d*", 10),
+        # 15.5 строка 16: переназначение маршрута на BSP и балансировка
+        # обратно на AP, оба с проверкой чтением в железе; машинный снимок.
+        ("irq retarget ahci to bsp", "irq set ahci 0\n", "re:irq: msi ahci -> apic 0 vector 0x46 cpu 0", 10),
+        ("irq balance restores ahci", "irq balance\nirq\n", r"re:msi ahci -> apic 1 vector 0x46 cpu 1 handled [1-9]\d*", 10),
+        ("proc interrupts snapshot", "cat /proc/interrupts\n", r"re:^msi ahci 0x46 1 1 [1-9]\d*$", 10),
         # WP6.1: повторное чтение файла попадает в кэш секторов данных (счётчик df).
         ("data cache", "cat /readme.txt\ncat /readme.txt\ndf\n", "re:data cache: [1-9][0-9]* hits", 15),
         ("ctrl-c", "spin 30\n", "busy loop", 20),
@@ -1428,6 +1843,33 @@ def main():
                 want_id = 0x434F if name == "nslookup" else 0x1234
                 if local_net.errors or want_id not in local_net.seen_ids:
                     print(f"local network DNS: seen={local_net.seen_ids} "
+                          f"errors={local_net.errors}")
+                    ok = False
+            if name == "tcp client loss reorder" and ok:
+                # Пир обязан увидеть: опции гостя (MSS/WS/SACK-permitted),
+                # сегменты не больше его MSS 512, ретрансмиссию потерянного
+                # сегмента, SACK гостя по переставленному ответу, точный
+                # паттерн и повторный ACK FIN из TIME_WAIT. Re-ACK может
+                # прийти чуть позже строки приложения — ждём до 5 с.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if local_net.tcp.get("timewait_reack"):
+                        break
+                    time.sleep(0.1)
+                tcp = local_net.tcp
+                checks = {
+                    "guest_mss": tcp.get("guest_mss") == 1460,
+                    "guest_wscale": tcp.get("guest_wscale") == 2,
+                    "guest_sack_perm": tcp.get("guest_sack_perm") is True,
+                    "max_seg<=512": 0 < tcp.get("max_seg", 9999) <= 512,
+                    "retransmit_seen": tcp.get("retransmit_seen") is True,
+                    "sack_from_guest": tcp.get("sack_from_guest") is True,
+                    "pattern_ok": tcp.get("pattern_ok") is True,
+                    "timewait_reack": tcp.get("timewait_reack") is True,
+                    "no_errors": not local_net.errors,
+                }
+                if not all(checks.values()):
+                    print(f"local network TCP peer: {checks} "
                           f"errors={local_net.errors}")
                     ok = False
             if name == "demo threads" and ok:
@@ -1496,6 +1938,76 @@ def main():
             machine.type("sleep 600\n")
             ok = ok and machine.wait_for("done, exit code 42", 15)
             record("orphan adopted and reaped by the shell", ok, "ring3")
+        # 15.5 строка 8 (WP11.6): ring-3 служба statusd-user штатно под
+        # init; убитая служба пожинается init и перезапускается супервизором
+        # с новым PID и тем же родителем-init. Раньше это доказывал только
+        # opt-in focused-профиль вне штатного make test.
+        if should_run("wp116 statusd restart"):
+            def ps_rows():
+                machine.mark()
+                machine.type("ps\n")
+                if not machine.wait_for(ROOT_PROMPT_EXPECT, 15):
+                    return {}
+                rows = {}
+                for line in machine.text()[machine.offset:].splitlines():
+                    # ps: PID PPID UID GID PGID TYPE STATE CPU% TIME RSS PEAK HOME NAME
+                    f = line.split(maxsplit=12)
+                    if len(f) == 13 and f[0].isdigit():
+                        rows[f[12]] = (int(f[0]), int(f[1]), f[6])
+                return rows
+
+            first = None
+            for _ in range(10):
+                rows = ps_rows()
+                if "statusd-user" in rows and "init" in rows:
+                    first = (rows["statusd-user"], rows["init"][0])
+                    break
+                time.sleep(1)
+            restarted = reaped_svc = False
+            detail = f"first={first}"
+            if first:
+                (pid1, ppid1, _state), init_pid = first
+                machine.mark()
+                machine.type(f"kill {pid1}\n")
+                killed = machine.wait_for(f"kill: sent to {pid1}", 10)
+                reaped_svc = killed and machine.wait_for(
+                    rf"re:^wp116-init: reaped init={init_pid} pid={pid1} status=137$",
+                    15)
+                for _ in range(15):
+                    rows = ps_rows()
+                    cur = rows.get("statusd-user")
+                    if cur and cur[0] != pid1:
+                        restarted = cur[1] == init_pid and ppid1 == init_pid
+                        detail = f"pid {pid1} -> {cur[0]}, ppid {ppid1} -> {cur[1]}, init {init_pid}"
+                        break
+                    time.sleep(1)
+            record("wp116 statusd restart", bool(reaped_svc and restarted),
+                   "ring3", detail)
+        # 15.5 строка 17 (WP8.7): простой AP без лишних IRQ. Фоновый spin
+        # уже убит выше (в ONLY=smp его и не было); снимаем cpuinfo,
+        # ждём окно >=100 BSP-прерываний (~1 с системного тика) и требуем,
+        # чтобы таймер каждого AP почти не вырос: периодический AP-тик
+        # в простое остановлен, работа будит AP через IPI/IRQ.
+        if should_run("idle ap timer quiet"):
+            def cpuinfo_snapshot():
+                machine.mark()
+                machine.type("cpuinfo\n")
+                if not machine.wait_for(r"re:^cpu \d+: apic \d+ timer-ap \d+ irqs \d+ ipi \d+ switches \d+$", 15):
+                    return None
+                machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+                return cpuinfo_counters(machine.text()[machine.offset:])
+            before = cpuinfo_snapshot()
+            after = None
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                after = cpuinfo_snapshot()
+                if before is not None and after is not None and after[0] - before[0] >= 100:
+                    break
+            ok = idle_timer_quiet(before, after)
+            print(f"idle ap timer: before={before} after={after}")
+            record("idle ap timer quiet", ok, "smp",
+                   "AP timer-ap delta <=10 over >=100 BSP interrupts")
         # ============ C1: GUI-регрессия, клавиатура и мышь HMP ============
         # Клавиатурные сценарии ниже по-прежнему headless. Фокус на окно, созданное
         # из shell, переводится Alt+Tab (E4 cycle_focus) — это тоже проверка.
@@ -1521,6 +2033,15 @@ def main():
 
         # WP12.2: раскладка EN/RU в shell, кириллический файл и чтение обратно.
         cyrillic_shell_smoke(machine, report)
+
+        # 15.5 строка 5: кириллица в окнах Notes/Files, LFN и невалидный
+        # UTF-8 из ring 3 (texttest), ls/верхний регистр/rm из shell.
+        notes_cyrillic_smoke(machine, report)
+        files_cyrillic_frame_smoke(machine, report, focus)
+        gui("text: cyrillic LFN, invalid utf8, window text (texttest)",
+            "texttest\n", "TEXTTEST: ALL OK", 25)
+        invalid_utf8_notes_smoke(machine, report)
+        shell_cyrillic_cleanup_smoke(machine, report)
 
         # settings: пресет темы с клавиатуры (проверяет SYS_SETTINGS_SET).
         gui("gui: settings window", "settings\n", "settings: opening")
@@ -1675,6 +2196,63 @@ def main():
                 print(f"WP11.6 HMP: {error}")
                 report(paint_step, False, "paint menu launch/reap")
 
+        # 15.5 строка 5: клик открывает именно новое окно поверх уже
+        # открытого, а его кнопка Close закрывает только его: Files из
+        # лаунчера, поверх него Notes из лаунчера, Close Notes — Files
+        # жив и закрывается своей кнопкой.
+        click_step = "gui: click opens new Notes over Files, close hits only Notes"
+        if selected is not None and "gui" not in selected:
+            record(click_step, True, "gui", "files survives notes close", skip=True, elapsed=0.0)
+        else:
+            try:
+                core, _notes_row, notes_close = launcher_notes_mouse_points(machine.text())
+                files_row = (136, 591)   # wp156: строка Files лаунчера
+                notes_row = (136, 523)   # wp156: строка Notes лаунчера
+                files_close = (619, 101)  # wp156: Close окна Files
+                machine.mouse_move(-1200, -900)  # указатель в (0,0) зажимом
+                pos = [0, 0]
+
+                def move(point):
+                    machine.mouse_move(point[0] - pos[0], point[1] - pos[1])
+                    pos[0], pos[1] = point
+
+                move(core)
+                machine.mouse_click()
+                move(files_row)
+                machine.mark()
+                machine.mouse_click()
+                files_opened = machine.wait_for(
+                    r're:^wp116-gui: launched source=menu pid=[1-9][0-9]* image="/bin/files\.elf"$',
+                    15) and machine.wait_for("files: opening /", 15)
+                notes_opened = notes_closed = files_survived = files_closed = False
+                if files_opened:
+                    move(core)
+                    machine.mouse_click()
+                    move(notes_row)
+                    machine.mark()
+                    machine.mouse_click()
+                    notes_opened = machine.wait_for(
+                        r're:^wp116-gui: launched source=menu pid=[1-9][0-9]* image="/bin/notes\.elf"$',
+                        15) and machine.wait_for(notes_ready, 15)
+                if notes_opened:
+                    move(notes_close)
+                    machine.mark()
+                    machine.mouse_click()
+                    notes_closed = machine.wait_for("notes: done", 10)
+                    files_survived = "files: done" not in machine.text()[machine.offset:]
+                if notes_closed and files_survived:
+                    move(files_close)
+                    machine.mark()
+                    machine.mouse_click()
+                    files_closed = machine.wait_for("files: done", 10)
+                report(click_step,
+                       bool(files_opened and notes_opened and notes_closed
+                            and files_survived and files_closed),
+                       "launcher Files -> launcher Notes -> Close Notes only -> Close Files")
+            except (OSError, ValueError) as error:
+                print(f"15.5 row5 click: {error}")
+                report(click_step, False, "files survives notes close")
+
         # WP15.7+WP14.3: часы по центру сверху, Пульт рядом, пункты
         # «Настройки»/«Сведения» кликами мыши; кадры доказывают геометрию.
         if selected is None or "gui" in selected:
@@ -1728,6 +2306,80 @@ def main():
         else:
             for name, marker in ASSISTANT_PREVIEW_STEPS.items():
                 record(name, True, "gui", marker, skip=True, elapsed=0.0)
+        # 15.5 строка 8: ребёнок Files (notes по Enter) пожинается самим
+        # Files, а не остаётся zombie до смерти родителя; затем аудит всего
+        # журнала фазы: каждый GUI-запуск из меню (лаунчер/Пульт) пожат init.
+        files_step = "row8 gui: files reaps notes child"
+        audit_step = "row8 gui: every menu launch reaped by init, no zombie"
+        if selected is not None and "gui" not in selected:
+            record(files_step, True, "gui", "files: reaped", skip=True, elapsed=0.0)
+            record(audit_step, True, "gui", "launched subset of reaped",
+                   skip=True, elapsed=0.0)
+        else:
+            try:
+                machine.mark()
+                machine.type("mkdir /r8probe\n")
+                machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+                machine.type("echo row8 > /r8probe/a.txt\n")
+                machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+                machine.mark()
+                machine.type("files /r8probe\n")
+                opened_files = machine.wait_for("files: opening /r8probe", 15)
+                focus(2)
+                machine.mark()
+                machine.type("\n")
+                opened_notes = opened_files and machine.wait_for(
+                    "notes: drag=select", 15)
+                # Курсор в угол (зажим краем), затем Close окна Notes
+                # (200,100,400x300; кнопка в (579,121), как WP12.3).
+                machine.mouse_move(-1200, -900)
+                machine.mouse_move(579, 121)
+                machine.mark()
+                machine.mouse_click()
+                closed_notes = opened_notes and machine.wait_for("notes: done", 10)
+                reaped_child = closed_notes and machine.wait_for(
+                    r"re:^files: reaped pid=[1-9][0-9]* status=0$", 10)
+                # Close окна Files (160,80,480x420; кнопка в (619,101)).
+                machine.mouse_move(-1200, -900)
+                machine.mouse_move(619, 101)
+                machine.mark()
+                machine.mouse_click()
+                closed_files = machine.wait_for("files: done", 10)
+                report(files_step,
+                       bool(opened_notes and reaped_child and closed_files),
+                       "files Enter -> notes -> close -> files: reaped -> files: done")
+                machine.type("rm /r8probe/a.txt\n")
+                machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+                machine.type("rm /r8probe\n")
+                machine.wait_for(ROOT_PROMPT_EXPECT, 10)
+            except (OSError, ValueError) as error:
+                print(f"row8 files HMP: {error}")
+                report(files_step, False, "files reaps notes child")
+            # Аудит журнала: все запуски меню этой фазы пожати init, все
+            # пять GUI-приложений встречались, в ps нет zombie, а
+            # перезапущенная служба statusd-user жива.
+            text = machine.text()
+            launched = re.findall(
+                r'^wp116-gui: launched source=(?:menu|icon|pin) '
+                r'pid=([1-9][0-9]*) image="(/bin/[a-z]+\.elf)"$', text, re.M)
+            reaped = set(re.findall(
+                r"^wp116-init: reaped init=[1-9][0-9]* pid=([1-9][0-9]*) status=",
+                text, re.M))
+            images = {image for _pid, image in launched}
+            machine.mark()
+            machine.type("ps\n")
+            ps_ok = machine.wait_for(ROOT_PROMPT_EXPECT, 15)
+            rows = machine.text()[machine.offset:] if ps_ok else ""
+            audit_ok = (
+                len(launched) >= 8
+                and all(pid in reaped for pid, _image in launched)
+                and {"/bin/notes.elf", "/bin/paint.elf", "/bin/files.elf",
+                     "/bin/sysinfo.elf", "/bin/settings.elf"} <= images
+                and "zombie" not in rows
+                and "statusd-user" in rows)
+            report(audit_step, audit_ok,
+                   f"launched={len(launched)} images={sorted(images)} "
+                   f"reaped={len(reaped)} zombie={'zombie' in rows}")
     finally:
         machine.stop()
         local_net.stop()
@@ -1794,6 +2446,30 @@ def main():
             record(f"{label}: unexpected kernel panic or exception", False, "crashdump")
         record_init_ready(m, label, "crashdump")
 
+    def storage_cold_phase(disk, label):
+        """15.5 row12: холодная перезагрузка того же образа: файл storage
+        test обязан читаться целиком (FLUSH реально сохранил данные)."""
+        m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-cold-"), disk=disk)
+        try:
+            steps = [
+                (f"{label} cold: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                (f"{label} cold: storage check", "storage check\n",
+                 rf"re:storage check: {disk} cold-boot file ok fnv 0x[0-9a-f]+", 60),
+                (f"{label} cold: shutdown", "shutdown\n", "Powering off...", 15),
+            ]
+            for name, keys, expect, timeout in steps:
+                if keys is not None:
+                    m.mark()
+                    m.type(keys)
+                ok = m.wait_for(expect, timeout)
+                record(name, ok, label, expect)
+                if not ok and keys is None:
+                    break
+        finally:
+            m.stop()
+        if fatal.search(m.text()):
+            record(f"{label} cold: unexpected kernel panic or exception", False, label)
+
     def virtio_phase():
         """WP6.3: отдельный запуск QEMU с -device virtio-blk-pci вместо AHCI."""
         log_keep = args.keep_log.replace(".log", "-virtio.log")
@@ -1807,6 +2483,12 @@ def main():
                 ("virtio: read file", "cat /hello.txt\n", "Hello from FAT", 15),
                 ("virtio: sync device", "write /bvirtio.txt wp161-virtio-bytes\nsync\n", "sync: done (device flush)", 15),
                 ("virtio: synced bytes", "cat /bvirtio.txt\n", r"re:^wp161-virtio-bytes$", 15),
+                # 15.5 row12: матрица + диагностика; файл переживает shutdown,
+                # вторая загрузка ниже проверяет его холодно (storage check).
+                ("virtio: storage diag", "storage\n",
+                 r"re:storage: virtio0 legacy queue [1-9][0-9]* sectors [1-9][0-9]* reqs [1-9][0-9]* .*flush-feature true irq (msi-x|polling) host-features 0x[0-9a-f]+", 15),
+                ("virtio: storage test 1MiB", "storage test\n",
+                 r"re:storage test: virtio 1048576 bytes write\+flush\+read\+cold-raw ok fnv 0x[0-9a-f]+ max-sectors-per-req (3[2-9]|[4-9][0-9]|[0-9]{3,}) irq-waits-delta [0-9]+ flushes-delta [1-9][0-9]* errors-delta 2 out-of-range read/write rejected", 60),
                 ("virtio: shutdown", "shutdown\n", "Powering off...", 15),
             ]
             for name, keys, expect, timeout in steps_v:
@@ -1839,6 +2521,7 @@ def main():
         if fatal.search(m.text()):
             record("virtio: unexpected kernel panic or exception", False, "virtio")
         record_init_ready(m, "virtio", "virtio")
+        storage_cold_phase("virtio", "virtio")
 
     def nvme_phase():
         """WP6.4: отдельный запуск QEMU с -device nvme вместо AHCI."""
@@ -1853,6 +2536,10 @@ def main():
                 ("nvme: read file", "cat /hello.txt\n", "Hello from FAT", 15),
                 ("nvme: sync device", "write /bnvme.txt wp161-nvme-bytes\nsync\n", "sync: done (device flush)", 15),
                 ("nvme: synced bytes", "cat /bnvme.txt\n", r"re:^wp161-nvme-bytes$", 15),
+                ("nvme: storage diag", "storage\n",
+                 r"re:storage: nvme0 ns1 sectors [1-9][0-9]* cmds [1-9][0-9]* .*irq (msi-x|polling) model '[^']+' serial '[^']*' fw '[^']*' vid 0x[0-9a-f]+ mdts [0-9]+ oacs 0x[0-9a-f]+ sqes 0x[0-9a-f]+ cqes 0x[0-9a-f]+ namespaces [1-9][0-9]* ns1-capacity [1-9][0-9]*", 15),
+                ("nvme: storage test 1MiB", "storage test\n",
+                 r"re:storage test: nvme 1048576 bytes write\+flush\+read\+cold-raw ok fnv 0x[0-9a-f]+ max-sectors-per-req (1[6-9]|[2-9][0-9]|[0-9]{3,}) irq-waits-delta [1-9][0-9]* flushes-delta [1-9][0-9]* errors-delta 2 out-of-range read/write rejected", 60),
                 ("nvme: shutdown", "shutdown\n", "Powering off...", 15),
             ]
             for name, keys, expect, timeout in steps_n:
@@ -1874,6 +2561,7 @@ def main():
         if fatal.search(m.text()):
             record("nvme: unexpected kernel panic or exception", False, "nvme")
         record_init_ready(m, "nvme", "nvme")
+        storage_cold_phase("nvme", "nvme")
 
     def usb_phase():
         """WP13.2.1: qemu-xhci + usb-kbd, затем qemu-xhci без клавиатуры.
@@ -1998,6 +2686,39 @@ def main():
                  r"re:usb: 0 of [1-9][0-9]* ports connected; 0 device\(s\) enumerated; hotplug attach=3 detach=3 irq=msi(-x)? irqs=[1-9][0-9]*", 20),
                 ("usb-hotplug: shutdown", "shutdown\n", "Powering off...", 15),
             ]),
+            # WP13.2.6: хаб на root-порту, за ним клавиатура и storage.
+            # Ввод идёт через usb-kbd за хабом (sendkey уводит в него),
+            # файл читается с usb-storage за хабом; hotplug downstream
+            # через monitor: device_del/add клавиатуры за хабом.
+            ("usb-hub", "hub", [
+                ("usb-hub: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("usb-hub: xhci controller running, noop ok", None, ctrl, 10),
+                ("usb-hub: hub enumerated on root port", None,
+                 r"re:xhci: device slot [1-9][0-9]* port [1-9][0-9]* speed=(full|high) vid:pid=[0-9a-f]{4}:[0-9a-f]{4} usb=[0-9]+\.[0-9a-f]{2} class=09/[0-9a-f]{2}/[0-9a-f]{2} .* route=0x0 parent-slot=0 hub-port=0", 10),
+                ("usb-hub: hub active with downstream", None,
+                 r"re:xhci: hub interface [0-9]+ ports=[1-9][0-9]* ep 0x8[0-9a-f] active downstream=2", 10),
+                ("usb-hub: kbd downstream enumerated", None,
+                 r"re:xhci: downstream attach root-port [1-9][0-9]* hub-slot [1-9][0-9]* hub-port 1 slot [1-9][0-9]* speed=(full|low|high) vid:pid=[0-9a-f]{4}:[0-9a-f]{4} class=[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2} route=0x1 hid active", 10),
+                ("usb-hub: storage downstream enumerated", None,
+                 r"re:xhci: downstream attach root-port [1-9][0-9]* hub-slot [1-9][0-9]* hub-port 2 slot [1-9][0-9]* speed=(full|low|high) vid:pid=[0-9a-f]{4}:[0-9a-f]{4} class=[0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{2} route=0x2 mass storage active", 10),
+                ("usb-hub: echo typed via kbd behind hub", "echo hub-kbd-ok\n",
+                 r"re:^hub-kbd-ok$", 20),
+                ("usb-hub: cat storage behind hub", "usb cat /USBHELLO.TXT\n",
+                 r"re:^usb-storage-ok WP13\.2\.4$", 20),
+                ("usb-hub: shell counts hub tree", "usb\n",
+                 r"re:usb: 1 of [1-9][0-9]* ports connected; 3 device\(s\) enumerated; hotplug attach=0 detach=0", 20),
+                ("usb-hub: shell hub line", None,
+                 r"re:usb: hub ports=[1-9][0-9]* active downstream=2", 10),
+                ("usb-hub: monitor del kbd behind hub", "monitor:device_del hubkbd",
+                 r"re:xhci: hotplug detach port [1-9][0-9]* slot [1-9][0-9]* vid:pid=[0-9a-f]{4}:[0-9a-f]{4} slot disabled route=0x1 parent-slot=[1-9][0-9]* hub-port=1", 20),
+                ("usb-hub: storage survives kbd detach", "usb cat /USBHELLO.TXT\n",
+                 r"re:^usb-storage-ok WP13\.2\.4$", 20),
+                ("usb-hub: monitor re-add kbd behind hub", "monitor:device_add usb-kbd,bus=xhci.0,port=1.1,id=hubkbd2",
+                 r"re:xhci: downstream attach root-port [1-9][0-9]* hub-slot [1-9][0-9]* hub-port 1 slot [1-9][0-9]* .* route=0x1 hid active", 20),
+                ("usb-hub: echo via reattached hub kbd", "echo hub-reattached-ok\n",
+                 r"re:^hub-reattached-ok$", 20),
+                ("usb-hub: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
         ]
         # WP13.2.4: образ сменного носителя собирается хостом: FAT16,
         # один файл с известным содержимым (24 байта) через mkimage.
@@ -2023,7 +2744,7 @@ def main():
         for label, usb, steps_u in boots:
             log_keep = args.keep_log.replace(".log", f"-{label}.log")
             m = Machine(args, tempfile.mkdtemp(prefix=f"cos-{label}-"), usb=usb,
-                        usb_image=stick_img if usb in ("storage", "multi", "hotplug") else None)
+                        usb_image=stick_img if usb in ("storage", "multi", "hotplug", "hub") else None)
             try:
                 for name, keys, expect, timeout in steps_u:
                     if keys is not None:
@@ -2187,6 +2908,7 @@ def main():
                 ("virtio-net: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
                 ("virtio-net: driver", None, "virtio-net: IO", 10),
                 ("virtio-net: backend registered", None, "net: backend virtio-net (builtin)", 10),
+                ("virtio-net: irq line", None, "re:irq: virtio-net -> IOAPIC GSI \d+ \(INTx\)", 10),
                 ("virtio-net: icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
                 ("virtio-net: ping", "ping\n", "3 received", 15),
                 # WP9.6.2: stop/start только для e1000; на virtio-net честный
@@ -2194,6 +2916,9 @@ def main():
                 ("virtio-net: net stop refused", "net stop\n",
                  "net: stop refused: backend is virtio-net", 10),
                 ("virtio-net: ping after refused stop", "ping\n", "3 received", 15),
+                ("virtio-net: irq counters", "net\n",
+                 r"re:net: backend virtio-net irq on [1-9][0-9]* interrupts", 10),
+                ("virtio-net: poll6 loopback", "poll6test\n", "POLL6TEST: ALL OK", 20),
                 ("virtio-net: shutdown", "shutdown\n", "Powering off...", 15),
             ]
             for name, keys, expect, timeout in steps_vn:
@@ -2220,6 +2945,9 @@ def main():
         crash_phase("crash-panic", [
         ("external NMI: kernel stays live", "irq\n", "re:irq: external NMIs [1-9][0-9]*", 5),
         *([("crash NMI: arm IF=0 check", "crash hang-ap\n", "IF=0 test armed for next fatal stop", 5)] if n > 1 else []),
+        # 15.5 строка 11: модуль загружен к моменту паники — его точная
+        # идентичность (имя+хэш образа) обязана попасть в дамп.
+        ("crash module loaded before panic", "insmod /lib/modules/hello.ko\n", "hello.ko: init (kernel symbols", 15),
         ("crash marker: heap page armed", "crash marker\n", "re:crash marker: heap page phys 0x[0-9a-f]+ magic QAH-WP98-MARKER", 10),
         ("crash panic: dump saved", "crash panic\n", "crash dump: saved #1 to /crash.dmp", 30),
         *([("crash NMI: target had IF=0", None, "crash NMI: parked test peer with IF=0", 5)] if n > 1 else []),
@@ -2239,6 +2967,16 @@ def main():
         # WP10.3.3: заголовок дампа несёт slide загрузки краша.
         ("dumpcat: kaslr slide", None, "kaslr slide: 0x0 (dump boot)", 5),
         ("dumpcat: halted CPUs recorded", None, f"other CPUs halted: {n - 1}/{n - 1}", 5),
+        # 15.5 строка 11: секция диагностики v4 — стеки всех CPU (не
+        # только упавшего), задачи и идентичность модуля. Модуль в этой
+        # загрузке ещё не загружен: символы не подставляются.
+        ("dumpcat: cpu stacks captured", None, f"cpus: {n} captured ({n - 1} other halted)", 5),
+        *([("dumpcat: other cpu stack symbolized", None,
+            r"re:cpu 1: pid [0-9]+ via (stop-ipi|nmi) rip 0x[0-9a-f]+ \S+\+0x[0-9a-f]+ rsp", 5)] if n > 1 else []),
+        ("dumpcat: tasks captured", None, r"re:tasks: [1-9][0-9]* captured", 5),
+        ("dumpcat: shell task recorded", None, r"re:task pid [0-9]+ ppid [0-9]+ uid 0 gid 0 cpu [0-9]+ \S+ shell", 5),
+        ("dumpcat: module identity recorded", None,
+         r"re:module hello: 0x[0-9a-f]+\.\.0x[0-9a-f]+ image fnv1a64:[0-9a-f]{16} not loaded \(symbols not substituted\)", 5),
         ("dumpcat: message", None, "message: deliberate panic from the shell (crash panic)", 5),
         ("dumpcat: location", None, "location: kernel/src/shell.rs:", 5),
         ("dumpcat: backtrace", None, "backtrace (", 5),
@@ -2251,6 +2989,11 @@ def main():
         ("dumpcat mem: marker magic", "dumpcat mem {marker_phys} 64\n", "QAH-WP98-MARKER", 15),
         ("dumpcat mem: sensitive data warning", None, "WARNING: crash dump contains raw RAM", 5),
         ("dumpcat mem: outside RAM regions", "dumpcat mem 0x40000000 16\n", "is not in a saved RAM region", 10),
+        # Та же сборка модуля загружена в читающей загрузке: идентичность
+        # совпала точно (имя+хэш), а не по имени одному.
+        ("dumpcat: module reload for identity", "insmod /lib/modules/hello.ko\n", "hello.ko: init (kernel symbols", 15),
+        ("dumpcat: module identity match", "dumpcat\n",
+         r"re:module hello: 0x[0-9a-f]+\.\.0x[0-9a-f]+ image fnv1a64:[0-9a-f]{16} identity match \(loaded\)", 15),
         ("crash pf: dump saved", "crash pf\n", "crash dump: saved #2 to /crash.dmp", 30),
         ], expect_fatal=True)
         crash_phase("crash-exception", [
@@ -2265,6 +3008,22 @@ def main():
         ("crash stack-smash: panic", "crash stack-smash\n", "stack smashing detected", 30),
         ("crash stack-smash: dump saved", None, "crash dump: saved #", 30),
         ], expect_fatal=True)
+        # 15.5 строка 10: #PF внутри модуля — кадр бэктрейса символизируется
+        # снимком экспортов модуля, а секция дампа несёт таблицу символов
+        # через перезагрузку (в следующей фазе модуля в памяти нет).
+        crash_phase("crash-module", [
+        ("crash module: insmod hello", "insmod /lib/modules/hello.ko\n", "hello.ko: init", 15),
+        ("crash module: modsym crash export", "modsym hello hello_crash\n", "symbolizes as hello:hello_crash+0x0", 10),
+        ("crash module: fault in module", "modcall hello hello_crash\n", "hello.ko: crashing on purpose", 15),
+        ("crash module: frame symbolized", None, r"re:^  #0 +0x[0-9a-f]+ hello:hello_crash\+0x", 5),
+        ("crash module: dump saved", None, "crash dump: saved #", 30),
+        ], expect_fatal=True)
+        crash_phase("crash-module-dumpcat", [
+        ("dumpcat module: modules at crash", "dumpcat\n", "modules at crash: hello 0xffffd00000000000-", 15),
+        ("dumpcat module: frame symbolized", None, r"re:^    #0 +0x[0-9a-f]+ hello:hello_crash\+0x", 5),
+        ("dumpcat module: clear", "dumpcat clear\n", "crash dump cleared", 10),
+        ("dumpcat module: after clear", "dumpcat\n", "crash dump: none recorded", 10),
+        ], expect_fatal=False)
 
     if should_run("virtio"):
         virtio_phase()
@@ -2432,6 +3191,72 @@ def main():
             print("liveram: boot image hash change (if any) is firmware-side, "
                   "kernel root was the internal disk")
 
+
+    def desktopsize_phase():
+        """15.5 строки 19-22: стол на 1280x720 и 800x600 (маркер QAH-FB).
+
+        Эталоны/клики WP15.x доказаны на 1024x768; здесь размер задаётся
+        файлом-маркером на загрузочном томе, stub выбирает GOP-режим, а
+        ядро обязано напечатать фактический framebuffer и держать зоны
+        клика (часы/Пульт/лаунчер/панель) на обоих размерах и темах.
+        """
+        import subprocess as sp
+
+        from wp155r19_desktop_size import check_guest
+
+        for (w, h, full) in ((1280, 720, True), (800, 600, False)):
+            label = f"desktopsize-{w}x{h}"
+            workdir = tempfile.mkdtemp(prefix=f"cos-{label}-")
+            img = os.path.join(workdir, "boot.img")
+            shutil.copyfile(args.image, img)
+            marker_dir = os.path.join(workdir, "marker")
+            os.makedirs(marker_dir)
+            with open(os.path.join(marker_dir, "QAH-FB"), "w") as f:
+                f.write(f"{w}x{h}\n")
+            mkimage = sorted(glob.glob("target/*/release/mkimage"))
+            if not mkimage:
+                record(f"{label}: mkimage found for marker", False,
+                       "desktopsize", "target/*/release/mkimage")
+                shutil.rmtree(workdir, ignore_errors=True)
+                continue
+            sp.run([mkimage[0], "put", img, marker_dir],
+                   check=True, capture_output=True)
+            m = Machine(args, workdir, image=img)
+            try:
+                ok = m.wait_for(ROOT_PROMPT_EXPECT, 90)
+                record(f"{label}: boot to shell prompt", ok, "desktopsize",
+                       ROOT_PROMPT_EXPECT)
+                fb = m.matches(f"Framebuffer {w}x{h} stride")
+                record(f"{label}: kernel framebuffer is {w}x{h}", fb,
+                       "desktopsize", f"Framebuffer {w}x{h} stride")
+                if ok and fb:
+                    check_guest(
+                        m,
+                        lambda name, passed, detail: record(
+                            name, passed, "desktopsize", detail),
+                        w, h, full)
+                m.mark()
+                m.type("shutdown\n")
+                ok = m.wait_for("Powering off...", 15)
+                record(f"{label}: shutdown", ok, "desktopsize",
+                       "Powering off...")
+            finally:
+                m.stop()
+                log_keep = args.keep_log.replace(".log", f"-{label}.log")
+                try:
+                    with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                        dst.write(src.read())
+                    print(f"serial log: {log_keep}")
+                except OSError:
+                    pass
+            if fatal.search(m.text()):
+                record(f"{label}: unexpected kernel panic or exception",
+                       False, "desktopsize")
+            record_init_ready(m, label, "desktopsize")
+            shutil.rmtree(workdir, ignore_errors=True)
+
+    if should_run("desktopsize"):
+        desktopsize_phase()
     if should_run("liveram"):
         liveram_phase()
     if should_run("usb"):

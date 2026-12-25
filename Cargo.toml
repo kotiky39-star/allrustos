@@ -7,6 +7,7 @@ members = [
     "abi",
     "fat",
     "uefi-stub",
+    "legacy-stub",
     "kernel",
     "userland",
     "tools/mkimage",

@@ -151,7 +151,10 @@ class LocalNetTest(unittest.TestCase):
             dns_query(counts=(1, 1, 0, 0)),
             dns_query(counts=(0, 0, 0, 0)),
             dns_query(question=b"\x07example\x03org\x00\x00\x01\x00\x01"),
-            dns_query(question=b"\x07example\x03com\x00\x00\x1c\x00\x01"),  # AAAA
+            dns_query(question=b"\x07example\x03com\x00\x00\x10\x00\x01"),  # TXT
+            dns_query(question=b"\x07example\x03net\x00\x00\x1c\x00\x01"),  # AAAA .net
+            dns_query(query_id=0x1234,
+                      question=b"\x07example\x03com\x00\x00\x1c\x00\x01"),  # AAAA не kernel ID
             dns_query() + b"\x00",  # хвост после вопроса
             dns_query()[:-1],  # обрезанный вопрос
             b"",
@@ -206,12 +209,33 @@ class LocalNetTest(unittest.TestCase):
         offer = net.handle_frame(dhcp(1))
         self.assertEqual(len(offer), 1)
         self.assertIn(guest_ip, offer[0])  # yiaddr
-        self.assertIn(bytes([6, 4, 10, 0, 2, 3]), offer[0])  # опция DNS
+        # Опция DNS: основной молчит, резервный отвечает (строка 14).
+        self.assertIn(bytes([6, 8, 10, 0, 2, 3, 10, 0, 2, 100]), offer[0])
+        self.assertIn(bytes([51, 4, 0, 0, 0, 16]), offer[0])  # аренда 16 с
         request = dhcp(3, bytes([50, 4]) + guest_ip
                        + bytes([54, 4, 10, 0, 2, 2]))
+        # Первый REQUEST — NAK, гость начинает выбор заново (строка 14).
+        nak = net.handle_frame(request)
+        self.assertEqual(len(nak), 1)
+        self.assertIn(bytes([53, 1, 6]), nak[0])  # DHCPNAK
         ack = net.handle_frame(request)
         self.assertEqual(len(ack), 1)
         self.assertIn(bytes([53, 1, 5]), ack[0])  # DHCPACK
+        # Продление (ciaddr, без опций 50/54) подтверждается сразу.
+        renew = bytearray(240)
+        renew[0] = 1
+        renew[1] = 1
+        renew[2] = 6
+        renew[4:8] = (0x434F5301).to_bytes(4, "big")
+        renew[12:16] = guest_ip
+        renew[28:34] = guest_mac
+        renew[236:240] = bytes.fromhex("63825363")
+        renew += bytes([53, 1, 3, 255])
+        ack = net.handle_frame(frame(b"\xff" * 6, 0x0800,
+                                     udp(guest_ip, bytes([10, 0, 2, 2]),
+                                         68, 67, bytes(renew))))
+        self.assertEqual(len(ack), 1)
+        self.assertIn(bytes([53, 1, 5]), ack[0])  # DHCPACK на продление
         # Чужую аренду не подтверждаем.
         self.assertEqual(net.handle_frame(
             dhcp(3, bytes([50, 4, 10, 0, 2, 99]))), [])
@@ -283,6 +307,25 @@ class LocalNetTest(unittest.TestCase):
             self.assertEqual(len(reply), 1)
             self.assertIn(local_dns_response(dns_query(query_id)), reply[0])
         self.assertEqual(net.seen_ids, [0x434F, 0x1234])
+        # AAAA example.com и потеря первого запроса example.net (строка 14).
+        aaaa = dns_query(
+            question=b"\x07example\x03com\x00\x00\x1c\x00\x01")
+        reply = net.handle_frame(frame(
+            bytes(6), 0x0800,
+            udp(guest_ip, bytes([10, 0, 2, 100]), 49152, 53, aaaa)))
+        self.assertEqual(len(reply), 1)
+        self.assertIn(bytes.fromhex("20010db8000000000000000000000123"),
+                      reply[0])
+        dotnet = dns_query(
+            question=b"\x07example\x03net\x00\x00\x01\x00\x01")
+        self.assertEqual(net.handle_frame(frame(
+            bytes(6), 0x0800,
+            udp(guest_ip, bytes([10, 0, 2, 100]), 49152, 53, dotnet))), [])
+        reply = net.handle_frame(frame(
+            bytes(6), 0x0800,
+            udp(guest_ip, bytes([10, 0, 2, 100]), 49152, 53, dotnet)))
+        self.assertEqual(len(reply), 1)
+        self.assertIn(bytes([192, 0, 2, 124]), reply[0])
         self.assertEqual(net.errors, [])
         # Невалидный DNS-запрос: ответа нет, ошибка записана.
         self.assertEqual(net.handle_frame(frame(
@@ -290,6 +333,119 @@ class LocalNetTest(unittest.TestCase):
             udp(guest_ip, bytes([10, 0, 2, 100]), 49152, 53,
                 dns_query(query_id=0x9999)))), [])
         self.assertEqual(len(net.errors), 1)
+
+    def test_tcp_peer_loss_reorder_timewait(self):
+        # TCP-пир строки 14 кадрами: SYN с опциями, потеря первого
+        # сегмента, SACK на будущие, ретрансмиссия, ответ с перестановкой,
+        # FIN пира и его ретрансмиссия для TIME_WAIT гостя.
+        net = LocalNet()
+        guest_mac = bytes.fromhex("525400123456")
+        guest_ip = bytes([10, 0, 2, 15])
+        peer_ip = bytes([10, 0, 2, 100])
+
+        def frame(payload):
+            return (bytes(6) + guest_mac + (0x0800).to_bytes(2, "big")
+                    + payload).ljust(60, b"\x00")
+
+        def seg(seq, ack, flags, options=b"", data=b""):
+            opt = options.ljust((len(options) + 3) // 4 * 4, b"\x01")
+            tcp = bytearray(20 + len(opt) + len(data))
+            tcp[0:2] = (49152).to_bytes(2, "big")
+            tcp[2:4] = (8080).to_bytes(2, "big")
+            tcp[4:8] = seq.to_bytes(4, "big")
+            tcp[8:12] = ack.to_bytes(4, "big")
+            tcp[12] = ((20 + len(opt)) // 4) << 4
+            tcp[13] = flags
+            tcp[14:16] = (32768).to_bytes(2, "big")
+            tcp[20:20 + len(opt)] = opt
+            tcp[20 + len(opt):] = data
+            pseudo = guest_ip + peer_ip + bytes([0, 6]) + len(tcp).to_bytes(2, "big")
+            tcp[16:18] = checksum(pseudo + bytes(tcp)).to_bytes(2, "big")
+            header = bytearray(20)
+            header[0] = 0x45
+            header[2:4] = (20 + len(tcp)).to_bytes(2, "big")
+            header[8] = 64
+            header[9] = 6
+            header[12:16] = guest_ip
+            header[16:20] = peer_ip
+            header[10:12] = checksum(bytes(header)).to_bytes(2, "big")
+            return frame(bytes(header) + bytes(tcp))
+
+        def parse(reply):
+            tcp = reply[14 + 20:]
+            off = (tcp[12] >> 4) * 4
+            return {
+                "seq": int.from_bytes(tcp[4:8], "big"),
+                "ack": int.from_bytes(tcp[8:12], "big"),
+                "flags": tcp[13],
+                "options": tcp[20:off],
+                "data": tcp[off:].rstrip(b"\x00") if len(tcp) > off else b"",
+                "raw_data": tcp[off:],
+            }
+
+        isn = 0x1000
+        syn_opts = (bytes([2, 4]) + (1460).to_bytes(2, "big")
+                    + bytes([4, 2, 3, 3, 2, 1]))
+        replies = net.handle_frame(seg(isn, 0, 0x02, syn_opts))
+        self.assertEqual(len(replies), 1)
+        synack = parse(replies[0])
+        self.assertEqual(synack["flags"], 0x12)
+        self.assertEqual(synack["ack"], isn + 1)
+        self.assertIn(bytes([2, 4, 0x02, 0x00]), synack["options"])  # MSS 512
+        peer_isn = synack["seq"]
+        self.assertEqual(net.handle_frame(
+            seg(isn + 1, peer_isn + 1, 0x10)), [])
+
+        pattern = bytes((i * 7 + 3) & 0xFF for i in range(8192))
+        base = isn + 1
+        # Первый сегмент пир теряет молча.
+        self.assertEqual(net.handle_frame(
+            seg(base, peer_isn + 1, 0x18, data=pattern[:512])), [])
+        # Будущие сегменты: dupACK с SACK-блоком.
+        for idx in (1, 2, 3):
+            replies = net.handle_frame(seg(
+                base + idx * 512, peer_isn + 1, 0x18,
+                data=pattern[idx * 512:(idx + 1) * 512]))
+            self.assertEqual(len(replies), 1)
+            dup = parse(replies[0])
+            self.assertEqual(dup["ack"], base)
+            self.assertIn(bytes([5, 10]), dup["options"])  # SACK, 1 блок
+        # Ретрансмиссия дырки: кумулятивный ACK на 2048.
+        replies = net.handle_frame(
+            seg(base, peer_isn + 1, 0x18, data=pattern[:512]))
+        self.assertEqual(parse(replies[0])["ack"], base + 2048)
+        # Остаток потока; на последнем — ответ с перестановкой сегментов.
+        replies = []
+        for idx in range(4, 16):
+            replies = net.handle_frame(seg(
+                base + idx * 512, peer_isn + 1, 0x18,
+                data=pattern[idx * 512:(idx + 1) * 512]))
+        self.assertTrue(net.tcp["pattern_ok"])
+        self.assertTrue(net.tcp["retransmit_seen"])
+        data_replies = [parse(r) for r in replies if parse(r)["flags"] & 0x08]
+        self.assertEqual([r["seq"] for r in data_replies],
+                         [peer_isn + 1 + idx * 512
+                          for idx in (1, 2, 3, 0, 4, 5, 6, 7)])
+        # SACK гостя по перестановке фиксируется.
+        sack = bytes([5, 10]) + (peer_isn + 1 + 512).to_bytes(4, "big") \
+            + (peer_isn + 1 + 2048).to_bytes(4, "big")
+        net.handle_frame(seg(base + 8192, peer_isn + 1, 0x10, sack))
+        self.assertTrue(net.tcp["sack_from_guest"])
+        # FIN гостя: ACK + FIN пира; ACK FIN -> ретрансмиссия FIN;
+        # повторный ACK (TIME_WAIT гостя) фиксируется.
+        replies = net.handle_frame(
+            seg(base + 8192, peer_isn + 1 + 4096, 0x11))
+        self.assertEqual(len(replies), 2)
+        peer_fin = peer_isn + 1 + 4096
+        replies = net.handle_frame(
+            seg(base + 8193, peer_fin + 1, 0x10))
+        self.assertEqual(len(replies), 1)
+        self.assertEqual(parse(replies[0])["flags"], 0x11)  # FIN ещё раз
+        self.assertEqual(net.handle_frame(
+            seg(base + 8193, peer_fin + 1, 0x10)), [])
+        self.assertTrue(net.tcp["timewait_reack"])
+        self.assertEqual(net.errors, [])
+
 
 if __name__ == "__main__":
     unittest.main()

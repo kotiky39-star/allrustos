@@ -85,6 +85,13 @@ fn header_errors() {
     assert_eq!(patched(5, 2), Some(ElfError::NotLittleEndian));
     assert_eq!(patched(6, 0), Some(ElfError::BadVersion));
     assert_eq!(patched(18, 3), Some(ElfError::WrongMachine)); // e_machine = 3 (i386)
+    // 15.5 строка 7: чужой EI_OSABI и битые e_version/e_ehsize/e_flags —
+    // UnsupportedAbi, а не молчаливый запуск; GNU OSABI допустим.
+    assert_eq!(patched(7, 9), Some(ElfError::UnsupportedAbi)); // EI_OSABI = FreeBSD
+    assert_eq!(patched(7, ELFOSABI_GNU), None);
+    assert_eq!(patched(20, 2), Some(ElfError::UnsupportedAbi)); // e_version
+    assert_eq!(patched(52, 63), Some(ElfError::UnsupportedAbi)); // e_ehsize
+    assert_eq!(patched(48, 1), Some(ElfError::UnsupportedAbi)); // e_flags
     assert_eq!(patched(54, 55), Some(ElfError::BadProgramHeaders)); // e_phentsize
     assert_eq!(patched(56, 200), Some(ElfError::BadProgramHeaders)); // e_phnum за концом файла
     let dyn_file = image(header(ET_DYN, 0), &[], 0);
@@ -300,4 +307,47 @@ fn pie_entry_validation() {
         ElfFile::parse_shared(&dyn_prog).expect("ET_DYN+interp").interp_path(),
         Err(ElfError::BadSegment)
     );
+}
+
+#[test]
+fn binding_modes_and_dynamic_flags() {
+    // 15.5 строка 7: lazy — ни одного признака немедленного связывания;
+    // now — любой из DT_BIND_NOW / DF_BIND_NOW / DF_1_NOW.
+    assert!(!bind_now(0, 0, false));
+    assert!(bind_now(0, 0, true));
+    assert!(bind_now(DF_BIND_NOW, 0, false));
+    assert!(bind_now(0, DF_1_NOW, false));
+    assert!(bind_now(DF_BIND_NOW | DF_STATIC_TLS, DF_1_NOW | DF_1_PIE, false));
+    // Поддерживаемые биты проходят, семантические — нет.
+    assert!(dynamic_flags_supported(0, 0));
+    assert!(dynamic_flags_supported(DF_BIND_NOW | DF_STATIC_TLS | DF_ORIGIN, DF_1_NOW | DF_1_GLOBAL | DF_1_PIE));
+    assert!(!dynamic_flags_supported(DF_SYMBOLIC, 0));
+    assert!(!dynamic_flags_supported(DF_TEXTREL, 0));
+    assert!(!dynamic_flags_supported(0, DF_1_NODELETE));
+    assert!(!dynamic_flags_supported(0, DF_1_NOOPEN));
+    // Теги: понимаемые проходят, неподдерживаемая семантика — нет.
+    for tag in [DT_NEEDED, DT_JMPREL, DT_PLTGOT, DT_BIND_NOW, DT_FLAGS, DT_FLAGS_1, DT_GNU_HASH, DT_SONAME] {
+        assert!(dynamic_tag_supported(tag), "tag {tag}");
+    }
+    for tag in [DT_RPATH, DT_RUNPATH, DT_TEXTREL, DT_PREINIT_ARRAY, DT_RELR, DT_VERSYM, DT_VERDEF, DT_VERNEED] {
+        assert!(!dynamic_tag_supported(tag), "tag {tag}");
+    }
+}
+
+#[test]
+fn symbol_visibility_export() {
+    let sym = |bind: u8, vis: u8, shndx: u16| Elf64Sym {
+        st_name: 1,
+        st_info: (bind << 4) | 2,
+        st_other: vis,
+        st_shndx: shndx,
+        st_value: 0x1000,
+        st_size: 8,
+    };
+    assert!(sym(1, STV_DEFAULT, 1).is_exported());
+    assert!(sym(STB_WEAK, STV_PROTECTED, 1).is_exported());
+    assert!(!sym(1, STV_HIDDEN, 1).is_exported());
+    assert!(!sym(1, STV_INTERNAL, 1).is_exported());
+    assert!(!sym(STB_LOCAL, STV_DEFAULT, 1).is_exported());
+    assert!(!sym(1, STV_DEFAULT, SHN_UNDEF).is_exported());
 }

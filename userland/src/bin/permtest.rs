@@ -121,6 +121,27 @@ fn actor(root_pid: i64, stranger_pid: i64, sensitivity: i64) -> i32 {
         return fail("actor setgid/setuid refused");
     }
     let eperm = -errno::EPERM;
+    // 15.5 строка 11: файл дампа с сырой RAM закрыт не-root напрямую,
+    // а не только через root-only dumpcat: open и unlink — EPERM.
+    if userland::open("/crash.dmp", 0) != eperm || userland::unlink("/crash.dmp") != eperm {
+        return fail("actor reached the crash dump file");
+    }
+    println!("PERMTEST: crash dump file denied to non-root");
+    // 15.5 строка 18: отрицательные права актёра — вернуть root или
+    // чужой uid нельзя, /proc на запись закрыт даже не-владельцу файла.
+    if userland::setuid(0) != eperm
+        || userland::setgid(0) != eperm
+        || userland::setuid(STRANGER_UID) != eperm
+        || userland::getuid() != i64::from(ACTOR_UID)
+    {
+        return fail("actor regained privileges");
+    }
+    if userland::open("/proc/meminfo", abi::sys::open_flags::O_WRONLY) != eperm
+        || userland::open("/proc/meminfo", abi::sys::open_flags::O_RDWR) != eperm
+    {
+        return fail("actor opened /proc for writing");
+    }
+    println!("PERMTEST: negative rights (setuid/proc) denied");
     // Ни root, ни чужой 1001: kill, сигнал и проверка sig=0 — EPERM.
     for pid in [root_pid, stranger_pid] {
         if userland::kill(pid) != eperm {

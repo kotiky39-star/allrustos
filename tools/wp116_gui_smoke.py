@@ -20,7 +20,7 @@ LAUNCH = r'^wp116-gui: launched source=(menu|icon) pid=([1-9][0-9]*) image="(/bi
 REAP = r"^wp116-init: reaped init=([1-9][0-9]*) pid=([1-9][0-9]*) status=(-?[0-9]+)$"
 REFUSAL = r'^\[WARN\] desktop launch "/bin/paint\.elf" refused: GUI init unavailable$'
 PROMPT = r"^(?:qah|cos):/.+\$|^(?:qah|cos):/\$"
-PS_HEADER = r"^\s*PID\s+PPID\s+UID\s+GID\s+TYPE\s+STATE\s+CPU%\s+TIME\s+RSS\s+PEAK\s+HOME\s+NAME$"
+PS_HEADER = r"^\s*PID\s+PPID\s+UID\s+GID\s+PGID\s+TYPE\s+STATE\s+CPU%\s+TIME\s+RSS\s+PEAK\s+HOME\s+NAME$"
 
 
 def require(condition, reason):
@@ -64,14 +64,14 @@ def ps_table(serial):
     for line in serial[h[0].end():].splitlines():
         if line.startswith(("qah:/", "cos:/")):
             break
-        fields = line.split(maxsplit=11)
+        fields = line.split(maxsplit=12)
         if not fields or not fields[0].isdigit():
             continue
-        require(len(fields) == 12 and fields[1].isdigit()
-                and fields[4] in ("kernel", "user"), f"invalid ps row: {line!r}")
+        require(len(fields) == 13 and fields[1].isdigit()
+                and fields[5] in ("kernel", "user"), f"invalid ps row: {line!r}")
         pid = int(fields[0])
         require(pid not in rows, f"duplicate task PID {pid}")
-        rows[pid] = (int(fields[1]), fields[4], fields[5], fields[11])
+        rows[pid] = (int(fields[1]), fields[5], fields[6], fields[12])
     require(rows, "empty ps snapshot")
     return rows
 

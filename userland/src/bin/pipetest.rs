@@ -3,7 +3,8 @@
 //! 1. 64 КиБ через буфер 4 КиБ: писатель-потомок блокируется на полном канале,
 //!    читатель — на пустом; после выхода писателя чтение даёт 0 (EOF).
 //! 2. Блокирующее чтение: потомок пишет через 100 мс — чтение ждёт без опроса.
-//! 3. Запись без читателей — EPIPE.
+//! 3. Запись без читателей — EPIPE (SIGPIPE игнорируется: по умолчанию он
+//!    убивает писателя, это проверяет `sigtest posix`, 15.5 строка 6).
 //! 4. dup2(конец записи, 1): println! потомка уходит в канал.
 //! 5. Сигнал с обработчиком прерывает ожидание (EINTR); игнорируемый SIGCHLD
 //!    от вышедшего потомка — нет (проверено сценариями 1–2).
@@ -100,6 +101,8 @@ fn main(_args: userland::Args) -> i32 {
     ok &= userland::check("read blocks until the writer writes", n == Ok(4) && &buf[..4] == b"late" && waited >= 50);
 
     // ─── 3. EPIPE ───────────────────────────────────────────────────────────
+    // 15.5 строка 6: без игнорирования SIGPIPE запись убила бы процесс.
+    userland::sigaction(abi::sys::signals::SIGPIPE, 1, 0, 0);
     let Ok((r, w)) = userland::pipe() else { return 1 };
     userland::close(r);
     ok &= userland::check("write without readers = EPIPE", io::write_all_fd(w, b"x") == Err(io::Error::Os(errno::EPIPE)));
@@ -160,9 +163,12 @@ fn main(_args: userland::Args) -> i32 {
     let mut buf = [0u8; 8];
     let n = io::read_fd(r, &mut buf);
     userland::close(w);
+    // 15.5 row15: EOF канала — POLLIN|POLLHUP (HUP сообщается всегда).
     ok &= userland::check(
         "poll(read end) = POLLIN at EOF",
-        wrote && n == Ok(2) && userland::poll_fd(r, abi::sys::poll::POLLIN, 0) == pi,
+        wrote && n == Ok(2)
+            && userland::poll_fd(r, abi::sys::poll::POLLIN, 0)
+                == pi | i64::from(abi::sys::poll::POLLHUP),
     );
     userland::close(r);
 
