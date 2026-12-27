@@ -28,6 +28,10 @@ mod new_file;
 
 /// Порция копирования между ядром и пользователем.
 const CHUNK: usize = 4096;
+/// WP11.7.4: файловые чтение/запись режутся крупнее консольных:
+/// каждый кусок — проход цепочки кластеров файла в FAT-драйвере,
+/// при 4 КиБ запись образа-кандидата 16 МиБ квадратична.
+const FILE_CHUNK: usize = 64 * 1024;
 mod user_files;
 
 type SysResult = Result<u64, i64>;
@@ -289,6 +293,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_UPTIME => Ok(time::uptime_ms()),
         SYS_EXEC => sys_exec(frame, a1, a2, a3, a4),
         SYS_UNLINK => user_string(a1, a2).and_then(|p| vfs::unlink(&current_cwd(), &p)).map(|_| 0),
+        // WP16.7: создание каталога из ring 3 (изолированная копия проекта).
+        SYS_MKDIR => user_string(a1, a2).and_then(|p| vfs::mkdir(&current_cwd(), &p)).map(|_| 0),
         SYS_SEEK => sys_seek(a1, a2 as i64, a3),
         SYS_SET_TLS => sys_set_tls(a1),
         SYS_KILL => process::kill(a1 as Pid).map(|_| 0),
@@ -463,7 +469,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> SysResult {
         Some(Kind::File) => with_file(fd, |file| {
             let mut done = 0;
             while done < len {
-                let n = CHUNK.min(len - done);
+                let n = FILE_CHUNK.min(len - done);
                 let chunk = copy_from_user(ptr + done as u64, n)?;
                 done += vfs::write(file, &chunk)?;
             }
@@ -522,10 +528,10 @@ fn sys_read(fd: u64, ptr: u64, len: u64) -> SysResult {
             Ok(n as u64)
         }
         Some(Kind::File) => with_file(fd, |file| {
-            let mut buf = vec![0u8; CHUNK];
+            let mut buf = vec![0u8; FILE_CHUNK];
             let mut done = 0;
             while done < len {
-                let want = CHUNK.min(len - done);
+                let want = FILE_CHUNK.min(len - done);
                 let n = vfs::read(file, &mut buf[..want])?;
                 if n == 0 {
                     break;

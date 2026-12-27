@@ -32,9 +32,16 @@ if len(sys.argv)==2 and sys.argv[1]=='--write':
 elif len(sys.argv)!=1:
     raise SystemExit('usage: wp166_preview_fixtures.py [--write]')
 for dest,files in [(INPUTS,INPUT),(EXPECTED,ORACLE)]:
-    assert {p.name for p in dest.iterdir()}==files.keys()
+    # WP16.7: рядом с preview-фикстурами лежит проект для изолированной
+    # копии (proj/ + edited.txt); в корень образа их класть нельзя —
+    # меняются плитки рабочего стола WP15.12.
+    extra={'proj','edited.txt'} if dest==INPUTS else set()
+    assert {p.name for p in dest.iterdir()}==files.keys()|extra
     for name,value in files.items():
         assert (dest/name).read_bytes()==value,name
+assert (INPUTS/'proj/main.txt').read_bytes()==b'line one\nline two\n'
+assert (INPUTS/'proj/sub/util.txt').read_bytes()==b'util\n'
+assert (INPUTS/'edited.txt').read_bytes()==b'line one\nline 2 changed\n'
 assert json.loads(ORACLE['short.json'])['input']==SHORT.decode('utf-8')
 assert json.loads(ORACLE['long.json'])['input']==LONG.decode('utf-8')
 print(f'Independent Python JSON envelopes exact; 544x344 preview has 2 pages ({len(ORACLE["long.json"])} bytes, split 620)')

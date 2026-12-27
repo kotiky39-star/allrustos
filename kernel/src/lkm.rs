@@ -572,12 +572,142 @@ fn unpin_deps(deps: &[String]) {
     }
 }
 
+
+// ---- WP10.4: подпись модулей ----
+
+use abi::module_sig::{self, Config as SigConfig, Decision as SigDecision, Mode as SigMode, Verdict as SigVerdict};
+
+struct SigState {
+    config: SigConfig,
+    /// Откуда взят конфиг (для `modsig`): путь, default или ошибка.
+    source: String,
+    seq: u64,
+    journal: Vec<String>,
+}
+
+static SIG_STATE: SpinLock<Option<SigState>> = SpinLock::new("modsig", None);
+
+/// Ленивая загрузка конфига при первом insmod/modsig (VFS к этому моменту
+/// поднята). Нет файла — warn без ключей; битый конфиг — fail closed
+/// (enforce без ключей) с записью в журнал, а не тихое доверие.
+fn sig_ensure() {
+    if SIG_STATE.lock().is_some() {
+        return;
+    }
+    let (config, source) = match vfs::read_all("/", module_sig::CONFIG_PATH) {
+        Ok(bytes) => match module_sig::parse_config(&bytes) {
+            Ok(config) => (config, String::from(module_sig::CONFIG_PATH)),
+            Err(why) => {
+                let mut config = SigConfig::default_warn();
+                config.mode = SigMode::Enforce;
+                (config, format!("{} (parse error: {}; fail closed)", module_sig::CONFIG_PATH, why))
+            }
+        },
+        Err(code) if code == errno::ENOENT => {
+            (SigConfig::default_warn(), String::from("default (no config file)"))
+        }
+        Err(code) => {
+            let mut config = SigConfig::default_warn();
+            config.mode = SigMode::Enforce;
+            (config, format!("config unreadable ({}); fail closed", errno::describe(code)))
+        }
+    };
+    let mut state = SIG_STATE.lock();
+    if state.is_none() {
+        let mut st = SigState { config, source, seq: 0, journal: Vec::new() };
+        let loaded = format!(
+            "policy loaded: mode={} trusted_keys={} source={}",
+            st.config.mode.name(), st.config.key_count(), st.source
+        );
+        sig_journal(&mut st, loaded);
+        *state = Some(st);
+    }
+}
+
+fn sig_journal(state: &mut SigState, text: String) -> String {
+    state.seq += 1;
+    let line = format!("modsig #{}: {}", state.seq, text);
+    crate::println!("{}", line);
+    state.journal.push(line.clone());
+    if state.journal.len() > 32 {
+        state.journal.remove(0);
+    }
+    line
+}
+
+/// Проверка подписи перед компоновкой; возвращает длину ELF-части
+/// (трейлер в линкер не попадает). Отказ в enforce — до захвата слота.
+fn sig_check(name: &str, data: &[u8]) -> Result<usize, LkmError> {
+    sig_ensure();
+    let elf_len = module_sig::elf_part(data).len();
+    let mut guard = SIG_STATE.lock();
+    let state = guard.as_mut().expect("sig_ensure initialized state");
+    let verdict = module_sig::verify(data, &state.config);
+    let decision = module_sig::decide(state.config.mode, verdict);
+    let (key_desc, decision_desc) = match (verdict, decision) {
+        (SigVerdict::Valid { key_id, test_only }, _) => (
+            format!("key={}{}", key_id, if test_only { " (TEST ONLY)" } else { "" }),
+            "allow",
+        ),
+        (_, SigDecision::AllowWarn) => (String::from("key=-"), "allow-warn (WARNING: untrusted module loaded)"),
+        (_, SigDecision::Deny) => (String::from("key=-"), "deny"),
+        (_, SigDecision::Allow) => (String::from("key=-"), "allow"),
+    };
+    sig_journal(state, format!(
+        "{} {} {} mode={} decision={}",
+        name, verdict.describe(), key_desc, state.config.mode.name(), decision_desc
+    ));
+    match decision {
+        SigDecision::Deny => Err(LkmError::with_detail(
+            errno::EACCES,
+            format!("module signature policy (enforce): {}", verdict.describe()),
+        )),
+        _ => Ok(elf_len),
+    }
+}
+
+/// Снимок политики для `modsig`: (режим, ключи, источник конфига).
+pub fn sig_status() -> (SigMode, Vec<module_sig::TrustedKey>, String) {
+    sig_ensure();
+    let guard = SIG_STATE.lock();
+    let state = guard.as_ref().expect("sig_ensure initialized state");
+    (
+        state.config.mode,
+        state.config.keys.iter().flatten().copied().collect(),
+        state.source.clone(),
+    )
+}
+
+/// Ручное переключение режима из shell (root; журналируется). Снятие
+/// enforce вручную — честное ограничение PARTIAL: блокировка политики
+/// (lockdown) — решение владельца вместе с боевым ключом.
+pub fn sig_set_mode(mode: SigMode) {
+    sig_ensure();
+    let mut guard = SIG_STATE.lock();
+    let state = guard.as_mut().expect("sig_ensure initialized state");
+    let old = state.config.mode;
+    state.config.mode = mode;
+    sig_journal(state, format!("mode {} -> {} (shell, root)", old.name(), mode.name()));
+}
+
+/// Последние решения журнала подписей (кольцо на 32 записи).
+pub fn sig_journal_lines() -> Vec<String> {
+    sig_ensure();
+    let guard = SIG_STATE.lock();
+    guard.as_ref().expect("sig_ensure initialized state").journal.clone()
+}
+
 /// insmod: загружает модуль `path` (диск читается до захвата замков).
 pub fn load(cwd: &str, path: &str) -> Result<ModInfo, LkmError> {
     let abs = vfs::resolve(cwd, path);
     let name = module_name(&abs);
     let data = vfs::read_all("/", &abs)?;
-    let deps = dependency_names(&data, &name)?;
+    // WP10.4: подпись проверяется до зависимостей/слота: отказ в enforce
+    // не оставляет ни закреплений, ни занятого слота. Дальше — только
+    // ELF-часть без трейлера подписи.
+    let elf_len = sig_check(&name, &data)?;
+    let data = &data[..elf_len];
+    let deps = dependency_names(data, &name)?;
     let (slot, dep_images) = {
         let mut slots = SLOTS.lock();
         if slots.iter().any(|s| reserved_name(s, &name)) {
@@ -626,7 +756,7 @@ pub fn load(cwd: &str, path: &str) -> Result<ModInfo, LkmError> {
         slots[i] = busy(&name);
         (i, dep_images)
     };
-    match link_and_init(&data, slot, name, &abs, deps.clone(), &dep_images) {
+    match link_and_init(data, slot, name, &abs, deps.clone(), &dep_images) {
         Ok(module) => {
             let info = ModInfo::of(&module, slot);
             #[cfg(feature = "wp94-module-heap")]

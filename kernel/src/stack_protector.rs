@@ -43,6 +43,17 @@ const SOURCE_RDRAND: u32 = 1;
 const SOURCE_RDSEED: u32 = 2;
 const SOURCE_TSC_MIX: u32 = 3;
 
+/// WP16.5.4 диагностика: CPU умеет RDRAND (CPUID.1:ECX[30]). Наличие
+/// инструкции не означает готового TLS-CSPRNG: пула/getrandom нет.
+pub(crate) fn has_rdrand() -> bool {
+    cpuid_reg(1, 2) & (1 << 30) != 0
+}
+
+/// WP16.5.4 диагностика: CPU умеет RDSEED (CPUID.7.0:EBX[18]).
+pub(crate) fn has_rdseed() -> bool {
+    cpuid_reg(0, 0) >= 7 && cpuid_reg(7, 1) & (1 << 18) != 0
+}
+
 /// Название источника канарейки для журнала.
 pub fn source_name() -> &'static str {
     match SOURCE.load(Ordering::Relaxed) {

@@ -48,6 +48,9 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+// Clone нужен transcript-хешу TLS 1.3 (abi::tls13): снимок состояния
+// перед добавлением очередного handshake-сообщения.
+#[derive(Clone)]
 pub struct Sha256 {
     words: [u32; 8],
     tail: [u8; 64],

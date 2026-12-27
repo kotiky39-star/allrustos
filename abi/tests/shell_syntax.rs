@@ -107,7 +107,8 @@ fn distinct_merged_syscall_slots() {
     assert_eq!(abi::sys::SYS_SETUID, 68);
     assert_eq!(abi::sys::SYS_SETGID, 69);
     assert_eq!(abi::sys::SYS_MEM_INFO, 70);
-    assert_eq!(abi::sys::SYSCALL_COUNT, 79);
+    assert_eq!(abi::sys::SYSCALL_COUNT, 80);
+    assert_eq!(abi::sys::SYS_MKDIR, 79);
     assert_eq!(abi::sys::SYS_SETPGID, 71);
     assert_eq!(abi::sys::SYS_TCSETPGRP, 74);
     assert_eq!(abi::sys::SYS_CPU_AFFINITY, 75);

@@ -292,6 +292,9 @@ class Machine:
         self.offset = len(self.text())
 
     def wait_for(self, pattern, timeout=15.0):
+        # Harness timing only: slow TCG hosts need longer waits; the
+        # expected output assertions themselves are unchanged.
+        timeout = timeout * float(os.environ.get("QAH_SMOKE_TIMEOUT_SCALE", "3"))
         if self.wp86_slow_profile and timeout >= 30:
             timeout = max(timeout, 4 * self.wp86_slow_profile)
         """Ждёт подстроку; с префиксом `re:` — регулярное выражение (многострочное)."""
@@ -634,6 +637,54 @@ def main():
         "smap self-test": {"boot"},
         "protect bits bsp ap": {"smp"},
         "process permissions": {"ring3"},
+        "qasm assemble hello": {"ring3"},
+        "qasm hello output": {"ring3"},
+        "qasm hello exit code": {"ring3"},
+        "qasm unknown instruction": {"ring3"},
+        "qasm bad elf not created": {"ring3"},
+        "qasm undefined label": {"ring3"},
+        "qasm undef elf not created": {"ring3"},
+        "qasm cleanup": {"ring3"},
+        "qobj assemble main": {"ring3"},
+        "qobj assemble lib": {"ring3"},
+        "qobj archive lib": {"ring3"},
+        "qobj link hello": {"ring3"},
+        "qobj hello output": {"ring3"},
+        "qobj hello exit code": {"ring3"},
+        "qobj duplicate symbol": {"ring3"},
+        "qobj unresolved symbol": {"ring3"},
+        "qobj unresolved elf not created": {"ring3"},
+        "qobj cleanup": {"ring3"},
+        "qcc compile wc": {"ring3"},
+        "qcc assemble wc": {"ring3"},
+        "qcc wc output": {"ring3"},
+        "qcc wc usage": {"ring3"},
+        "qcc wc usage exit code": {"ring3"},
+        "qcc syntax error line": {"ring3"},
+        "qcc bad s not created": {"ring3"},
+        "qcc type error line": {"ring3"},
+        "qcc cleanup": {"ring3"},
+        "mkimage build candidate": {"ring3"},
+        "mkimage check candidate": {"ring3"},
+        "mkimage manifest kernel": {"ring3"},
+        "mkimage build small": {"ring3"},
+        "mkimage pack unsigned": {"ring3"},
+        "mkimage verify unsigned rejected": {"ring3"},
+        "mkimage verify signed fixture": {"ring3"},
+        "mkimage geometry rejected": {"ring3"},
+        "mkimage cleanup": {"ring3"},
+        "native build run": {"ring3"},
+        "native log chain": {"ring3"},
+        "native report unsigned": {"ring3"},
+        "native asm run exit": {"ring3"},
+        "native broken blocks pack": {"ring3"},
+        "native broken no image": {"ring3"},
+        "native broken no elf": {"ring3"},
+        "native candidate image": {"ring3"},
+        "native candidate manifest app": {"ring3"},
+        "native verify ok": {"ring3"},
+        "native verify hash blocked": {"ring3"},
+        "native cleanup": {"ring3"},
         "crash dump file denied to non-root": {"ring3"},
         "copy user fault-safe": {"ring3"},
         "copy lazy fault-in": {"ring3"},
@@ -688,6 +739,8 @@ def main():
         "slot preview overlap rejected": {"ring3"},
         "slot preview missing data rejected": {"ring3"},
         "slot preview GPT mismatch rejected": {"ring3"},
+        "workspace update status no live ci": {"ring3"},
+        "workspace update verified": {"ring3"},
         "stage-ab check initial": {"ring3"},
         "stage-ab stage trial B": {"ring3"},
         "stage-ab check trial armed": {"ring3"},
@@ -812,6 +865,21 @@ def main():
         "wp95 journal unload user deps": {"lkm"},
         "wp95 rmmod user released deps": {"lkm"},
         "wp95 journal unload base": {"lkm"},
+        "wp104 modsig status warn": {"lkm"},
+        "wp104 modsig keys test only": {"lkm"},
+        "wp104 unsigned warn allowed": {"lkm"},
+        "wp104 unsigned warn loaded": {"lkm"},
+        "wp104 warn rmmod": {"lkm"},
+        "wp104 mode enforce": {"lkm"},
+        "wp104 unsigned enforce denied": {"lkm"},
+        "wp104 enforce rollback": {"lkm"},
+        "wp104 signed enforce verified": {"lkm"},
+        "wp104 signed enforce loaded": {"lkm"},
+        "wp104 signed rmmod": {"lkm"},
+        "wp104 tampered enforce denied": {"lkm"},
+        "wp104 tampered rollback": {"lkm"},
+        "wp104 modsig journal": {"lkm"},
+        "wp104 mode warn restored": {"lkm"},
         "livepatch self-test": {"livepatch"},
         "livepatch stops all other CPUs": {"livepatch"},
         "livepatch wp restored": {"livepatch"},
@@ -1199,19 +1267,19 @@ def main():
         # WP2.1: POSIX-подобные сигналы (sigaction, sigprocmask, sigreturn, kill_sig).
         ("sigtest signals", "sigtest\n", "SIGTEST: ALL OK", 15),
         # WP16.2 prototype: only SHA-256 pin and integrity preflight, no signing/staging.
-        ("release preflight matching pin", "release-preflight /relcheck/good.qrf /relcheck/good.chk\n", "release preflight: integrity matched (sequence 42); not authorized for install", 15),
-        ("release preflight rejects altered bytes", "release-preflight /relcheck/change.qrf /relcheck/good.chk\n", "release preflight: rejected: ComponentDigest(3)", 15),
-        ("release preflight rejects wrong pin", "release-preflight /relcheck/good.qrf /relcheck/wrong.chk\n", "release preflight: rejected: ManifestPin", 15),
-        ("release preflight rejects rollback", "release-preflight /relcheck/old.qrf /relcheck/old.chk\n", "release preflight: rejected: Rollback", 15),
-        ("release preflight rejects wrong base", "release-preflight /relcheck/good.qrf /relcheck/base.chk\n", "release preflight: rejected: Base", 15),
-        ("release preflight rejects short package", "release-preflight /relcheck/short.qrf /relcheck/good.chk\n", "release preflight: rejected: Short", 15),
+        ("release preflight matching pin", "release-preflight /relcheck/good.qrf /relcheck/good.chk\n", "release preflight: integrity matched (sequence 42); not authorized for install", 45),
+        ("release preflight rejects altered bytes", "release-preflight /relcheck/change.qrf /relcheck/good.chk\n", "release preflight: rejected: ComponentDigest(3)", 45),
+        ("release preflight rejects wrong pin", "release-preflight /relcheck/good.qrf /relcheck/wrong.chk\n", "release preflight: rejected: ManifestPin", 45),
+        ("release preflight rejects rollback", "release-preflight /relcheck/old.qrf /relcheck/old.chk\n", "release preflight: rejected: Rollback", 45),
+        ("release preflight rejects wrong base", "release-preflight /relcheck/good.qrf /relcheck/base.chk\n", "release preflight: rejected: Base", 45),
+        ("release preflight rejects short package", "release-preflight /relcheck/short.qrf /relcheck/good.chk\n", "release preflight: rejected: Short", 45),
         # WP16.2 signed package: Ed25519 verify, rotation/revocation, anti-downgrade.
-        ("release verify selftest", "release-verify --selftest\n", "release: invalid packages rejected", 15),
-        ("release verify signed good", "release-verify /relcheck/signed-good.qrp /relcheck/signed-good.rtp\n", "release: accepted sequence 42 version 0.16.2 key 1; not installed", 15),
-        ("release verify rejects wrong key", "release-verify /relcheck/signed-wrongkey.qrp /relcheck/signed-good.rtp\n", "release: rejected: Signature", 15),
-        ("release verify rejects revoked key", "release-verify /relcheck/signed-good.qrp /relcheck/signed-revoked.rtp\n", "release: rejected: RevokedKey", 15),
-        ("release verify rejects rollback", "release-verify /relcheck/signed-old.qrp /relcheck/signed-good.rtp\n", "release: rejected: Rollback", 15),
-        ("release verify rejects wrong base", "release-verify /relcheck/signed-good.qrp /relcheck/signed-base.rtp\n", "release: rejected: Base", 15),
+        ("release verify selftest", "release-verify --selftest\n", "release: invalid packages rejected", 45),
+        ("release verify signed good", "release-verify /relcheck/signed-good.qrp /relcheck/signed-good.rtp\n", "release: accepted sequence 42 version 0.16.2 key 1; not installed", 45),
+        ("release verify rejects wrong key", "release-verify /relcheck/signed-wrongkey.qrp /relcheck/signed-good.rtp\n", "release: rejected: Signature", 45),
+        ("release verify rejects revoked key", "release-verify /relcheck/signed-good.qrp /relcheck/signed-revoked.rtp\n", "release: rejected: RevokedKey", 45),
+        ("release verify rejects rollback", "release-verify /relcheck/signed-old.qrp /relcheck/signed-good.rtp\n", "release: rejected: Rollback", 45),
+        ("release verify rejects wrong base", "release-verify /relcheck/signed-good.qrp /relcheck/signed-base.rtp\n", "release: rejected: Base", 45),
         # WP16.3 isolated capacity preview: regular GPT fixture file, never a target disk.
         ("slot preview exact capacity B", 'slot-preview /slotimg/layout.img A 42 30720\n', 'slot-preview: raw-fit surplus=0; not filesystem free space; read-only; no install', 15),
         ("slot preview exact geometry A", 'slot-preview /slotimg/layout.img B 42 27000\n', 'slot-preview: raw-fit surplus=1672; not filesystem free space; read-only; no install', 15),
@@ -1219,6 +1287,11 @@ def main():
         ("slot preview overlap rejected", 'slot-preview /slotimg/overlap.img A 42 1\n', 'slot-preview: refused partition-overlap; read-only; no install', 15),
         ("slot preview missing data rejected", 'slot-preview /slotimg/missing.img A 42 1\n', 'slot-preview: refused slot-roles; read-only; no install', 15),
         ("slot preview GPT mismatch rejected", 'slot-preview /slotimg/copybad.img A 42 1\n', 'slot-preview: refused gpt-copy-mismatch; read-only; no install', 15),
+        # WP16.8 workspace-update: оба сценария на копиях/стенде (стенд не
+        # CI, подпись ядра только проверка WP16.2), блокировки красного
+        # теста/хэша/отмены. До stage-ab шагов: копия disk.img pristine.
+        ("workspace update status no live ci", 'workspace-update status\n', 'workspace-update: no live CI transport configured', 15),
+        ("workspace update verified", 'workspace-update selftest\n', 'workspace: update verified', 30),
         # WP16.3 stage-ab writer on a disposable GPT image file (fixtures/
         # stageimg, regenerated by tools/stage_ab_fixtures.py; the payload
         # digest below is asserted by tools/stage_ab_test.rs). Sequence:
@@ -1242,6 +1315,30 @@ def main():
         ("cert inspect CN is not identity", 'cert-inspect cn-only.test /certcheck/cn.der\n', 'cert-inspect: host=cn-only.test no DNS SAN (CN not used); metadata only; not authenticated; no network', 15),
         ("cert inspect URI is not DNS identity", 'cert-inspect uri-only.test /certcheck/other.der\n', 'cert-inspect: host=uri-only.test no DNS SAN (CN not used); metadata only; not authenticated; no network', 15),
         ("cert inspect invalid validity field", 'cert-inspect api.example.test /certcheck/badtime.der\n', 'cert-inspect: refused invalid-validity-fields; not authenticated; no network', 15),
+        # WP16.6/16.7 PARTIAL: opt-in каркас без живого API (TLS — WP16.5,
+        # ключ Максима ещё нужен) и изолированная копия проекта. Живой
+        # запрос не имитируется: ask без opt-in отказывает, selftest честно
+        # офлайн, правки только в копии, выход за папку запрещён.
+        # WP16.5.4: диагностика доверия без секретов; боевых источников
+        # в госте нет, гейт TLS честно закрыт.
+        ("trust status gate refused", 'trust-status\n', 'trust: tls-gate=refused (nothing sent)', 15),
+        ("trust status roots none", 'trust-status\n', 'trust: roots=none', 15),
+        ("assistant disabled by default", 'assistant status\n', 'assistant: disabled (opt-in required); nothing sent', 15),
+        ("assistant ask refused without opt-in", 'assistant ask /askpreview/short.txt\n', 'assistant: refused assistant is off (opt-in required); nothing sent', 15),
+        ("assistant selftest cancel timeout offline", 'assistant selftest\n', 'assistant selftest: opt-in, no-key, insecure, cancel, timeout, parse ok; offline only, live API not verified', 15),
+        ("assistant enable shows disclosure", 'assistant enable\n', 'assistant: enabled; no key stored', 15),
+        ("assistant disable revokes opt-in", 'assistant disable\n', 'assistant: disabled; opt-in revoked; nothing sent', 15),
+        ("assistant copy isolated", 'assistant copy /askpreview/proj /askpreview/copy\n', r're:assistant: isolated copy /askpreview/copy files=2 base=[0-9a-f]{16}; original untouched', 15),
+        ("assistant edit in copy only", 'assistant put /askpreview/copy main.txt /askpreview/edited.txt\n', 'assistant: edit applied in copy only: main.txt', 15),
+        ("assistant escape refused", 'assistant put /askpreview/copy ../evil.txt /askpreview/edited.txt\n', 'assistant: refused path escapes the selected folder; refused, nothing changed', 15),
+        ("assistant system path refused", 'assistant copy /askpreview/proj /etc/askpreview/copy\n', 'assistant: refused system folder is not allowed; refused, nothing changed', 15),
+        ("assistant diff shows change", 'assistant diff /askpreview/proj /askpreview/copy\n', r're:-line two[\s\S]*\+line 2 changed[\s\S]*assistant: diff changed=1; original untouched', 15),
+        ("assistant apply needs confirm", 'assistant apply /askpreview/proj /askpreview/copy\n', 'assistant: refused apply needs explicit --confirm after reviewing diff; original untouched', 15),
+        ("assistant original untouched before apply", 'cat /askpreview/proj/main.txt\n', 'line two', 15),
+        ("assistant apply with confirm", 'assistant apply /askpreview/proj /askpreview/copy --confirm\n', 'assistant: applied to original changed=1', 15),
+        ("assistant original updated after confirm", 'cat /askpreview/proj/main.txt\n', 'line 2 changed', 15),
+        ("assistant revoke removes copy", 'assistant revoke /askpreview/copy\n', 'assistant: copy revoked and removed: /askpreview/copy', 15),
+        ("assistant revoked copy gone", 'assistant diff /askpreview/proj /askpreview/copy\n', 'assistant: refused no assistant copy marker; refusing to touch a foreign folder', 15),
         # WP11.5: полный make test требует все четыре ring-3 сценария.
         ("sigtest v2 delivery", "sigtest delivery\n", "SIGTEST DELIVERY: ALL OK", 25),
         ("sigtest v2 alarm and EINTR", "sigtest alarm\n", "SIGTEST ALARM: ALL OK", 25),
@@ -1334,10 +1431,216 @@ def main():
         # 15.5 строка 8: неблокирующее пожинание детей в общей библиотеке.
         ("userland stdlib try_reap", None,
          "STDLIBTEST: try_reap_any nohang PASS", 1),
+        # WP11.7.1: ассемблер qasm внутри гостя собирает hello из
+        # /docs/qasm-hello.s в ELF, shell запускает его существующим exec:
+        # вывод и код выхода 7 (сумма цикла 1..7 минус 21).
+        ("qasm assemble hello", "qasm /docs/qasm-hello.s -o /qasm-hello.elf\n",
+         r"re:^qasm: /docs/qasm-hello\.s -> /qasm-hello\.elf \([0-9]+ bytes\)$", 15),
+        ("qasm hello output", "/qasm-hello.elf\n", "qasm hello from ring 3", 15),
+        ("qasm hello exit code", None, r"re:\[exit code 7\]", 15),
+        # Негативы: неизвестная инструкция и неизвестная метка — ошибка
+        # с номером строки, выходной ELF не создаётся (shell его не находит).
+        ("qasm unknown instruction",
+         "write /qasm-bad.s _start:\nappend /qasm-bad.s frobnicate rax\n"
+         "qasm /qasm-bad.s -o /qasm-bad.elf\n",
+         "qasm: /qasm-bad.s: line 2: unknown instruction 'frobnicate'", 15),
+        ("qasm bad elf not created", "/qasm-bad.elf\n",
+         "/qasm-bad.elf: command not found", 15),
+        ("qasm undefined label",
+         "write /qasm-undef.s _start:\nappend /qasm-undef.s jmp nowhere\n"
+         "qasm /qasm-undef.s -o /qasm-undef.elf\n",
+         "qasm: /qasm-undef.s: line 2: undefined label 'nowhere'", 15),
+        ("qasm undef elf not created", "/qasm-undef.elf\n",
+         "/qasm-undef.elf: command not found", 15),
+        # Уборка за собой: файлы в корне меняют значки рабочего стола
+        # и ломают эталонные кадры WP15.12.
+        ("qasm cleanup",
+         "rm /qasm-hello.elf /qasm-bad.s /qasm-undef.s\nls / | grep qasm\n",
+         r"re:\[exit code 1\]", 15),
+        # WP11.7.2: hello из двух объектов внутри гостя: qasm -c main и
+        # lib, qar собирает архив, qasld подтягивает lib по символу
+        # print_hello и линкует ELF, shell запускает его обычным exec.
+        ("qobj assemble main", "qasm -c /docs/qasm-main.s -o /qobj-main.qo\n",
+         r"re:^qasm: /docs/qasm-main\.s -> /qobj-main\.qo \([0-9]+ bytes\)$", 15),
+        ("qobj assemble lib", "qasm -c /docs/qasm-lib.s -o /qobj-lib.qo\n",
+         r"re:^qasm: /docs/qasm-lib\.s -> /qobj-lib\.qo \([0-9]+ bytes\)$", 15),
+        ("qobj archive lib", "qar -c /qobj-lib.qa /qobj-lib.qo\n",
+         r"re:^qar: created /qobj-lib\.qa \(1 member\(s\), [0-9]+ bytes\)$", 15),
+        ("qobj link hello", "qasld /qobj-main.qo /qobj-lib.qa -o /qobj-hello.elf\n",
+         r"re:^qasld: 2 input\(s\) -> /qobj-hello\.elf \([0-9]+ bytes\)$", 15),
+        ("qobj hello output", "/qobj-hello.elf\n",
+         "qasm hello from two objects", 15),
+        ("qobj hello exit code", None, r"re:\[exit code 7\]", 15),
+        # Негативы линкера: дубль глобального символа и отсутствующий
+        # символ — ошибки с именами, выходной ELF не создаётся.
+        ("qobj duplicate symbol",
+         "write /qobj-dup-a.s .globl f\nappend /qobj-dup-a.s f: ret\n"
+         "write /qobj-dup-b.s .globl f\nappend /qobj-dup-b.s f: ret\n"
+         "qasm -c /qobj-dup-a.s -o /qobj-dup-a.qo\n"
+         "qasm -c /qobj-dup-b.s -o /qobj-dup-b.qo\n"
+         "qasld /qobj-dup-a.qo /qobj-dup-b.qo -o /qobj-dup.elf\n",
+         "qasld: duplicate symbol 'f' in /qobj-dup-b.qo "
+         "(already defined in /qobj-dup-a.qo)", 15),
+        ("qobj unresolved symbol",
+         "write /qobj-undef.s .globl _start\n"
+         "append /qobj-undef.s _start: call missing_fn\n"
+         "qasm -c /qobj-undef.s -o /qobj-undef.qo\n"
+         "qasld /qobj-undef.qo -o /qobj-undef.elf\n",
+         "qasld: unresolved symbol 'missing_fn' referenced by /qobj-undef.qo", 15),
+        ("qobj unresolved elf not created", "/qobj-undef.elf\n",
+         "/qobj-undef.elf: command not found", 15),
+        # Уборка за собой: файлы в корне меняют значки рабочего стола
+        # и ломают эталонные кадры WP15.12.
+        ("qobj cleanup",
+         "rm /qobj-main.qo /qobj-lib.qo /qobj-lib.qa /qobj-hello.elf "
+         "/qobj-dup-a.s /qobj-dup-b.s /qobj-dup-a.qo /qobj-dup-b.qo "
+         "/qobj-undef.s /qobj-undef.qo\nls / | grep qobj\n",
+         r"re:\[exit code 1\]", 15),
+        # WP11.7.3: мини-компилятор qcc внутри гостя: wc на языке qcc
+        # из /docs/qcc-wc.qc компилируется в ассемблер .s, qasm собирает
+        # его в ELF, shell запускает результат обычным exec.
+        ("qcc compile wc", "qcc /docs/qcc-wc.qc -o /qcc-wc.s\n",
+         r"re:^qcc: /docs/qcc-wc\.qc -> /qcc-wc\.s \([0-9]+ bytes\)$", 15),
+        ("qcc assemble wc", "qasm /qcc-wc.s -o /qcc-wc.elf\n",
+         r"re:^qasm: /qcc-wc\.s -> /qcc-wc\.elf \([0-9]+ bytes\)$", 15),
+        ("qcc wc output",
+         "write /qcc-in.txt one two three\n"
+         "append /qcc-in.txt four five\n"
+         "/qcc-wc.elf /qcc-in.txt\n",
+         r"re:^2 5 24 /qcc-in\.txt$", 15),
+        ("qcc wc usage", "/qcc-wc.elf\n", "usage: wc <file>", 15),
+        ("qcc wc usage exit code", None, r"re:\[exit code 2\]", 15),
+        # Негативы: синтаксис и типы — ошибка с номером строки,
+        # выходной .s не создаётся.
+        ("qcc syntax error line",
+         "write /qcc-bad.qc i64 main() {\n"
+         "append /qcc-bad.qc return 1 +;\n"
+         "append /qcc-bad.qc }\n"
+         "qcc /qcc-bad.qc -o /qcc-bad-out.s\n",
+         "qcc: /qcc-bad.qc: line 2: expected an expression", 15),
+        ("qcc bad s not created", "ls / | grep qcc-bad-out\n",
+         r"re:\[exit code 1\]", 15),
+        ("qcc type error line",
+         "write /qcc-type.qc i64 main() {\n"
+         "append /qcc-type.qc u8* p = 5;\n"
+         "append /qcc-type.qc return 0;\n"
+         "append /qcc-type.qc }\n"
+         "qcc /qcc-type.qc -o /qcc-type.s\n",
+         "qcc: /qcc-type.qc: line 2: type mismatch in initializer: "
+         "cannot use i64 as u8*", 15),
+        # Уборка за собой: файлы в корне меняют значки рабочего стола
+        # и ломают эталонные кадры WP15.12.
+        ("qcc cleanup",
+         "rm /qcc-wc.s /qcc-wc.elf /qcc-in.txt /qcc-bad.qc /qcc-type.qc\n"
+         "ls / | grep qcc\n",
+         r"re:\[exit code 1\]", 15),
+        # WP11.7.4: инструменты образа внутри гостя. mkimage собирает
+        # загрузочный FAT16-образ из компонентов на диске (ядро,
+        # BOOTX64.EFI, /bin, /lib) с воспроизводимостью WP16.1 и
+        # проверяет его чтением обратно по sha256-манифесту; pack
+        # делает неподписанный кандидат WP16.2 (подпись внешняя, ключа
+        # выпуска в госте нет), verify отклоняет его по подписи и
+        # принимает подписанную фикстуру /relcheck. Загрузка кандидата
+        # отдельным QEMU — tools/wp1174_boot_check.py (точечно).
+        ("mkimage build candidate",
+         "mkimage build / -o /cand.img --size-mib 16 --manifest /cand.manifest\n",
+         r"re:^mkimage: built /cand\.img \(FAT16, 16 MiB, [0-9]+ files, [0-9]+ dirs\)$", 180),
+        ("mkimage check candidate",
+         "mkimage check /cand.img --manifest /cand.manifest\n",
+         r"re:^mkimage: check ok /cand\.img \(FAT16, [0-9]+ files, [0-9]+ dirs\)$", 90),
+        ("mkimage manifest kernel", "mkimage check /cand.img | grep kernel.elf\n",
+         r"re:^[0-9a-f]{64} [0-9]+ /kernel\.elf$", 60),
+        # Полный кандидат + пакет на 64-МиБ диске не помещаются рядом
+        # с резервом crash.dmp (32 МиБ): кандидат удаляется, пакет
+        # собирается из маленького образа с приложением.
+        ("mkimage build small",
+         "rm /cand.img\n"
+         "mkimage build / -o /small.img --size-mib 4 bin/hello.elf\n",
+         r"re:^mkimage: built /small\.img \(FAT16, 4 MiB, 1 files, 1 dirs\)$", 90),
+        ("mkimage pack unsigned",
+         "write /cand.meta key-id=1\n"
+         "append /cand.meta sequence=43\n"
+         "append /cand.meta version=0.11.7\n"
+         "append /cand.meta source-rev=c19d7cb000000000000000000000000000000000\n"
+         "append /cand.meta abi-digest=c562434025c5c9a3f29291f3082d9c85e3f6a0f4595e68493459c6f1afaffd3b\n"
+         "append /cand.meta base-digest=e5bbc983c38678c0d81a8aa96489d9b78aad3504303f0add152924040b2ffeb7\n"
+         "append /cand.meta dep=7:4\n"
+         "append /cand.meta dep=19:9\n"
+         "mkimage pack /EFI/BOOT/BOOTX64.EFI /bin/hello.elf /small.img "
+         "-o /cand.qrp --meta /cand.meta\n",
+         "mkimage: signature slot is zero; sign externally, no release key in guest", 180),
+        ("mkimage verify unsigned rejected",
+         "mkimage verify /cand.qrp /relcheck/signed-good.rtp\n",
+         "mkimage: package rejected: Signature", 15),
+        ("mkimage verify signed fixture",
+         "mkimage verify /relcheck/signed-good.qrp /relcheck/signed-good.rtp\n",
+         "mkimage: package accepted sequence 42 version 0.16.2 key 1; not installed", 15),
+        ("mkimage geometry rejected",
+         "mkimage build / -o /cand-bad.img --size-mib 32 kernel.elf\n",
+         "image size 32 MiB unsupported", 15),
+        # Уборка за собой: файлы в корне меняют значки рабочего стола
+        # и ломают эталонные кадры WP15.12.
+        ("mkimage cleanup",
+         "rm /small.img /cand.manifest /cand.qrp /cand.meta\nls / | grep cand\n",
+         r"re:\[exit code 1\]", 15),
+        # WP16.9.1/16.9.2: native-build собирает приложение из
+        # исходников на диске цепочкой qcc -> qasm -c -> qasld,
+        # запускает результат и упаковывает образ-кандидат через
+        # mkimage; битый исходник блокирует упаковку (ни ELF, ни
+        # образа), кандидат неподписан и не установлен. Загрузка
+        # кандидата отдельным QEMU - tools/wp169_candidate_check.py.
+        ("native build run",
+         "native-build build /docs/native-hello.qc /docs/native-lib.s "
+         "-o /bin/nbapp.elf --run --log /nb.log --report /nb.report\n",
+         "native: hello from qcc", 60),
+        ("native log chain", "cat /nb.log\n",
+         r"re:^native-build: qasld native-hello\.qo native-lib\.qo -> "
+         r"/bin/nbapp\.elf \([0-9]+ bytes\)$", 15),
+        ("native report unsigned", "cat /nb.report\n",
+         "unsigned: yes (no release key in guest; signing is external)", 15),
+        ("native asm run exit",
+         "native-build build /docs/qasm-hello.s -o /nb-asm.elf "
+         "--run --expect-exit 7\n",
+         "native-build: run /nb-asm.elf exit 7", 60),
+        ("native broken blocks pack",
+         "write /nb-bad.qc i64 main() {\n"
+         "append /nb-bad.qc return 1 +;\n"
+         "append /nb-bad.qc }\n"
+         "native-build build /nb-bad.qc -o /bin/nbbad.elf "
+         "--pack-image /nbbad.img\n",
+         "native-build: /nb-bad.qc: line 2: expected an expression", 60),
+        ("native broken no image", "ls / | grep nbbad\n",
+         r"re:\[exit code 1\]", 15),
+        ("native broken no elf", "ls /bin | grep nbbad\n",
+         r"re:\[exit code 1\]", 15),
+        ("native candidate image",
+         "native-build candidate --app /bin/nbapp.elf -o /nbcand.img "
+         "--size-mib 16 --manifest /nbcand.manifest "
+         "--report /nbcand.report\n",
+         r"re:^native-build: candidate image /nbcand\.img \(16 MiB, "
+         r"[0-9]+ files, sha256 [0-9a-f]{64}\)$", 240),
+        ("native candidate manifest app",
+         "cat /nbcand.manifest\n",
+         r"re:^[0-9a-f]{64} [0-9]+ /bin/nbapp\.elf$", 15),
+        ("native verify ok",
+         "native-build verify /nbcand.img --manifest /nbcand.manifest\n",
+         r"re:^native-build: verify ok /nbcand\.img sha256 [0-9a-f]{64}$",
+         120),
+        ("native verify hash blocked",
+         "native-build verify /nbcand.img --expect-sha256 "
+         "0000000000000000000000000000000000000000000000000000000000000000\n",
+         "native-build: BLOCKED sha256 mismatch for /nbcand.img", 60),
+        # Уборка за собой: файлы в корне меняют значки рабочего стола
+        # и ломают эталонные кадры WP15.12.
+        ("native cleanup",
+         "rm /bin/nbapp.elf /nb-asm.elf /nb-bad.qc /nb.log /nb.report "
+         "/nbcand.img /nbcand.manifest /nbcand.report\n"
+         "ls / | grep nb\n",
+         r"re:\[exit code 1\]", 15),
         # Match exactly one standalone filename, not the serial echo of the command.
-        ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 15),
-        ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 15),
-        ("shell pipeline no match", "ls /bin|grep hello|grep never\n", r"re:\[exit code 1\]", 15),
+        ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 45),
+        ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 45),
+        ("shell pipeline no match", "ls /bin|grep hello|grep never\n", r"re:\[exit code 1\]", 45),
         ("shell export inheritance", 'export WP113_ENV="QAH with spaces&"\nexport WP113_EMPTY=\ngetenv --wp113-check\n',
          r"re:^WP113 ENV: INHERITED$", 15),
         ("environment through pipe", "getenv WP113_ENV | grep spaces\n",
@@ -1550,6 +1853,25 @@ def main():
         ("wp95 insmod heap base", "insmod /lib/modules/wp94_leakcheck.ko\n", "wp94_leakcheck loaded at", 15),
         ("wp95 heap dependency refused", "insmod /lib/modules/wp95_heapdep.ko\n", "operation not permitted (dependency 'wp94_leakcheck' is a heap module", 10),
         ("wp95 rmmod heap base", "rmmod wp94_leakcheck\n", "lkm: wp94_leakcheck leaked 63 bytes, reclaimed 63 bytes", 10),
+        # WP10.4: подпись модулей. warn по умолчанию (неподписанный грузится
+        # с предупреждением), enforce отклоняет неподписанный и подменённый,
+        # подписанный TEST ONLY ключом грузится; журнал решений; в конце
+        # warn возвращается для остальных смоуков.
+        ("wp104 modsig status warn", "modsig\n", "modsig: mode=warn trusted_keys=1 config=/lib/modules/module-signing.conf", 10),
+        ("wp104 modsig keys test only", "modsig keys\n", "modsig key 104 f94166181cde345b... TEST ONLY", 10),
+        ("wp104 unsigned warn allowed", "insmod /lib/modules/hello.ko\n", "hello unsigned key=- mode=warn decision=allow-warn (WARNING: untrusted module loaded)", 15),
+        ("wp104 unsigned warn loaded", None, "lkm: hello loaded at", 10),
+        ("wp104 warn rmmod", "rmmod hello\n", "hello unloaded: freed", 10),
+        ("wp104 mode enforce", "modsig mode enforce\n", "mode warn -> enforce (shell, root)", 10),
+        ("wp104 unsigned enforce denied", "insmod /lib/modules/hello.ko\n", "module signature policy (enforce): unsigned", 15),
+        ("wp104 enforce rollback", None, "insmod: rolled back, module frames in use: 0", 10),
+        ("wp104 signed enforce verified", "insmod /lib/modules/hello_signed.ko\n", "hello_signed valid signature key=104 (TEST ONLY) mode=enforce decision=allow", 15),
+        ("wp104 signed enforce loaded", None, "lkm: hello_signed loaded at", 10),
+        ("wp104 signed rmmod", "rmmod hello_signed\n", "hello_signed unloaded: freed", 10),
+        ("wp104 tampered enforce denied", "insmod /lib/modules/hello_tampered.ko\n", "module signature policy (enforce): sha256 mismatch", 15),
+        ("wp104 tampered rollback", None, "insmod: rolled back, module frames in use: 0", 10),
+        ("wp104 modsig journal", "modsig journal\n", "hello_tampered sha256 mismatch", 10),
+        ("wp104 mode warn restored", "modsig mode warn\n", "mode enforce -> warn (shell, root)", 10),
         # WP3.2: live patching — stop_machine + text_poke (CR0.WP) + cpuid на всех CPU.
         ("livepatch self-test", "livepatch test\n", f"livepatch: self-test OK: lp_demo_answer(20) 41 -> 42 -> 41 on {n} CPU(s)", 15),
         ("livepatch stops all other CPUs", None, f"stop_machine stopped {n - 1} CPU(s)", 1),
@@ -2781,6 +3103,11 @@ def main():
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         mkimage = None
         for cand in sorted(os.listdir(os.path.join(repo, "target"))):
+            # WP11.7.4: гостевой /bin/mkimage.elf собирается в
+            # target/x86_64-unknown-none/release/mkimage и не является
+            # хостовым инструментом; брать только хостовый mkimage.
+            if cand == "x86_64-unknown-none":
+                continue
             path = os.path.join(repo, "target", cand, "release", "mkimage")
             if os.path.isfile(path) and os.access(path, os.X_OK):
                 mkimage = path

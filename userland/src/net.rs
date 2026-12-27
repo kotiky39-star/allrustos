@@ -136,6 +136,10 @@ fn abi_pollin() -> i16 {
     crate::pollin()
 }
 
+fn abi_pollout() -> i16 {
+    crate::pollout()
+}
+
 /// TCP-слушатель; дескриптор закрывается в Drop.
 #[derive(Debug)]
 pub struct TcpListener(Option<u64>);
@@ -198,6 +202,18 @@ impl TcpStream {
     /// Одно чтение; 0 — закрытие другой стороной.
     pub fn recv(&self, buf: &mut [u8]) -> Result<usize> {
         io::count(crate::recv(self.fd(), buf), buf.len())
+    }
+
+    /// Ждёт готовности чтения; Ok(true) — POLLIN, Ok(false) — таймаут.
+    pub fn poll_readable(&self, timeout_ms: i64) -> Result<bool> {
+        let ready = io::decode(crate::poll_fd(self.fd(), abi_pollin(), timeout_ms))?;
+        Ok(ready & u64::from(abi_pollin() as u16) != 0)
+    }
+
+    /// Ждёт готовности записи; Ok(true) — POLLOUT, Ok(false) — таймаут.
+    pub fn poll_writable(&self, timeout_ms: i64) -> Result<bool> {
+        let ready = io::decode(crate::poll_fd(self.fd(), abi_pollout(), timeout_ms))?;
+        Ok(ready & u64::from(abi_pollout() as u16) != 0)
     }
 
     /// Полная отправка с учётом коротких операций; ноль — WriteZero.

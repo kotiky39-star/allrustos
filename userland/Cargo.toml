@@ -47,6 +47,7 @@ bench = false
 
 [dependencies]
 abi = { path = "../abi" }
+fat = { path = "../fat" }
 qah-status-v1 = { path = "services/status-v1", optional = true }
 
 [[bin]]
@@ -118,3 +119,28 @@ path = "services/statusd.rs"
 test = false
 bench = false
 required-features = ["wp116-statusd-protocol"]
+
+[[bin]]
+name = "qasm"
+test = false
+bench = false
+
+[[bin]]
+name = "qasld"
+test = false
+bench = false
+
+[[bin]]
+name = "qar"
+test = false
+bench = false
+
+[[bin]]
+name = "qcc"
+test = false
+bench = false
+
+[[bin]]
+name = "mkimage"
+test = false
+bench = false

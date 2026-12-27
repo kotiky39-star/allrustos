@@ -274,7 +274,7 @@ pub mod affinity {
     pub const SET: u64 = 1;
 }
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 79;
+pub const SYSCALL_COUNT: u64 = 80;
 /// 15.5 строка 6: `setpgid(pid, pgid) -> 0` — группа процессов. `pid = 0` —
 /// вызывающий, `pgid = 0` — группа с номером pid цели. Цель — вызывающий
 /// или его потомок; `pgid` равен pid цели (новая группа) или существующей
@@ -312,6 +312,11 @@ pub const SYS_SO_NEXT_IRELATIVE: u64 = 77;
 /// записать его не может. Слот обязан быть выданным и ещё не записанным,
 /// значение — внутри того же образа; иначе `-EINVAL`.
 pub const SYS_SO_STORE_IRELATIVE: u64 = 78;
+/// WP16.7: `mkdir(path_ptr, path_len) -> 0 | -errno` — создать каталог.
+/// До этого каталоги из ring 3 создать было нельзя (только shell ядра),
+/// а изолированной копии проекта помощника нужны подкаталоги. Политика та
+/// же, что у open(O_CREAT)/unlink: псевдо-неймспейсы запрещает vfs::mkdir.
+pub const SYS_MKDIR: u64 = 79;
 
 pub mod create_new_file {
     use super::errno;

@@ -91,6 +91,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("usb", "usb [ls [path]|cat <path>]: xHCI status; read-only FAT on USB mass storage (WP13.2)"),
     ("liveram", "liveram: Live/RAM zero-write barrier status (WP13.1)"),
     ("boot-status", "boot-status: A/B boot control state (WP16.4)"),
+    ("trust-status", "trust-status: TLS trust roots/time/entropy state, no secrets (WP16.5.4)"),
     ("boot-stage", "boot-stage <A|B> [tries]: arm candidate for trial boots (WP16.4)"),
     ("boot-confirm", "boot-confirm: confirm pending slot after health checks (WP16.4)"),
     ("boot-rollback", "boot-rollback: return to last known-good slot (WP16.4)"),
@@ -101,6 +102,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("lsmod", "list loaded kernel modules"),
     ("modcall", "modcall <module> <symbol>: call a u64 fn() exported by a module"),
     ("modabi", "modabi: supported kernel-module ABI version and symbol set (docs/module-abi.md)"),
+    ("modsig", "modsig [keys|journal|mode warn|enforce]: module signature policy, trusted keys, decision journal (WP10.4)"),
     ("modsym", "modsym <module> <symbol>: address of a module export and its symbolized form"),
     ("livepatch", "livepatch [status|test|apply <module>|apply <fn> <mod>:<sym>|revert <fn>|stacks <fn|module>|sleep-spawn|sleep-call|sleep-wake|sleep-kill]: hot-swap kernel code (ABI-checked, WP9.2; sleeper bench WP9.3.1; stack scanner WP9.3.2; drain WP9.3.3; hardening WP9.3.4)"),
     ("kexec", "kexec --check <path>: validate a kernel image; kexec --stage <path>: build transition staging and roll it back, no transition (WP9.7.1/9.7.2)"),
@@ -749,6 +751,7 @@ impl Shell {
             "lsmod" => self.cmd_lsmod(),
             "modcall" => self.cmd_modcall(args),
             "modabi" => self.cmd_modabi(),
+            "modsig" => self.cmd_modsig(args),
             "modsym" => self.cmd_modsym(args),
             "livepatch" => self.cmd_livepatch(args),
             "kexec" => self.cmd_kexec(args),
@@ -760,6 +763,7 @@ impl Shell {
             "irq" => self.cmd_irq(args),
             "usb" => self.cmd_usb(args),
             "liveram" => self.cmd_liveram(),
+            "trust-status" => self.cmd_trust_status(),
             "boot-status" => outln!(self, "{}", crate::boot_control::status_line()),
             "boot-stage" => self.cmd_boot_stage(args),
             "boot-confirm" => match crate::boot_control::confirm() {
@@ -1047,6 +1051,31 @@ impl Shell {
             Ok(()) => outln!(self, "umount: {} unmounted (synced, clean)", abs),
             Err(e) => errln!("umount: {}: {}", point, errno::describe(e)),
         }
+    }
+
+    /// WP16.5.4: состояние доверия TLS без секретов. Боевых источников
+    /// в госте нет: бандла корней нет (источник — решение Максима),
+    /// RTC недостоверен, userland-энтропии нет (RDRAND/RDSEED ядра —
+    /// только канарейка/ASLR, virtio-rng и getrandom отсутствуют),
+    /// поэтому гейт честно закрыт и ничего не отправляется.
+    fn cmd_trust_status(&mut self) {
+        let status = abi::trust::TrustStatus::assess(
+            None,
+            &abi::trust::NoTrustedClock,
+            abi::trust::EntropyQuality::None,
+            &abi::trust::TimePolicy::default(),
+        );
+        outln!(self, "trust: roots=none configured={} count={} (WP16.5.4 source pending)", status.roots_configured, status.root_count);
+        let t = rtc::now();
+        outln!(self, "trust: time=rtc-unverified {:04}-{:02}-{:02} {:02}:{:02}:{:02} (not trusted for TLS)", t.year, t.month, t.day, t.hour, t.minute, t.second);
+        outln!(
+            self,
+            "trust: entropy=userland-none kernel-canary={} rdrand={} rdseed={} virtio-rng=absent getrandom=absent",
+            crate::stack_protector::source_name(),
+            if crate::stack_protector::has_rdrand() { "yes" } else { "no" },
+            if crate::stack_protector::has_rdseed() { "yes" } else { "no" },
+        );
+        outln!(self, "trust: tls-gate={} (nothing sent)", if status.gate_open { "open" } else { "refused" });
     }
 
     fn cmd_uptime(&mut self) {
@@ -1823,6 +1852,54 @@ impl Shell {
         outln!(self, "module ABI v{}: heap profile exports: {}", m::MODULE_ABI_VERSION, m::HEAP_EXPORT_NAMES.join(" "));
         outln!(self, "module ABI v{}: entry points: {} (exit optional); heap hooks: {}",
             m::MODULE_ABI_VERSION, m::MODULE_ENTRY_NAMES.join(" "), m::HEAP_HOOK_NAMES.join(" "));
+    }
+
+
+    /// WP10.4: политика подписи модулей — режим, доверенные ключи,
+    /// журнал решений; переключение режима только root и журналируется.
+    fn cmd_modsig(&mut self, args: &[&str]) {
+        use abi::module_sig::Mode;
+        match args {
+            [] | ["status"] => {
+                let (mode, keys, source) = crate::lkm::sig_status();
+                outln!(self, "modsig: mode={} trusted_keys={} config={}", mode.name(), keys.len(), source);
+            }
+            ["keys"] => {
+                let (_, keys, _) = crate::lkm::sig_status();
+                if keys.is_empty() {
+                    outln!(self, "modsig: no trusted keys");
+                }
+                for key in keys {
+                    let fp: String = key.public_key[..8].iter().map(|b| format!("{:02x}", b)).collect();
+                    outln!(self, "modsig key {} {}...{}", key.id, fp,
+                        if key.test_only { " TEST ONLY" } else { "" });
+                }
+            }
+            ["journal"] => {
+                let lines = crate::lkm::sig_journal_lines();
+                if lines.is_empty() {
+                    outln!(self, "modsig journal: empty");
+                }
+                for line in lines {
+                    outln!(self, "{}", line);
+                }
+            }
+            ["mode", name] => {
+                if !self.require_root("modsig") {
+                    return;
+                }
+                let mode = match *name {
+                    "warn" => Mode::Warn,
+                    "enforce" => Mode::Enforce,
+                    _ => {
+                        errln!("usage: modsig mode warn|enforce");
+                        return;
+                    }
+                };
+                crate::lkm::sig_set_mode(mode);
+            }
+            _ => errln!("usage: modsig [status|keys|journal|mode warn|enforce]"),
+        }
     }
 
     /// 15.5 строка 10: адрес экспорта и его символизация тем же снимком,

@@ -60,7 +60,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview ls grep getenv stdlibtest uidtest permtest texttest irqtest copytest
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview assistant ls grep getenv stdlibtest uidtest permtest texttest irqtest copytest qasm workspace-update qasld qar qcc mkimage native-build
 WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
 WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
 ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
@@ -513,6 +513,12 @@ $(IMG): build/.volume-inventory-mode build/.wp94-heap-mode build/.wp163-mode $(K
 	# (исходные .ko остаются с заполнителем и не зависят от kernel.elf).
 	# lpstale намеренно НЕ штампуется: негативный модуль чужой сборки.
 	python3 tools/stamp_patch.py build/kernel.elf build/root/lib/modules/lpfix.ko build/root/lib/modules/lpbad.ko build/root/lib/modules/lpunknown.ko build/root/lib/modules/lpsleep.ko
+	# WP10.4: подписанная копия hello (TEST ONLY ключ) + подменённая копия и
+	# конфиг политики warn с тестовым ключом — только фикстуры смоуков;
+	# боевой ключ и режим по умолчанию — решение владельца.
+	python3 tools/module_sign.py sign --test-key build/root/lib/modules/hello.ko build/root/lib/modules/hello_signed.ko
+	python3 tools/module_sign.py tamper build/root/lib/modules/hello_signed.ko build/root/lib/modules/hello_tampered.ko
+	python3 tools/module_sign.py write-test-config build/root/lib/modules/module-signing.conf
 	cp -r disk/. build/root/
 	# WP16.2: подписанные фикстуры генерируются при сборке (бинарники в репозиторий не кладём: GitHub-коннектор UTF-8 only)
 	mkdir -p build/root/relcheck
@@ -550,6 +556,7 @@ gdb:
 
 # WP4.3: хост-тесты abi (ELF, sysv_hash против таблицы rust-lld) и fat (mkfs.fat-образ).
 unit: $(SO_LIBS) $(PIE_ELFS)
+	python3 tools/module_sign.py selftest
 	python3 tools/release_sign.py --write disk/relcheck
 	$(CARGO) test -p abi -p fat --target $(HOST)
 	@mkdir -p build
@@ -588,8 +595,22 @@ unit: $(SO_LIBS) $(PIE_ELFS)
 	python3 -B tools/wp166_preview_fixtures.py
 	rustc --edition=2024 --test tools/wp166_preview_test.rs -o build/wp166-preview-test
 	build/wp166-preview-test
+	rustc --edition=2024 --test -D warnings --extern abi=build/boot-health-test/libabi.rlib tools/wp166_assistant_test.rs -o build/wp166-assistant-test
+	build/wp166-assistant-test
+	rustc --edition=2024 --test -D warnings --extern abi=build/boot-health-test/libabi.rlib tools/wp168_update_pipeline_test.rs -o build/wp168-update-pipeline-test
+	build/wp168-update-pipeline-test
 	rustc --edition=2024 --test -D warnings tools/wp114_stdlib_test.rs -o build/wp114-stdlib-test
 	build/wp114-stdlib-test
+	rustc --edition=2024 --test -D warnings tools/wp117_qasm_test.rs -o build/wp117-qasm-test
+	build/wp117-qasm-test
+	rustc --edition=2024 --test -D warnings tools/wp1172_qobj_test.rs -o build/wp1172-qobj-test
+	build/wp1172-qobj-test
+	rustc --edition=2024 --test -D warnings tools/wp1173_qcc_test.rs -o build/wp1173-qcc-test
+	build/wp1173-qcc-test
+	rustc --edition=2024 --test -D warnings --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib tools/wp1174_imgtool_test.rs -o build/wp1174-imgtool-test
+	build/wp1174-imgtool-test
+	rustc --edition=2024 --test -D warnings --extern abi=build/boot-health-test/libabi.rlib --extern fat=build/libfat.rlib tools/wp169_nativebuild_test.rs -o build/wp169-nativebuild-test
+	build/wp169-nativebuild-test
 	rustc --edition=2024 --test -D warnings tools/wp133_aml_test.rs -o build/wp133-aml-test
 	build/wp133-aml-test
 	python3 -B tools/test_demo.py
@@ -637,6 +658,23 @@ fuzz:
 	@mkdir -p build
 	rustc --edition=2024 --test -D warnings tools/wp133_aml_test.rs -o build/wp133-aml-test
 	build/wp133-aml-test fuzz_aml --nocapture
+
+.PHONY: wp1174-boot-check
+# WP11.7.4 точечная приёмка (не make unit/test: нужен QEMU+OVMF):
+# гость собирает образ mkimage из компонентов на диске, хост извлекает
+# артефакт и грузит его отдельным экземпляром QEMU до shell.
+wp1174-boot-check: build check-ovmf
+	python3 tools/wp1174_boot_check.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image $(IMG)
+
+.PHONY: wp169-candidate-check
+# WP16.9.2 точечная приёмка (не make unit/test: нужен QEMU+OVMF):
+# гость собирает приложение native-build и образ-кандидат, хост
+# сверяет манифест sha256, проверяет блокировку по битому исходнику
+# и подменённому хэшу и грузит кандидат отдельным экземпляром QEMU
+# до shell, где нативно собранное приложение печатает
+# `native: candidate booted`.
+wp169-candidate-check: build check-ovmf
+	python3 tools/wp169_candidate_check.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image $(IMG)
 
 test: build check-ovmf unit safety
 	@test -d build/root || { echo "build/root missing: run make build first"; exit 1; }

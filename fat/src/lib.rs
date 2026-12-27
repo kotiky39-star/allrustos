@@ -43,7 +43,11 @@ const NT_LOWER_EXT: u8 = 0x10;
 const DIR_ENTRY_SIZE: usize = 32;
 const ENTRIES_PER_SECTOR: usize = SECTOR_SIZE / DIR_ENTRY_SIZE;
 const DELETED: u8 = 0xE5;
-const CACHE_ENTRIES: usize = 64;
+// WP11.7.4: 512 записей (256 КиБ) вместо 64 — цепочка кластеров
+// большого файла (ядро ~10 МиБ, образ-кандидат 16 МиБ) проходит FAT
+// на каждую операцию чтения/записи; при 64 записях FAT вытеснялась
+// между проходами и каждый проход перечитывал её с диска.
+const CACHE_ENTRIES: usize = 512;
 /// Предел LFN — 255 единиц UTF-16, а не байт UTF-8: кириллическое имя
 /// из 200 букв (400 байт) помещается в 16 LFN-записей и допустимо.
 const MAX_NAME_UTF16: usize = 255;
@@ -335,6 +339,10 @@ pub struct FatFs<D: BlockDevice> {
     fsinfo_dirty: bool,
     label: [u8; 11],
     cache: Vec<CacheEntry>,
+    /// WP11.7.4: индекс последнего попадания кэша; последовательный
+    /// проход по FAT бьёт в тот же сектор 128 кластеров подряд, и
+    /// линейный скан 512 записей на каждый кластер квадратичен.
+    cache_hint: usize,
     clock: u64,
     cache_hits: u64,
     cache_misses: u64,
@@ -801,6 +809,7 @@ impl<D: BlockDevice> FatFs<D> {
             fsinfo_dirty: false,
             label,
             cache: Vec::new(),
+            cache_hint: 0,
             clock: 0,
             cache_hits: 0,
             cache_misses: 0,
@@ -1165,10 +1174,28 @@ impl<D: BlockDevice> FatFs<D> {
     // ------------------------------------------------------------------
 
     /// Читает сектор метаданных через кэш.
+
+    /// Индекс записи кэша для сектора: сначала подсказка последнего
+    /// попадания, затем линейный скан; подсказка обновляется.
+    fn find_cache(&mut self, lba: u64) -> Option<usize> {
+        if let Some(entry) = self.cache.get(self.cache_hint) {
+            if entry.valid && entry.lba == lba {
+                return Some(self.cache_hint);
+            }
+        }
+        let found = self
+            .cache
+            .iter()
+            .position(|e| e.valid && e.lba == lba)?;
+        self.cache_hint = found;
+        Some(found)
+    }
+
     fn read_meta(&mut self, lba: u64) -> Result<[u8; SECTOR_SIZE]> {
         self.clock += 1;
         let clock = self.clock;
-        if let Some(entry) = self.cache.iter_mut().find(|e| e.valid && e.lba == lba) {
+        if let Some(at) = self.find_cache(lba) {
+            let entry = &mut self.cache[at];
             entry.stamp = clock;
             self.cache_hits += 1;
             return Ok(entry.data);
@@ -1191,25 +1218,31 @@ impl<D: BlockDevice> FatFs<D> {
     fn cache_insert(&mut self, lba: u64, data: &[u8; SECTOR_SIZE], dirty: bool) -> Result<()> {
         self.clock += 1;
         let clock = self.clock;
-        if let Some(entry) = self.cache.iter_mut().find(|e| e.valid && e.lba == lba) {
+        if let Some(at) = self.find_cache(lba) {
+            let entry = &mut self.cache[at];
             entry.data = *data;
             entry.stamp = clock;
             entry.dirty = dirty;
             return Ok(());
         }
-        let victim = self
+        let at = self
             .cache
-            .iter_mut()
-            .min_by_key(|e| if e.valid { e.stamp } else { 0 })
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| if e.valid { e.stamp } else { 0 })
+            .map(|(at, _)| at)
             .expect("cache is never empty");
-        if victim.dirty {
-            self.dev.write_sector(victim.lba, &victim.data)?;
+        if self.cache[at].dirty {
+            let (lba, data) = (self.cache[at].lba, self.cache[at].data);
+            self.dev.write_sector(lba, &data)?;
         }
+        let victim = &mut self.cache[at];
         victim.lba = lba;
         victim.valid = true;
         victim.stamp = clock;
         victim.dirty = dirty;
         victim.data = *data;
+        self.cache_hint = at;
         Ok(())
     }
 
@@ -1265,9 +1298,10 @@ impl<D: BlockDevice> FatFs<D> {
         for (i, chunk) in buf.chunks_mut(SECTOR_SIZE).enumerate() {
             self.clock += 1;
             let clock = self.clock;
-            let Some(entry) = self.cache.iter_mut().find(|e| e.valid && e.lba == lba + i as u64) else {
+            let Some(at) = self.find_cache(lba + i as u64) else {
                 return false;
             };
+            let entry = &mut self.cache[at];
             entry.stamp = clock;
             chunk.copy_from_slice(&entry.data);
             hits += 1;

@@ -23,12 +23,12 @@ impl Role {
     fn exact(self) -> (usize, &'static str) {
         match self {
             Self::Init => (
-                25816,
-                "33c1a71aaa73fb1edcf647217ed7298256057cfaad85538a34506a179d89274c",
+                25776,
+                "d2818ca4d353ec90a2252a02fee5bf7e3317fc943c079d89665b7f014de7b461",
             ),
             Self::Statusd => (
-                33864,
-                "14993654d3bd6f8e6ea629850e75ec48ced1ecc7546d2cdfaaa99ea24055baa5",
+                33824,
+                "9bf0613934b7cfdd4edf03c566600328360352a5f16d72820b48ca53d9f80c6b",
             ),
         }
     }

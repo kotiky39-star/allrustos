@@ -15,6 +15,13 @@ pub mod crypto;
 // WP16.5.3: разбор и валидация цепочки X.509 (подписи 16.5.2, хранилище
 // корней и доверенное время — параметры вызывающего, WP16.5.4).
 pub mod x509;
+// WP16.5.5+16.5.6: TLS 1.3 клиент узкого профиля + record layer (не путать с tls — thread-local).
+pub mod tls13;
+// WP16.5.7: HTTPS-клиент HTTP/1.1 поверх tls13 (Session только из handshake).
+pub mod https;
+// WP16.5.4: интерфейсы доверия (бандл корней, доверенное время, энтропия,
+// гейт перед TLS); боевых источников в ОС нет — решения Максима.
+pub mod trust;
 pub mod boot;
 // WP16.3: opt-in observation of the GPT volume EFI read kernel.elf from.
 pub mod boot_source;
@@ -23,6 +30,8 @@ pub mod boot_control;
 pub mod elf;
 // 15.5 строка 10: явный ABI модулей ядра (набор символов; docs/module-abi.md).
 pub mod module_abi;
+// WP10.4: подпись модулей ядра (трейлер .ko, warn/enforce, доверенные ключи).
+pub mod module_sig;
 // Kernel-side WP9.4 bookkeeping contract; no public C ABI yet.
 pub mod module_alloc;
 pub mod module_heap;
@@ -64,3 +73,7 @@ pub mod release;
 // partition) written by stage-ab; WP16.4 boot_control is the trial/confirm
 // state machine. Unifying the two records is the WP16.3/16.4 integration step.
 pub mod stage_control;
+// WP16.8: конвейер «просьба -> проверенное обновление» (манифест запроса
+// внешней сборки, привязка diff/ревизия/артефакт, блокировки, показ и
+// отдельное подтверждение; подпись только проверка WP16.2).
+pub mod update_pipeline;

@@ -1259,7 +1259,9 @@ impl Certificate<'_> {
         }
     }
 
-    fn verify_signature_by(&self, issuer: &Certificate<'_>) -> bool {
+    /// WP16.5.4: подпись этого сертификата ключом `issuer` (для
+    /// самоподписанности корней бандла; доверие даёт не это, а источник).
+    pub fn verify_signature_by(&self, issuer: &Certificate<'_>) -> bool {
         match (self.signature_algorithm, issuer.spki) {
             (SignatureAlgorithm::EcdsaP256Sha256, PublicKey::EcP256(point)) => {
                 ecdsa_p256_sha256_verify_der(&point, self.tbs, self.signature)
@@ -1299,11 +1301,11 @@ impl Certificate<'_> {
 /// establish trust and are skipped as candidates.
 pub trait TrustStore<'a> {
     /// Visit each root DER; return `false` from `visit` to stop.
-    fn for_each_root(&'a self, visit: &mut dyn FnMut(&'a [u8]) -> bool);
+    fn for_each_root(&self, visit: &mut dyn FnMut(&'a [u8]) -> bool);
 }
 
 impl<'a> TrustStore<'a> for &[&'a [u8]] {
-    fn for_each_root(&'a self, visit: &mut dyn FnMut(&'a [u8]) -> bool) {
+    fn for_each_root(&self, visit: &mut dyn FnMut(&'a [u8]) -> bool) {
         for root in self.iter() {
             if !visit(root) {
                 return;
@@ -1313,7 +1315,7 @@ impl<'a> TrustStore<'a> for &[&'a [u8]] {
 }
 
 impl<'a, const N: usize> TrustStore<'a> for [&'a [u8]; N] {
-    fn for_each_root(&'a self, visit: &mut dyn FnMut(&'a [u8]) -> bool) {
+    fn for_each_root(&self, visit: &mut dyn FnMut(&'a [u8]) -> bool) {
         for root in self.iter() {
             if !visit(root) {
                 return;
@@ -1332,7 +1334,7 @@ pub struct Validated<'a> {
 
 struct Builder<'a, 'x> {
     intermediates: &'x [&'a [u8]],
-    store: &'a dyn TrustStore<'a>,
+    store: &'x dyn TrustStore<'a>,
     host: &'x [u8],
     now: i64,
     attempts: usize,
@@ -1520,7 +1522,7 @@ fn check_path(path: &[Option<Certificate<'_>>], host: &[u8], now: i64) -> Result
 pub fn validate<'a>(
     leaf_der: &'a [u8],
     intermediates: &[&'a [u8]],
-    store: &'a dyn TrustStore<'a>,
+    store: &dyn TrustStore<'a>,
     host: &[u8],
     now: Option<i64>,
 ) -> Result<Validated<'a>, Error> {

@@ -99,6 +99,7 @@ pub fn sendto(_fd: u64, data: &[u8], _dst: u64) -> i64 { data.len() as i64 }
 pub fn recvfrom(_fd: u64, _buf: &mut [u8], _src: &mut u64) -> i64 { 0 }
 pub fn poll_fd(_fd: u64, _events: i16, _timeout_ms: i64) -> i64 { 0 }
 pub fn pollin() -> i16 { 0x0001 }
+pub fn pollout() -> i16 { 0x0004 } // WP16.5.6: TcpStream::poll_writable
 pub fn connect(_fd: u64, _dst: u64) -> i64 { 0 }
 pub fn listen(_fd: u64, _backlog: u16) -> i64 { 0 }
 pub fn accept(_fd: u64, _src: &mut u64) -> i64 { -11 }

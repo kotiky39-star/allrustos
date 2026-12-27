@@ -12,9 +12,15 @@ extern crate alloc;
 pub mod directory;
 pub mod env;
 pub mod fs;
+pub mod nativebuild;
 pub mod net;
+pub mod tls13;
+pub mod imgtool;
 pub mod io;
 pub mod process;
+pub mod qasm;
+pub mod qcc;
+pub mod qobj;
 pub mod text;
 pub mod time;
 
@@ -162,6 +168,11 @@ pub fn notify(text: &str) -> i64 {
 /// Перемещает позицию в файле.
 pub fn seek(fd: u64, offset: i64, whence: u64) -> i64 {
     syscall3(SYS_SEEK, fd, offset as u64, whence)
+}
+
+/// Создаёт каталог (WP16.7, SYS_MKDIR); 0 или -errno.
+pub fn mkdir(path: &str) -> i64 {
+    syscall2(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64)
 }
 
 /// Удаляет файл.
@@ -752,6 +763,10 @@ pub fn recvfrom(fd: u64, buf: &mut [u8], src: &mut u64) -> i64 {
 /// < 0 — бесконечно, 0 — без ожидания). Возвращает revents или -errno.
 pub(crate) fn pollin() -> i16 {
     abi::sys::poll::POLLIN
+}
+
+pub(crate) fn pollout() -> i16 {
+    abi::sys::poll::POLLOUT
 }
 
 pub fn poll_fd(fd: u64, events: i16, timeout_ms: i64) -> i64 {

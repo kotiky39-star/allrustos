@@ -518,9 +518,11 @@ fn malformed_inputs_refuse_without_panic() {
 fn trust_store_is_a_parameter() {
     // A custom store type, not just a slice: WP16.5.4 will plug the
     // real root store in here.
-    struct Store(Vec<Vec<u8>>);
+    // Корни хранилища живут 'a независимо от &self (как срез и бандл
+    // 16.5.4): в тесте фикстуры утекаются в 'static.
+    struct Store(Vec<&'static [u8]>);
     impl<'a> TrustStore<'a> for Store {
-        fn for_each_root(&'a self, visit: &mut dyn FnMut(&'a [u8]) -> bool) {
+        fn for_each_root(&self, visit: &mut dyn FnMut(&'a [u8]) -> bool) {
             for root in &self.0 {
                 if !visit(root) {
                     return;
@@ -528,7 +530,8 @@ fn trust_store_is_a_parameter() {
             }
         }
     }
-    let store = Store(vec![fixture("other-root"), fixture("root")]);
+    let leak = |name: &str| &*Box::leak(fixture(name).into_boxed_slice());
+    let store = Store(vec![leak("other-root"), leak("root")]);
     let (inter, leaf) = (fixture("inter"), fixture("leaf"));
     let chain: &[&[u8]] = &[&inter];
     let validated = x509::validate(&leaf, chain, &store, b"api.example.test", Some(NOW))
