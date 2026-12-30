@@ -501,15 +501,7 @@ fn fresh_torn_and_ambiguous_boot_control() {
 
     // Same generation, different contents: refuse to guess.
     let mut image = DISK.to_vec();
-    let other = Record {
-        generation: 1,
-        active: SlotId::A,
-        active_sequence: 40,
-        trial: None,
-        trial_sequence: 0,
-        components: Default::default(),
-        component_count: 0,
-    };
+    let other = Record::initial(SlotId::A, 40);
     image[BOOTCTRL.1 * SECTOR..(BOOTCTRL.1 + 1) * SECTOR]
         .copy_from_slice(&other.encode().unwrap());
     let mut mem = Mem::new(&image);

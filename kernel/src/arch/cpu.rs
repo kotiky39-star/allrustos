@@ -488,17 +488,11 @@ pub fn idle_wait() {
         core::sync::atomic::fence(Ordering::SeqCst);
         // Гонка lost-wakeup: работа уже поставлена на этот CPU без
         // ожидающего прерывания — не спим, планировщик подхватит её
-        // на следующем обороте idle-цикла. В wp87-exact сборке предикат
-        // тот же may_halt, что перед HLT (ready/PENDING_EXIT/need_resched);
-        // в обычной — need_resched, удалённая работа всегда идёт с IPI+poke.
-        #[cfg(feature = "wp87-exact")]
+        // на следующем обороте idle-цикла. Предикат may_halt во всех
+        // профилях (ready/PENDING_EXIT/need_resched): аудит 2026-12-29
+        // показал, что одного need_resched мало — IPI мог обработаться
+        // раньше публикации context мигрирующей задачи.
         if crate::arch::percpu::ready() && !crate::scheduler::may_halt() {
-            return;
-        }
-        #[cfg(not(feature = "wp87-exact"))]
-        if crate::arch::percpu::ready()
-            && crate::arch::percpu::current().need_resched.load(Ordering::Acquire)
-        {
             return;
         }
         IDLE_MWAIT_ENTRIES.fetch_add(1, Ordering::Relaxed);
@@ -513,6 +507,22 @@ pub fn idle_wait() {
                 options(nostack, preserves_flags),
             );
         }
+        return;
+    }
+    // Аудит 2026-12-29 (зависание HLT): reschedule-IPI мог прийти между
+    // schedule() и hlt — обработчик ставил need_resched и возвращался, а
+    // CPU всё равно засыпал с готовой задачей в очереди; у AP таймер в
+    // простое остановлен (stop_timer_ap), будить его было некому.
+    // Проверка под IF=0 закрывает гонку: IPI до проверки виден по флагу,
+    // IPI после неё останется pending до sti и разбудит hlt.
+    disable_interrupts();
+    // may_halt: need_resched, непустая runqueue этого CPU (задача могла
+    // приехать миграцией, а IPI обработаться раньше публикации её
+    // context — schedule выбрал idle и сбросил флаг) и необработанный
+    // PENDING_EXIT. Для не-idle контекстов (клавиатура/sleep) may_halt
+    // всегда true, поведение прежнее.
+    if crate::arch::percpu::ready() && !crate::scheduler::may_halt() {
+        enable_interrupts();
         return;
     }
     IDLE_HLT_ENTRIES.fetch_add(1, Ordering::Relaxed);

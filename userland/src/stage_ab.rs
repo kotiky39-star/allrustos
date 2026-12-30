@@ -27,16 +27,19 @@
 //!      one, otherwise the outcome is reported as uncertain, not success.
 //!
 //! The device is an abstract 512-byte-sector endpoint. The guest binding
-//! today is a regular GPT image file (like slot-preview); binding the same
-//! core to the real boot disk needs GPT root/slot selection in the kernel
-//! and stub, which is later work. In Live/RAM mode the kernel write gate
-//! rejects the underlying writes with EROFS and staging refuses read-only.
+//! today is a regular GPT image file (like slot-preview): ring 3 has no
+//! raw boot-disk endpoint, so staging onto the running disk still goes
+//! through an image/installer path, while the loader and kernel operate
+//! on the same record format on the real `QAH-BOOTCTRL` partition. In
+//! Live/RAM mode the kernel write gate rejects the underlying writes
+//! with EROFS and staging refuses read-only.
 
 // The preview half of slot_layout is used by slot-preview, not here.
 #[allow(dead_code)]
 #[path = "slot_layout.rs"]
 pub mod layout;
 
+use abi::boot_control::DEFAULT_TRIES;
 use abi::stage_control::{self, ComponentInfo, Copies, Record, SlotId, MAX_COMPONENTS};
 use layout::{Image, Layout, Reject as LayoutReject, Slot, SECTOR};
 use abi::release::sha256::Sha256;
@@ -205,8 +208,22 @@ pub fn stage<D: Device>(
     candidate_sequence: u64,
     components: &mut [Component<'_>],
 ) -> Result<Staged, StageError> {
+    stage_with_tries(dev, assumed_active, candidate_sequence, DEFAULT_TRIES, components)
+}
+
+/// As [`stage`], with an explicit trial-boot budget recorded in the
+/// boot-control record for the loader to consume.
+pub fn stage_with_tries<D: Device>(
+    dev: &mut D,
+    assumed_active: Slot,
+    candidate_sequence: u64,
+    tries: u8,
+    components: &mut [Component<'_>],
+) -> Result<Staged, StageError> {
     // Boundary 1: every check that can refuse before the first write.
     if candidate_sequence == 0
+        || tries == 0
+        || tries > abi::boot_control::MAX_TRIES
         || components.is_empty()
         || components.len() > MAX_COMPONENTS
         || components.iter().any(|c| c.size == 0 || c.sha256 == [0; 32])
@@ -245,17 +262,7 @@ pub fn stage<D: Device>(
         }
         // Boundary 2: never overwrite a slot a live record still selects.
         if record.trial == Some(slot_id(target)) {
-            let disarm = Record {
-                generation: record
-                    .generation
-                    .checked_add(1)
-                    .ok_or(StageError::BootControlAmbiguous)?,
-                trial: None,
-                trial_sequence: 0,
-                components: [ComponentInfo::default(); MAX_COMPONENTS],
-                component_count: 0,
-                ..record
-            };
+            let disarm = record.disarm().ok_or(StageError::BootControlAmbiguous)?;
             let copy = 1 - authoritative_copy;
             write_record(dev, bootctrl, copy, &disarm)?;
             current = Some(disarm);
@@ -319,28 +326,28 @@ pub fn stage<D: Device>(
 
     // Boundary 5+6: commit the trial record to the non-authoritative copy,
     // then confirm it is the record the selection rule now chooses.
-    let (generation, active_sequence) = match current {
-        Some(record) => (
+    // First-ever commit is generation 1: arm from a generation-0 base.
+    let base = match current {
+        Some(record) => record,
+        None => {
+            let mut record = Record::initial(slot_id(assumed_active), 0);
+            record.generation = 0;
             record
-                .generation
-                .checked_add(1)
-                .ok_or(StageError::BootControlAmbiguous)?,
-            record.active_sequence,
-        ),
-        None => (1, 0),
+        }
     };
-    if candidate_sequence <= active_sequence {
+    if candidate_sequence <= base.active_sequence {
         return Err(StageError::SequenceRollback);
     }
-    let commit = Record {
-        generation,
-        active: slot_id(assumed_active),
-        active_sequence,
-        trial: Some(slot_id(target)),
-        trial_sequence: candidate_sequence,
-        components: infos,
-        component_count: components.len() as u8,
-    };
+    let commit = base
+        .arm_trial(
+            slot_id(target),
+            candidate_sequence,
+            tries,
+            infos,
+            components.len() as u8,
+        )
+        .ok_or(StageError::Arguments)?;
+    let generation = commit.generation;
     let copy = 1 - authoritative_copy;
     let raw = commit.encode().ok_or(StageError::Arguments)?;
     dev.write_sector(copy_lba(bootctrl, copy), &raw)

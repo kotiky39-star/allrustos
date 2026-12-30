@@ -2,10 +2,19 @@
 //!
 //! 1. Основной поток создаёт shared переменную counter = 0.
 //! 2. Создаёт 4 потока через clone — они делят адресное пространство.
-//! 3. Каждый поток инкрементит counter и будит futex.
+//! 3. Каждый поток инкрементит counter и futex-слово и будит futex.
 //! 4. Основной поток ждёт на futex, пока все 4 потока отработают.
 //! 5. Потоки делают thread_exit — процесс не должен умереть.
 //! 6. Проверяем counter == 4 и что процесс ещё жив.
+//!
+//! Аудит 2026-12-29: прежняя версия хранила в futex порядковый номер
+//! потока (`store(val)`) и ждала точные значения 1,2,3,4 с возвратом 0.
+//! На SMP потоки работают параллельно: значение прыгает через expected,
+//! store может откатить его назад, а futex_wait честно отвечает
+//! -EAGAIN, когда значение уже изменилось, — тест падал 10/10 на SMP=4
+//! при исправном ядре (counter всегда сходился). Здесь futex-слово
+//! монотонно растёт fetch_add, а ожидание — цикл «пока < N: futex_wait
+//! на текущем значении», как положено по семантике futex.
 #![no_std]
 #![no_main]
 
@@ -17,6 +26,9 @@ entry!(main);
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 static FUTEX: AtomicU32 = AtomicU32::new(0);
+
+/// -EAGAIN: значение futex уже не равно ожидаемому (поток успел раньше).
+const EAGAIN: i64 = -11;
 
 fn main(_args: userland::Args) -> i32 {
     let mut ok = true;
@@ -30,8 +42,8 @@ fn main(_args: userland::Args) -> i32 {
         match clone() {
             0 => {
                 // Мы в клоне (потоке). Shared переменные видны всем.
-                let val = COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
-                FUTEX.store(val, Ordering::SeqCst);
+                COUNTER.fetch_add(1, Ordering::SeqCst);
+                FUTEX.fetch_add(1, Ordering::SeqCst);
                 futex_wake(&FUTEX as *const AtomicU32 as u64, 1);
                 thread_exit();
             }
@@ -46,12 +58,27 @@ fn main(_args: userland::Args) -> i32 {
     }
 
     // ─── 2. Ждём, пока все потоки отработают (через futex) ─────────────────
-    for expected in 1..=n_threads {
-        let r = futex_wait(&FUTEX as *const AtomicU32 as u64, expected - 1);
+    // Значение может прыгнуть сразу к n_threads, а futex_wait вправе
+    // вернуть -EAGAIN (значение изменилось до засыпания) или проснуться
+    // без изменения — цикл перепроверяет условие, а не точные шаги.
+    let mut waits = 0u32;
+    loop {
         let cur = FUTEX.load(Ordering::SeqCst);
-        ok &= userland::check("futex wake returned 0", r == 0);
-        ok &= userland::check("futex value updated", cur == expected);
+        if cur >= n_threads {
+            break;
+        }
+        let r = futex_wait(&FUTEX as *const AtomicU32 as u64, cur);
+        waits += 1;
+        if r != 0 && r != EAGAIN {
+            ok &= userland::check("futex wait returned 0 or EAGAIN", false);
+            break;
+        }
+        if waits > 10_000 {
+            ok &= userland::check("futex wait makes progress", false);
+            break;
+        }
     }
+    ok &= userland::check("futex value reached thread count", FUTEX.load(Ordering::SeqCst) == n_threads);
 
     // ─── 3. Проверяем, что все потоки инкрементировали counter ─────────────
     let final_count = COUNTER.load(Ordering::SeqCst);
@@ -71,5 +98,3 @@ fn main(_args: userland::Args) -> i32 {
         1
     }
 }
-
-

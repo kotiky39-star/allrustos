@@ -71,6 +71,9 @@ impl<E> From<Reject> for CheckError<E> {
 /// The kernel diagnostic should call verify(), not supply a slot policy.
 pub struct EntryView<'a> {
     pub type_guid: [u8; 16],
+    /// Unique partition GUID: lets the loader bind the EFI device path
+    /// of its own ESP to exactly one GPT entry on exactly one disk.
+    pub unique_guid: [u8; 16],
     pub region: Region,
     pub attribs: u64,
     pub name_utf16le: &'a [u8],
@@ -259,6 +262,7 @@ pub fn verify_preview<E>(
             occupied += 1;
             preview_policy(EntryView {
                 type_guid: ty,
+                unique_guid: id,
                 region,
                 attribs: u64_at(raw, 48),
                 name_utf16le: &raw[56..],

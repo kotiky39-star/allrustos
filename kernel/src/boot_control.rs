@@ -1,30 +1,32 @@
 //! WP16.4: kernel side of boot confirmation / rollback.
 //!
-//! Policy lives in `abi::boot_control` (pure state machine). This module
-//! persists it as two record copies on the root volume
-//! (`/etc/bootctl0.bin`, `/etc/bootctl1.bin`): an update writes only the
-//! stale copy and syncs, so a torn write leaves the previous generation
-//! readable. All writes go through VFS, i.e. through the WP13.1 Live/RAM
-//! zero-write barrier — in live mode nothing is persisted and a trial is
-//! not consumed.
+//! On a GPT A/B disk (loader decision in `BootSlotInfo`) the unified
+//! `QAH-BOOTCTRL` record (abi::stage_control) is authoritative: the
+//! loader already consumed the trial try or rolled back before this
+//! kernel started, and confirm / manual rollback / re-arm here rewrite
+//! that same record (non-authoritative copy, flush, reread), so
+//! `boot-status`, `stage-ab --check` and the next loader decision agree.
+//! Confirmation additionally requires that the booted slot really is
+//! the trial candidate — a fallback boot of the confirmed slot can
+//! never confirm a candidate that did not run.
 //!
-//! Honest boundary: the bootloader does not yet choose a slot (that is
-//! the WP16.3 stage-ab writer / loader work), and the confirmed/pending
-//! letters are not yet bound to GPT partitions — WP16.3 observation
-//! still reports the active slot as unknown. What this slice proves in
-//! the guest is the state machine across real reboots on a persistent
-//! volume: trial consumption, confirmation gated on health checks,
-//! automatic rollback without a loop, manual rollback, and the locally
-//! persisted rollback reason. The decision printed at boot is the one
-//! the loader must honour once it can select a slot.
+//! On the legacy single-volume layout (no slot decision) policy lives
+//! in `abi::boot_control` and persists as two record copies on the root
+//! volume (`/etc/bootctl0.bin`, `/etc/bootctl1.bin`): an update writes
+//! only the stale copy and syncs, so a torn write leaves the previous
+//! generation readable. All writes go through the WP13.1 Live/RAM
+//! zero-write barrier — in live mode nothing is persisted and a trial
+//! is not consumed.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use abi::boot::{BootSlotInfo, boot_decision};
 use abi::boot_control::{
     decode_pair, BootDecision, Error, HealthChecks, Slot, State, WIRE_BYTES,
 };
+use abi::stage_control::{ComponentInfo, Copies, Record, SlotId, MAX_COMPONENTS};
 use abi::sys::errno;
 
 use crate::sync::SpinLock;
@@ -51,6 +53,241 @@ fn error_label(e: Error) -> String {
         Error::Malformed => String::from("boot control records are corrupt"),
         Error::AmbiguousCopies => String::from("boot control copies disagree"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// GPT A/B mode: the QAH-BOOTCTRL record is the single source of truth.
+// ---------------------------------------------------------------------------
+
+fn booted_slot(info: &BootSlotInfo) -> SlotId {
+    if info.slot == 1 { SlotId::A } else { SlotId::B }
+}
+
+fn slot_id(slot: Slot) -> SlotId {
+    match slot {
+        Slot::A => SlotId::A,
+        Slot::B => SlotId::B,
+    }
+}
+
+fn copy_lba(info: &BootSlotInfo, copy: usize) -> u64 {
+    if copy == 0 { info.bootctrl_first_lba } else { info.bootctrl_last_lba }
+}
+
+/// Read the authoritative BOOTCTRL record fresh from disk (no cache:
+/// the record on disk is what the loader will read next boot).
+/// `Ok(None)` = uninitialized or torn first commit.
+fn gpt_load(info: &BootSlotInfo) -> Result<Option<(Record, usize)>, String> {
+    let (mut first, mut last) = ([0u8; 512], [0u8; 512]);
+    vfs::bootctrl_read_sector(copy_lba(info, 0), &mut first)
+        .map_err(|e| format!("read BOOTCTRL copy 0: {}", errno::describe(e)))?;
+    vfs::bootctrl_read_sector(copy_lba(info, 1), &mut last)
+        .map_err(|e| format!("read BOOTCTRL copy 1: {}", errno::describe(e)))?;
+    match abi::stage_control::classify([&first, &last]) {
+        Copies::Current { record, copy } => Ok(Some((record, copy))),
+        Copies::Uninitialized | Copies::TornFirstCommit { .. } => Ok(None),
+        Copies::Ambiguous => Err(String::from("BOOTCTRL copies disagree")),
+    }
+}
+
+/// Persist a transition into the non-authoritative copy, flush, and
+/// confirm it reads back as authoritative before reporting success.
+fn gpt_persist(info: &BootSlotInfo, authoritative_copy: usize, record: &Record) -> Result<(), String> {
+    if vfs::live_ram() {
+        return Err(String::from("live/ram: boot control is read-only"));
+    }
+    let raw = record
+        .encode()
+        .ok_or_else(|| String::from("boot control record is inconsistent"))?;
+    let copy = 1 - authoritative_copy;
+    vfs::bootctrl_write_sector(copy_lba(info, copy), &raw)
+        .map_err(|e| format!("write BOOTCTRL copy {copy}: {}", errno::describe(e)))?;
+    vfs::bootctrl_flush().map_err(|e| format!("flush BOOTCTRL: {}", errno::describe(e)))?;
+    match gpt_load(info)? {
+        Some((chosen, chosen_copy)) if chosen == *record && chosen_copy == copy => Ok(()),
+        _ => Err(String::from("BOOTCTRL commit could not be confirmed on reread")),
+    }
+}
+
+/// First record on an uninitialized BOOTCTRL: the booted slot is the
+/// initial known-good. Written to copy 1 so copy 0 stays the fallback
+/// slot for the next generation (torn first commit is retried by the
+/// loader/kernel paths, never guessed).
+fn gpt_initialize(info: &BootSlotInfo) -> Result<Record, String> {
+    let record = Record::initial(booted_slot(info), 1);
+    gpt_persist(info, 0, &record)?;
+    Ok(record)
+}
+
+fn gpt_on_boot(info: &BootSlotInfo) {
+    let loaded = match gpt_load(info) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            crate::log_warn!("boot-control: {e}; no slot decision taken");
+            return;
+        }
+    };
+    let record = match loaded {
+        Some((record, _)) => record,
+        None => {
+            if vfs::live_ram() {
+                crate::log_warn!(
+                    "boot-control: live/ram, BOOTCTRL uninitialized and not written"
+                );
+                return;
+            }
+            match gpt_initialize(info) {
+                Ok(record) => {
+                    crate::log_info!(
+                        "boot-control: BOOTCTRL initialized, known-good slot {}",
+                        record.active.label()
+                    );
+                    record
+                }
+                Err(e) => {
+                    crate::log_warn!("boot-control: initialize BOOTCTRL failed: {e}");
+                    return;
+                }
+            }
+        }
+    };
+    let booted = booted_slot(info);
+    match info.decision {
+        boot_decision::TRIAL => {
+            if record.trial != Some(booted) {
+                crate::log_warn!(
+                    "boot-control: loader trial slot {} but BOOTCTRL trial is {}; not confirming anything",
+                    booted.label(),
+                    record.trial.map_or("none", |s| s.label())
+                );
+            }
+            crate::log_info!(
+                "boot-control: trial boot slot {} tries-left={} confirmed={}",
+                booted.label(),
+                record.tries_left,
+                record.active.label()
+            );
+        }
+        boot_decision::ROLLED_BACK => {
+            crate::log_warn!(
+                "boot-control: rolled back {} -> {} reason={}",
+                booted.other().label(),
+                booted.label(),
+                record.reason.label()
+            );
+            crate::log_ok!("recovery: known good restored");
+        }
+        boot_decision::FALLBACK => {
+            crate::log_warn!(
+                "boot-control: candidate {} not started; confirmed slot {} booted, trial still armed tries-left={}",
+                booted.other().label(),
+                booted.label(),
+                record.tries_left
+            );
+        }
+        _ => {
+            crate::log_info!(
+                "boot-control: known-good slot {} reason={}",
+                booted.label(),
+                record.reason.label()
+            );
+        }
+    }
+}
+
+fn gpt_status_line(info: &BootSlotInfo) -> String {
+    match gpt_load(info) {
+        Ok(None) => String::from("boot-status: uninitialized (no boot control state)"),
+        Ok(Some((record, _))) => format!(
+            "boot-status: confirmed={} pending={} tries-left={} previous={} reason={} generation={} selected={} booted={} source=bootctrl",
+            record.active.label(),
+            record.trial.map_or("none", |s| s.label()),
+            record.tries_left,
+            record.previous.map_or("none", |s| s.label()),
+            record.reason.label(),
+            record.generation,
+            record.selected().label(),
+            booted_slot(info).label()
+        ),
+        Err(e) => format!("boot-status: error: {e}"),
+    }
+}
+
+fn gpt_stage(info: &BootSlotInfo, candidate: Slot, tries: u8) -> Result<String, String> {
+    let (record, copy) = gpt_load(info)?.ok_or("no boot control state")?;
+    let candidate = slot_id(candidate);
+    if candidate == record.active {
+        return Err(error_label(Error::SameSlot));
+    }
+    if record.trial.is_some() {
+        return Err(error_label(Error::AlreadyPending));
+    }
+    if tries == 0 || tries > abi::boot_control::MAX_TRIES {
+        return Err(error_label(Error::BadTries));
+    }
+    let sequence = record.active_sequence.checked_add(1).ok_or_else(|| error_label(Error::GenerationOverflow))?;
+    let next = record
+        .arm_trial(
+            candidate,
+            sequence,
+            tries,
+            [ComponentInfo::default(); MAX_COMPONENTS],
+            0,
+        )
+        .ok_or_else(|| String::from("cannot arm trial slot"))?;
+    gpt_persist(info, copy, &next)?;
+    Ok(format!(
+        "boot-stage: pending={} tries={} confirmed={} (trial on next boot)",
+        candidate.label(),
+        tries,
+        record.active.label()
+    ))
+}
+
+fn gpt_confirm(info: &BootSlotInfo) -> Result<String, String> {
+    let (record, copy) = gpt_load(info)?.ok_or("no boot control state")?;
+    let candidate = record.trial.ok_or_else(|| error_label(Error::NoPending))?;
+    let booted = booted_slot(info);
+    if booted != candidate {
+        return Err(format!(
+            "booted slot {} is not the trial candidate {}; refusing to confirm",
+            booted.label(),
+            candidate.label()
+        ));
+    }
+    let health = health_checks();
+    let checks = format!(
+        "volumes={} input={} shell={} application={}",
+        if health.volumes { "ok" } else { "FAIL" },
+        if health.input { "ok" } else { "FAIL" },
+        if health.shell { "ok" } else { "FAIL" },
+        if health.application { "ok" } else { "FAIL" },
+    );
+    if let Some(missing) = health.missing() {
+        return Err(format!("{checks}; {}", error_label(Error::HealthIncomplete(missing))));
+    }
+    let next = record
+        .confirm()
+        .ok_or_else(|| error_label(Error::GenerationOverflow))?;
+    gpt_persist(info, copy, &next)?;
+    Ok(format!(
+        "boot-confirm: checks {checks}\nboot-confirm: slot {} confirmed known-good previous={}",
+        candidate.label(),
+        next.previous.map_or("none", |s| s.label())
+    ))
+}
+
+fn gpt_rollback(info: &BootSlotInfo) -> Result<String, String> {
+    let (record, copy) = gpt_load(info)?.ok_or("no boot control state")?;
+    let next = record
+        .manual_rollback()
+        .ok_or_else(|| error_label(Error::NothingToRollBack))?;
+    gpt_persist(info, copy, &next)?;
+    Ok(format!(
+        "boot-rollback: known-good slot {} restored reason={}\nrecovery: known good restored",
+        next.active.label(),
+        next.reason.label()
+    ))
 }
 
 /// Read both copies from the root volume. `Ok(None)` = never initialized
@@ -109,11 +346,17 @@ fn persist(state: State, newest: Option<usize>) -> Result<(), String> {
 }
 
 /// Boot-time decision, called once after the root volume is mounted.
-/// Consumes a trial try (persisted before the shell starts, so a crash
-/// during the trial counts) or performs the automatic rollback when
-/// tries are exhausted. Silent when never initialized, so ordinary
-/// boots are unchanged.
+/// GPT mode: the loader already consumed the try / rolled back before
+/// this kernel ran; this only reports that decision (and initializes
+/// an empty BOOTCTRL). Legacy mode: consumes a trial try (persisted
+/// before the shell starts, so a crash during the trial counts) or
+/// performs the automatic rollback when tries are exhausted. Silent
+/// when never initialized, so ordinary boots are unchanged.
 pub fn on_boot() {
+    if let Some(info) = crate::boot_slot_info() {
+        gpt_on_boot(&info);
+        return;
+    }
     let loaded = match load() {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -171,6 +414,9 @@ pub fn on_boot() {
 }
 
 pub fn status_line() -> String {
+    if let Some(info) = crate::boot_slot_info() {
+        return gpt_status_line(&info);
+    }
     match load() {
         Ok(None) => String::from("boot-status: uninitialized (no boot control state)"),
         Ok(Some((state, _))) => format!(
@@ -190,6 +436,9 @@ pub fn status_line() -> String {
 /// taken as the confirmed known-good (the running system); binding that
 /// assumption to the observed boot partition is WP16.3 writer work.
 pub fn stage(candidate: Slot, tries: u8) -> Result<String, String> {
+    if let Some(info) = crate::boot_slot_info() {
+        return gpt_stage(&info, candidate, tries);
+    }
     let (mut state, newest) = match load()? {
         Some((state, newest)) => (state, Some(newest)),
         None => (State::initial(candidate.other()), None),
@@ -233,6 +482,9 @@ fn health_checks() -> HealthChecks {
 }
 
 pub fn confirm() -> Result<String, String> {
+    if let Some(info) = crate::boot_slot_info() {
+        return gpt_confirm(&info);
+    }
     let (mut state, newest) = load()?.ok_or("no boot control state")?;
     if state.pending().is_none() {
         return Err(error_label(Error::NoPending));
@@ -257,6 +509,9 @@ pub fn confirm() -> Result<String, String> {
 }
 
 pub fn rollback() -> Result<String, String> {
+    if let Some(info) = crate::boot_slot_info() {
+        return gpt_rollback(&info);
+    }
     let (mut state, newest) = load()?.ok_or("no boot control state")?;
     let slot = state.manual_rollback().map_err(error_label)?;
     persist(state, Some(newest))?;

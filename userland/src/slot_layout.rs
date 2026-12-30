@@ -4,25 +4,17 @@
 use abi::gpt_geometry::{self as gpt, CheckError, EntryView, ReadSectors512, Scratch};
 pub use abi::gpt_geometry::{Region, SECTOR};
 
-const SYSTEM_A: [u8; 16] = [
-    0x30, 0x8e, 0xd4, 0xa2, 0x98, 0xca, 0x14, 0x41, 0x98, 0xf0, 0x13, 0x20, 0x60, 0x87, 0xc3, 0xef,
-];
-const SYSTEM_B: [u8; 16] = [
-    0x49, 0x72, 0xd1, 0xbf, 0x05, 0xc4, 0xac, 0x45, 0x91, 0x3f, 0x35, 0xab, 0x58, 0xdb, 0xf2, 0x10,
-];
-const USER_DATA: [u8; 16] = [
-    0x95, 0x74, 0x69, 0xc1, 0x5b, 0xcb, 0x7d, 0x4d, 0x98, 0x94, 0xdd, 0xb5, 0x51, 0x7c, 0x25, 0x04,
-];
-// QAH-BOOTCTRL type GUID eab8b62f-534b-5bc7-a49f-94811b83375e
-// (uuid5 of "qah-os/bootctrl"); holds the two boot-control record copies.
-const BOOTCTRL: [u8; 16] = [
-    0x2f, 0xb6, 0xb8, 0xea, 0x4b, 0x53, 0xc7, 0x5b, 0xa4, 0x9f, 0x94, 0x81, 0x1b, 0x83, 0x37, 0x5e,
-];
+// Role GUIDs/names are the shared ABI profile (abi::stage_control), the
+// same constants the UEFI loader matches GPT entries against.
+use abi::stage_control::{
+    BOOTCTRL_NAME, BOOTCTRL_TYPE_GUID, DATA_NAME, DATA_TYPE_GUID, SYSTEM_A_NAME,
+    SYSTEM_A_TYPE_GUID, SYSTEM_B_NAME, SYSTEM_B_TYPE_GUID,
+};
 const ROLES: [([u8; 16], &[u8]); 4] = [
-    (SYSTEM_A, b"QAH-SYSTEM-A"),
-    (SYSTEM_B, b"QAH-SYSTEM-B"),
-    (USER_DATA, b"QAH-DATA"),
-    (BOOTCTRL, b"QAH-BOOTCTRL"),
+    (SYSTEM_A_TYPE_GUID, SYSTEM_A_NAME),
+    (SYSTEM_B_TYPE_GUID, SYSTEM_B_NAME),
+    (DATA_TYPE_GUID, DATA_NAME),
+    (BOOTCTRL_TYPE_GUID, BOOTCTRL_NAME),
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

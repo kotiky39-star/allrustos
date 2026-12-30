@@ -88,7 +88,7 @@ impl Reason {
             Reason::HealthFailed => "health-failed",
         }
     }
-    fn from_wire(v: u8) -> Option<Reason> {
+    pub(crate) fn from_wire(v: u8) -> Option<Reason> {
         match v {
             0 => Some(Reason::None),
             1 => Some(Reason::TrialExhausted),

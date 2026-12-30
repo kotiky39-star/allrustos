@@ -1,6 +1,9 @@
 """Хост-тесты журналов demo, приглашения shell и локальной сети; без гостя."""
+import os
+import socket
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 from boot_health_smoke import READY as HEALTH_READY, ROOT as HEALTH_ROOT, TIMEOUT as HEALTH_TIMEOUT, _finished
 from shell_prompt import ROOT_PROMPT_EXPECT, root_prompt_after, starts_root_prompt
@@ -333,6 +336,68 @@ class LocalNetTest(unittest.TestCase):
             udp(guest_ip, bytes([10, 0, 2, 100]), 49152, 53,
                 dns_query(query_id=0x9999)))), [])
         self.assertEqual(len(net.errors), 1)
+
+    def test_udp_fallback_transport(self):
+        # Аудит P1: AF_UNIX SOCK_DGRAM может быть запрещён окружением;
+        # принудительный UDP loopback обязан нести те же кадры Ethernet.
+        with mock.patch.dict(os.environ,
+                             {"QAH_LOCAL_NET_TRANSPORT": "udp"}):
+            net = LocalNet().start()
+        try:
+            self.assertEqual(net.transport, "udp")
+            self.assertIn("local.type=inet,local.host=127.0.0.1", net.netdev)
+            self.assertIn(f"remote.port={net.responder_addr[1]}", net.netdev)
+            qemu = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            qemu.bind(net.qemu_addr)
+            qemu.settimeout(2)
+            qemu.connect(net.responder_addr)
+            mac = bytes.fromhex("525400123456")
+            arp = ((1).to_bytes(2, "big") + (0x0800).to_bytes(2, "big")
+                   + bytes([6, 4]) + (1).to_bytes(2, "big") + mac
+                   + bytes([10, 0, 2, 15]) + bytes(6)
+                   + bytes([10, 0, 2, 2]))
+            frame = (b"\xff" * 6 + mac + (0x0806).to_bytes(2, "big")
+                     + arp).ljust(60, b"\x00")
+            qemu.send(frame)
+            self.assertEqual(len(qemu.recv(65536)), 60)  # ARP reply шлюза
+            qemu.close()
+            self.assertEqual(net.errors, [])
+        finally:
+            net.stop()
+        with mock.patch.dict(os.environ,
+                             {"QAH_LOCAL_NET_TRANSPORT": "bogus"}):
+            with self.assertRaises(ValueError):
+                LocalNet().start()
+
+    def test_tcp_fallback_transport(self):
+        # Если запрещены и AF_UNIX, и inet sendto (QEMU dgram inet),
+        # эквивалент — TCP stream с префиксом длины кадра.
+        with mock.patch.dict(os.environ,
+                             {"QAH_LOCAL_NET_TRANSPORT": "tcp"}):
+            net = LocalNet().start()
+        try:
+            self.assertEqual(net.transport, "tcp")
+            self.assertEqual(
+                net.netdev,
+                f"socket,id=net0,connect=127.0.0.1:{net.responder_addr[1]}")
+            qemu = socket.create_connection(net.responder_addr, timeout=2)
+            qemu.settimeout(2)
+            mac = bytes.fromhex("525400123456")
+            arp = ((1).to_bytes(2, "big") + (0x0800).to_bytes(2, "big")
+                   + bytes([6, 4]) + (1).to_bytes(2, "big") + mac
+                   + bytes([10, 0, 2, 15]) + bytes(6)
+                   + bytes([10, 0, 2, 2]))
+            frame = (b"\xff" * 6 + mac + (0x0806).to_bytes(2, "big")
+                     + arp).ljust(60, b"\x00")
+            qemu.sendall(len(frame).to_bytes(4, "big") + frame)
+            header = qemu.recv(4)
+            length = int.from_bytes(header, "big")
+            self.assertEqual(length, 60)
+            self.assertEqual(len(qemu.recv(length)), 60)
+            qemu.close()
+            self.assertEqual(net.errors, [])
+        finally:
+            net.stop()
 
     def test_tcp_peer_loss_reorder_timewait(self):
         # TCP-пир строки 14 кадрами: SYN с опциями, потеря первого

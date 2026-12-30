@@ -290,18 +290,12 @@ fn put32(buf: &mut [u8], at: usize, value: u32) {
 fn format_fat32<D: BlockDevice>(dev: &mut D, total_sectors: u32) -> Result<(), ImageError> {
     const RESERVED: u32 = 32;
     const NUM_FATS: u32 = 2;
-    let mut fat_size = 1u32;
-    loop {
-        let meta = RESERVED + NUM_FATS * fat_size;
-        if total_sectors <= meta {
-            return Err(err("image too small for FAT32".into()));
-        }
-        let clusters = total_sectors - meta;
-        let needed = ((clusters + 2) * 4).div_ceil(SECTOR_SIZE as u32);
-        if needed == fat_size {
-            break;
-        }
-        fat_size = needed;
+    // Замкнутая форма, не итерация до неподвижной точки: при 64/129/194
+    // МиБ неподвижной точки нет и итерация ходила по 2-циклу вечно
+    // (аудит 2026-12-29, см. fat::fat_size_sectors).
+    let fat_size = fat::fat_size_sectors(total_sectors, RESERVED, NUM_FATS, 4);
+    if total_sectors <= RESERVED + NUM_FATS * fat_size {
+        return Err(err("image too small for FAT32".into()));
     }
     let clusters = total_sectors - (RESERVED + NUM_FATS * fat_size);
     if clusters < 65525 {

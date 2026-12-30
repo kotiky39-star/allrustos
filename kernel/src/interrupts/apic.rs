@@ -524,6 +524,7 @@ pub fn start_timer_ap() -> bool {
 /// `start_timer_ap` (полный период с момента пробуждения; счётчик
 /// кванта в планировщике не сбрасывается). Только AP и только
 /// не-exact сборка: в wp87-exact таймером владеет precise.
+#[cfg(not(feature = "wp87-exact"))]
 pub fn stop_timer_ap() {
     if let Some(apic) = lapic() {
         apic.write32(REG_LVT_TIMER, LVT_MASKED);

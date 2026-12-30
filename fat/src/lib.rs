@@ -634,6 +634,38 @@ fn split_parent(path: &str) -> Result<(String, String)> {
     Ok((parent_path, String::from(*last)))
 }
 
+/// Минимальный размер одной FAT в секторах для тома из `total_sectors`
+/// секторов при кластере в один сектор: `fixed_sectors` — резерв и корень
+/// (всё до копий FAT и области данных, кроме самих копий), `num_fats` —
+/// число копий, `entry_bytes` — 2 для FAT16, 4 для FAT32.
+///
+/// Размер FAT зависит от числа кластеров, а оно — от размера FAT.
+/// Итерация «fat_size = needed(fat_size)» до неподвижной точки не всегда
+/// сходится: needed убывает по fat_size, и при некоторых размерах тома
+/// неподвижной точки нет — итерация ходит по 2-циклу соседних значений
+/// (аудит 2026-12-29: FAT32 64/129/194 МиБ зависали навсегда). Здесь
+/// замкнутая форма неравенства «FAT вмещает все кластеры»:
+/// `fat_size * 512 >= (clusters + 2) * entry_bytes` при
+/// `clusters = total - fixed - num_fats * fat_size` даёт
+/// `fat_size >= entry_bytes * (total - fixed + 2) / (512 + num_fats * entry_bytes)`.
+/// Результат минимален и совпадает с неподвижной точкой везде, где она
+/// существует, поэтому геометрия ранее работавших размеров не меняется.
+pub fn fat_size_sectors(
+    total_sectors: u32,
+    fixed_sectors: u32,
+    num_fats: u32,
+    entry_bytes: u32,
+) -> u32 {
+    let total = u64::from(total_sectors);
+    let fixed = u64::from(fixed_sectors);
+    let entry = u64::from(entry_bytes);
+    // total <= fixed: кластеров нет; вызывающий отвергнет том по числу
+    // кластеров, здесь достаточно не уйти в подтекание.
+    let span = total.saturating_sub(fixed) + 2;
+    let denom = SECTOR_SIZE as u64 + u64::from(num_fats) * entry;
+    ((entry * span).div_ceil(denom)).max(1) as u32
+}
+
 /// Форматирует пустой том FAT16 «суперфлоппи» (без MBR) на устройстве:
 /// сектор 512 Б, кластер 1 сектор, 2 копии FAT, корень на 512 записей.
 /// Используется RAM-томами таблицы монтирования и одноразовыми копиями
@@ -645,20 +677,11 @@ pub fn format_fat16<D: BlockDevice>(dev: &mut D, total_sectors: u32, label: &[u8
     const NUM_FATS: u32 = 2;
     const ROOT_ENTRIES: u32 = 512;
     let root_sectors = ROOT_ENTRIES * DIR_ENTRY_SIZE as u32 / SECTOR_SIZE as u32;
-    // Размер FAT зависит от числа кластеров, а оно — от размера FAT:
-    // несколько итераций до неподвижной точки.
-    let mut fat_size = 1u32;
-    loop {
-        let meta = RESERVED + NUM_FATS * fat_size + root_sectors;
-        if total_sectors <= meta {
-            return Err(FatError::Unsupported);
-        }
-        let clusters = total_sectors - meta;
-        let needed = ((clusters + 2) * 2).div_ceil(SECTOR_SIZE as u32);
-        if needed == fat_size {
-            break;
-        }
-        fat_size = needed;
+    // Замкнутая форма, не итерация: у неподвижной точки бывают 2-циклы
+    // (см. fat_size_sectors).
+    let fat_size = fat_size_sectors(total_sectors, RESERVED + root_sectors, NUM_FATS, 2);
+    if total_sectors <= RESERVED + NUM_FATS * fat_size + root_sectors {
+        return Err(FatError::Unsupported);
     }
     let clusters = total_sectors - (RESERVED + NUM_FATS * fat_size + root_sectors);
     if !(4085..65525).contains(&clusters) || total_sectors >= 65536 {

@@ -61,6 +61,14 @@ pub struct PerCpu {
     /// взятым SCHED (create_new_file): #PF копии сразу уходит в fixup,
     /// fault-in запрещён (обработчики берут SCHED — был бы дедлок).
     pub copy_no_faultin: AtomicBool,
+    /// Аудит 2026-12-29: этот CPU прямо сейчас внутри copy_from/to_user
+    /// с разрешённым fault-in. Быстрый путь #PF-обработчика: раньше он
+    /// читал per-task флаг через SCHED.try_lock и при занятом SCHED
+    /// повторял инструкцию — соседний поток с back-to-back syscall
+    /// (munmap/mmap в copytest) почти не отпускал SCHED, копия голодала
+    /// миллионами повторных #PF. Per-task флаг остаётся запасным путём
+    /// на случай миграции задачи посреди копии.
+    pub copy_faultin_active: AtomicBool,
 }
 
 const IRQ_SLOTS: usize = (crate::interrupts::VECTOR_LAST - crate::interrupts::IRQ_BASE + 1) as usize;
@@ -86,6 +94,7 @@ impl PerCpu {
             irqs: AtomicU64::new(0),
             last_irq: AtomicU32::new(0),
             copy_no_faultin: AtomicBool::new(false),
+            copy_faultin_active: AtomicBool::new(false),
             }
             }
             }

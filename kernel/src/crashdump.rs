@@ -387,7 +387,7 @@ static STREAM_BUF: StaticCell<[u8; 65536]> = StaticCell::new([0; 65536]);
 /// инкрементная FNV потока. Заголовок (сектора 0..2) пишется отдельно,
 /// последним; поток начинается со смещения HEADER_SIZE.
 struct StreamWriter<'a> {
-    disk: &'a mut vfs::Disk,
+    disk: &'a mut vfs::PartitionDisk,
     /// Следующий сектор файла для записи.
     sector: usize,
     /// Байт в батч-буфере (кратно сектору, кроме хвоста перед finish).
@@ -833,7 +833,7 @@ fn save(
             _ => head_ok = false,
         }
     }
-    let flushed = match disk {
+    let flushed = match disk.inner() {
         vfs::Disk::Ahci(_) => crate::ahci::flush_cache(),
         // WP6.3: virtio-blk сбрасывает кэш через FLUSH (если возможность согласована).
         vfs::Disk::Virtio(_) => crate::virtio::flush(),

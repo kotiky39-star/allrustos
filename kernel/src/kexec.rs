@@ -399,6 +399,18 @@ fn stage_inner(
     // SAFETY: страница BootInfo выделена guard-ом, отображена в HHDM,
     // размер BootInfo меньше страницы.
     unsafe { core::ptr::write(phys_to_virt(bootinfo) as *mut BootInfo, new_boot) };
+    // A/B: решение о слоте и геометрия разделов переживают kexec, иначе
+    // новое ядро на GPT-диске потеряло бы корень выбранного слота.
+    // Расширение пишется всегда (нулевая магия без GPT), как в stub.
+    let slot_info = crate::boot_slot_info().unwrap_or_default();
+    // SAFETY: та же страница BootInfo; расширение внутри неё по смещению ABI.
+    unsafe {
+        core::ptr::write(
+            phys_to_virt(bootinfo + abi::boot::BOOT_SLOT_INFO_OFFSET as u64)
+                as *mut abi::boot::BootSlotInfo,
+            slot_info,
+        );
+    }
 
     // Трамплин: только построить, не исполнять (9.7.4). Остаток
     // страницы — int3, чтобы случайный прыжок не ушёл в нули.

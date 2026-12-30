@@ -145,14 +145,21 @@ fn check(path: &'static str) -> i32 {
     match stage::inspect_boot_control(&mut image) {
         Ok((_, Copies::Current { record, .. })) => {
             let trial = record.trial.map_or("none", |slot| slot.label());
+            // selected= is the loader's next-boot choice from this same
+            // record; tries/previous/reason follow so --check can be
+            // compared field-by-field with boot-status after a confirm
+            // or rollback rewrote the record.
             println!(
-                "stage-ab: boot-control generation={} active={} active-sequence={} trial={} trial-sequence={} selected={}",
+                "stage-ab: boot-control generation={} active={} active-sequence={} trial={} trial-sequence={} selected={} tries-left={} previous={} reason={}",
                 record.generation,
                 record.active.label(),
                 record.active_sequence,
                 trial,
                 record.trial_sequence,
-                record.selected().label()
+                record.selected().label(),
+                record.tries_left,
+                record.previous.map_or("none", |slot| slot.label()),
+                record.reason.label()
             );
             0
         }

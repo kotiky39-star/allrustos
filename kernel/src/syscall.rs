@@ -132,12 +132,21 @@ fn copy_user_raw(dst: *mut u8, src: *const u8, len: usize) -> Result<(), i64> {
         t.copy_faultin = true;
         prev
     });
+    // Быстрый per-CPU маркер для #PF-обработчика (см. percpu): без него
+    // обработчик читал per-task флаг через SCHED.try_lock и голодал под
+    // соседним потоком, держащим SCHED back-to-back syscall-ами.
+    if percpu::ready() {
+        percpu::current().copy_faultin_active.store(true, Ordering::Relaxed);
+    }
     let remaining = cpu::with_user_access(|| {
         // SAFETY: одна сторона — проверенный диапазон пользователя, другая —
         // буфер ядра, не перекрываются; доступ открыт окном STAC/CLAC
         // (WP10.1); #PF перехватывается fixup_copy_user/fault-in.
         unsafe { cpu::copy_user_bytes(dst, src, len) }
     });
+    if percpu::ready() {
+        percpu::current().copy_faultin_active.store(false, Ordering::Relaxed);
+    }
     scheduler::with_current(|t| t.copy_faultin = prev);
     if remaining == 0 {
         Ok(())

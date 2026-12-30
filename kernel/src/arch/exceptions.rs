@@ -104,14 +104,26 @@ pub fn handle(frame: &mut TrapFrame) {
             && crate::arch::percpu::current()
                 .copy_no_faultin
                 .load(core::sync::atomic::Ordering::Relaxed);
-        // SCHED занят другим CPU — повторяем инструкцию: #PF случится
-        // снова, когда замок освободится. Под взятым SCHED на этом CPU
-        // (no_faultin) повтор был бы вечным, там сразу fixup.
-        if !no_faultin && crate::scheduler::current_copy_faultin().is_none() {
+        // Быстрый путь: per-CPU маркер copy_user_raw, SCHED не нужен.
+        // Раньше флаг читался только через SCHED.try_lock, и при занятом
+        // SCHED инструкция повторялась: соседний поток с back-to-back
+        // munmap/mmap (copytest race) почти не отпускал SCHED, копия
+        // голодала миллионами повторных #PF (аудит 2026-12-29). С
+        // маркером обработчик сразу идёт в fault-in и встаёт в MCS-очередь
+        // SCHED наравне с соседом — прогресс гарантирован.
+        let active = crate::arch::percpu::ready()
+            && crate::arch::percpu::current()
+                .copy_faultin_active
+                .load(core::sync::atomic::Ordering::Relaxed);
+        // Запасной путь (задача мигрировала посреди копии, маркер остался
+        // на прежнем CPU): per-task флаг через try_lock; SCHED занят
+        // другим CPU — повторяем инструкцию. Под взятым SCHED на этом
+        // CPU (no_faultin) повтор был бы вечным, там сразу fixup.
+        if !no_faultin && !active && crate::scheduler::current_copy_faultin().is_none() {
             return;
         }
         let faultin = !no_faultin
-            && crate::scheduler::current_copy_faultin() == Some(true);
+            && (active || crate::scheduler::current_copy_faultin() == Some(true));
         if faultin && cr2 < abi::sys::USER_END_ADDR {
             // Обработчики требуют бит U в коде ошибки; доступ ядра от
             // имени пользователя семантически тот же.

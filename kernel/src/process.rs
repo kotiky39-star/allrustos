@@ -1275,9 +1275,15 @@ pub fn interrupt_foreground() -> bool {
     if fg == 0 || fg == shell_pid() || pgid == 0 {
         return false;
     }
-    if signal_group_kernel(pgid, abi::sys::signals::SIGINT) {
+    // Эхо печатается до сигнала, как в line discipline: иначе shell на
+    // другом CPU успевает напечатать результат остановки/выхода раньше
+    // ^C/^Z из IRQ, и порядок в журнале обратный (флак ctrl-z 2026-12-30:
+    // "[%2] sigtest stopped" раньше "^Z").
+    if scheduler::group_members(pgid).iter()
+        .any(|&pid| scheduler::task_kind(pid) == Some(scheduler::TaskKind::User))
+    {
         crate::console::write_bytes(b"^C\n");
-        true
+        signal_group_kernel(pgid, abi::sys::signals::SIGINT)
     } else {
         false
     }
@@ -1301,9 +1307,14 @@ pub fn suspend_foreground() -> bool {
         return false;
     }
     let pgid = scheduler::foreground_pgid();
-    if pgid != 0 && signal_group_kernel(pgid, abi::sys::signals::SIGTSTP) {
+    // ^Z — до SIGTSTP (см. interrupt_foreground): shell просыпается от
+    // SIGCHLD на другом CPU и печатает "[%n] ... stopped" раньше, чем
+    // IRQ-обработчик допечатает ^Z после сигнала.
+    if pgid != 0 && scheduler::group_members(pgid).iter()
+        .any(|&pid| scheduler::task_kind(pid) == Some(scheduler::TaskKind::User))
+    {
         crate::console::write_bytes(b"^Z\n");
-        true
+        signal_group_kernel(pgid, abi::sys::signals::SIGTSTP)
     } else {
         false
     }
@@ -1316,7 +1327,7 @@ pub(crate) fn spawn_pm_sleep(slot:u32)->Result<Pid,i64>{
     let image=prepare_image(path,&args)?;
     let (uid, gid) = scheduler::with_current(|t| (t.uid, t.gid));
     scheduler::spawn_pinned_measurement(UserTaskSpec{
-        name:program_name(path),parent:scheduler::current_pid(),uid,gid,space:image.space,frame:image.frame,
+        name:program_name(path),parent:scheduler::current_pid(),uid,gid,pgid:None,space:image.space,frame:image.frame,
         files:FileTable::new_std(),cwd:String::from("/"),
         env: scheduler::with_current(|t| t.env.clone()), fs_base:image.fs_base,
         tls_state:image.tls_state,tls_block:image.tls_block,clone_stack:None,mem_limit:scheduler::DEFAULT_MEM_LIMIT_PAGES,affinity:scheduler::online_mask(),

@@ -135,6 +135,43 @@ fn fat32_image_builds_verifies_and_is_reproducible() {
     assert_eq!(dev.as_bytes(), dev2.as_bytes());
 }
 
+/// Аудит 2026-12-29 (P0): расчёт размера FAT32 итерацией до неподвижной
+/// точки вечно ходил по 2-циклу при 64/129/194 МиБ (неподвижной точки
+/// нет), 65 МиБ сходился. Сборка всех четырёх размеров обязана
+/// завершаться, размер FAT в BPB — минимальный вмещающий все кластеры,
+/// а формула — сходиться на всём диапазоне FAT32.
+#[test]
+fn fat32_audit_sizes_build_without_fat_size_cycle() {
+    for (mib, want_fat_size) in [(64, 1009), (65, 1024), (129, 2033), (194, 3057)] {
+        let (entries, mut source) = tree();
+        let mut dev = garbage_device(mib);
+        let report = imgtool::build_image(&mut dev, mib, &entries, &mut source)
+            .unwrap_or_else(|e| panic!("{mib} MiB build: {}", e.message));
+        assert_eq!(report.fat_type, FatType::Fat32);
+        let fat_size = u32::from_le_bytes(dev.as_bytes()[36..40].try_into().unwrap());
+        assert_eq!(fat_size, want_fat_size, "{mib} MiB BPB fat_size");
+        let mut fs = FatFs::mount(imgtool::RamDevice::from_bytes(dev.as_bytes().to_vec()))
+            .expect("mount");
+        assert_eq!(fs.fsck_report().expect("fsck"), fat::FsckReport::default());
+    }
+    // Весь диапазон FAT32: формула минимальна и вмещает все кластеры.
+    for mib in imgtool::MIN_FAT32_MIB..=imgtool::MAX_IMAGE_MIB {
+        let total = mib * 2048;
+        let fat_size = fat::fat_size_sectors(total, 32, 2, 4);
+        let clusters = total - 32 - 2 * fat_size;
+        assert!(clusters >= 65525, "{mib} MiB: {clusters} clusters");
+        assert!(
+            u64::from(fat_size) * 512 >= (u64::from(clusters) + 2) * 4,
+            "{mib} MiB: FAT {fat_size} too small for {clusters} clusters"
+        );
+        let clusters_prev = total - 32 - 2 * (fat_size - 1);
+        assert!(
+            u64::from(fat_size - 1) * 512 < (u64::from(clusters_prev) + 2) * 4,
+            "{mib} MiB: FAT {fat_size} not minimal"
+        );
+    }
+}
+
 #[test]
 fn geometry_gap_and_limits_are_rejected() {
     for mib in [0, 3, 32, 33, 257] {

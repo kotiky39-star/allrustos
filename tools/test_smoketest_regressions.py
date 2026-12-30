@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from smoketest import DUMP_TAIL_PROMPT, cpuinfo_counters, idle_timer_quiet
+from smoketest import DUMP_TAIL_PROMPT, cpuinfo_counters, idle_timer_quiet, mark_offset
 from wp124_visual import read_ppm
 
 
@@ -87,6 +87,28 @@ class IdleApTimerQuiet(unittest.TestCase):
     def test_missing_snapshot_fails(self):
         self.assertIsNone(cpuinfo_counters("no counters here\n"))
         self.assertFalse(idle_timer_quiet(None, (5150, {0: 0, 1: 44})))
+
+
+class MarkOffset(unittest.TestCase):
+    """mark() посреди ANSI-последовательности не съедает следующий вывод."""
+
+    def test_partial_escape_tail_excluded(self):
+        raw = b"JOBCHILD: START\r\n\x1b[1;3"
+        offset = mark_offset(raw)
+        later = raw + b"2mqah\x1b[0m:/$ ^Z\r\n[%2] sigtest stopped (signal 20)\r\n"
+        import re as _re
+        from smoketest import ANSI
+        text = ANSI.sub(b"", later).decode("utf-8", "replace")
+        self.assertIn("^Z", text[offset:])
+        self.assertIsNotNone(_re.search(
+            r"\^Z[\s\S]*\[%\d+\] sigtest stopped \(signal 20\)", text[offset:]))
+
+    def test_complete_escape_and_plain_text_unchanged(self):
+        self.assertEqual(mark_offset(b"abc\r\n"), 4)
+        self.assertEqual(mark_offset(b"\x1b[1;32mqah\x1b[0m:/$ "), len("qah:/$ "))
+
+    def test_lone_escape_byte_excluded(self):
+        self.assertEqual(mark_offset(b"abc\x1b"), 3)
 
 
 if __name__ == "__main__":

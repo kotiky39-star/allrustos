@@ -24,11 +24,11 @@ impl Role {
         match self {
             Self::Init => (
                 25776,
-                "d2818ca4d353ec90a2252a02fee5bf7e3317fc943c079d89665b7f014de7b461",
+                "521b1b8d774e7ac3cac6cfb39edf44cf3f207c50090488389314e98aa4272422",
             ),
             Self::Statusd => (
                 33824,
-                "9bf0613934b7cfdd4edf03c566600328360352a5f16d72820b48ca53d9f80c6b",
+                "14932ed16e54b0f117720e8c15faaef743c39f61ee823c0f5961b9be31459a24",
             ),
         }
     }

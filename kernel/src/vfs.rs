@@ -1,8 +1,11 @@
 //! Виртуальная файловая система COS.
 //!
-//! * Корневой том — FAT16/FAT32 поверх первого найденного диска; поверх
-//!   него таблица монтирования дополнительных томов ([`mounts`], строка 13
-//!   реестра 15.5): пути разрешаются по самому длинному префиксу точки.
+//! * Корневой том — FAT16/FAT32 поверх первого найденного диска; при
+//!   A/B-загрузке с GPT (решение загрузчика в `BootSlotInfo`) корень
+//!   ограничен разделом выбранного слота `QAH-SYSTEM-A/B`, а `QAH-DATA`
+//!   монтируется в `/data`. Поверх корня таблица монтирования
+//!   дополнительных томов ([`mounts`], строка 13 реестра 15.5): пути
+//!   разрешаются по самому длинному префиксу точки.
 //! * Том защищён [`Mutex`]: дисковые операции не запрещают прерывания,
 //!   конкурирующие задачи уступают процессор.
 //! * [`FileTable`] — таблица дескрипторов задачи; клонируется при `fork`.
@@ -143,6 +146,69 @@ impl DurableBlockDevice for Disk {
     }
 }
 
+/// Диск, ограниченный одним GPT-разделом: все LBA относительны начала
+/// раздела, выход за его границу — `EIO`, а не чтение соседнего слота,
+/// DATA или BOOTCTRL. Без A/B-решения загрузчика корень — весь диск
+/// (`whole`), прежнее поведение одного FAT-тома.
+#[derive(Clone, Copy)]
+pub struct PartitionDisk {
+    disk: Disk,
+    first_lba: u64,
+    sectors: u64,
+}
+
+impl PartitionDisk {
+    pub fn whole(disk: Disk) -> Self {
+        Self { disk, first_lba: 0, sectors: u64::MAX }
+    }
+    pub fn partition(disk: Disk, first_lba: u64, last_lba: u64) -> Self {
+        Self {
+            disk,
+            first_lba,
+            sectors: last_lba.saturating_sub(first_lba).saturating_add(1),
+        }
+    }
+    /// Внутренний диск для диагностики транспорта (не для сырых LBA).
+    pub(crate) fn inner(self) -> Disk {
+        self.disk
+    }
+    fn translate(&self, lba: u64, count: u64) -> FatResult<u64> {
+        let end = lba.checked_add(count).ok_or(FatError::Io)?;
+        if end > self.sectors {
+            return Err(FatError::Io);
+        }
+        self.first_lba.checked_add(lba).ok_or(FatError::Io)
+    }
+}
+
+impl BlockDevice for PartitionDisk {
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; 512]) -> FatResult<()> {
+        let at = self.translate(lba, 1)?;
+        self.disk.read_sector(at, buf)
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; 512]) -> FatResult<()> {
+        let at = self.translate(lba, 1)?;
+        self.disk.write_sector(at, buf)
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> FatResult<()> {
+        let at = self.translate(lba, (buf.len() / 512) as u64)?;
+        self.disk.read_sectors(at, buf)
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> FatResult<()> {
+        let at = self.translate(lba, (buf.len() / 512) as u64)?;
+        self.disk.write_sectors(at, buf)
+    }
+    fn timestamp(&self) -> FatTimestamp {
+        self.disk.timestamp()
+    }
+}
+
+impl DurableBlockDevice for PartitionDisk {
+    fn flush_persistent(&mut self) -> FatResult<()> {
+        self.disk.flush_persistent()
+    }
+}
+
 #[cfg(feature = "volume-inventory")]
 impl Disk {
     fn reported_lbas(self) -> Option<u64> {
@@ -176,18 +242,23 @@ impl Disk {
 }
 
 /// Смонтированный том.
-pub type Volume = FatFs<Disk>;
+pub type Volume = FatFs<PartitionDisk>;
 
-static VOLUME: Mutex<RootVolume<Disk>> = Mutex::new("vfs", RootVolume::NotMounted);
+static VOLUME: Mutex<RootVolume<PartitionDisk>> = Mutex::new("vfs", RootVolume::NotMounted);
 
-impl Registry<Disk> for Mutex<RootVolume<Disk>> {
-    fn locked<R>(&self, f: impl FnOnce(&mut RootVolume<Disk>) -> R) -> R {
+impl Registry<PartitionDisk> for Mutex<RootVolume<PartitionDisk>> {
+    fn locked<R>(&self, f: impl FnOnce(&mut RootVolume<PartitionDisk>) -> R) -> R {
         let mut guard = self.lock();
         f(&mut guard)
     }
 }
-/// WP3.3: копия дескриптора диска для записи дампа при панике — без замка тома.
-static RAW_DISK: Once<Disk> = Once::new();
+/// WP3.3: копия дескриптора корневого раздела для записи дампа при
+/// панике — без замка тома. LBA файла дампа относительны разделу, как и
+/// этот дескриптор, поэтому на GPT-диске дамп не уезжает в чужой слот.
+static RAW_DISK: Once<PartitionDisk> = Once::new();
+/// Весь загрузочный диск: только для секторов BOOTCTRL (первый/последний
+/// сектор раздела из BootSlotInfo), доступ ограничен функциями ниже.
+static WHOLE_DISK: Once<Disk> = Once::new();
 // Published once after the ordinary root mount succeeds. Reading it never
 // acquires VOLUME, scans another device, or issues a read/write/flush command.
 #[cfg(feature = "volume-inventory")]
@@ -256,16 +327,24 @@ pub fn init() -> Result<(String, String), &'static str> {
         Disk::Nvme(_) => String::from("nvme0"),
         Disk::Ata(_) => String::from("ata0"),
     };
-    RAW_DISK.call_once(|| disk);
+    WHOLE_DISK.call_once(|| disk);
+    // A/B: корень — раздел слота, выбранного загрузчиком по BOOTCTRL;
+    // без решения загрузчика — весь диск, как раньше.
+    let slot = crate::boot_slot_info();
+    let root_dev = match slot {
+        Some(info) => PartitionDisk::partition(disk, info.root_first_lba, info.root_last_lba),
+        None => PartitionDisk::whole(disk),
+    };
+    RAW_DISK.call_once(|| root_dev);
     #[cfg(not(feature = "volume-inventory"))]
-    let mut fs = FatFs::mount(disk).map_err(|e| {
+    let mut fs = FatFs::mount(root_dev).map_err(|e| {
         #[cfg(feature = "wp163-gpt-metadata")]
         let e = gpt_metadata::preserve_mount_error(disk, e);
         e.as_str()
     })?;
     #[cfg(feature = "volume-inventory")]
     let (mut fs, inventory) =
-        FatFs::mount_with_inventory(disk, disk.reported_lbas()).map_err(|e| {
+        FatFs::mount_with_inventory(root_dev, disk.reported_lbas()).map_err(|e| {
             #[cfg(feature = "wp163-gpt-metadata")]
             let e = gpt_metadata::preserve_mount_error(disk, e);
             e.as_str()
@@ -290,16 +369,29 @@ pub fn init() -> Result<(String, String), &'static str> {
         fs.set_clean(false).map_err(|e| e.as_str())?;
     }
     let stats = fs.stats().map_err(|e| e.as_str())?;
+    let slot_suffix = match slot {
+        Some(info) => alloc::format!(
+            " slot {} root lba {}..{}",
+            if info.slot == 1 { "A" } else { "B" },
+            info.root_first_lba,
+            info.root_last_lba
+        ),
+        None => String::new(),
+    };
     let text = alloc::format!(
-        "{} volume '{}', {} B clusters, {} MiB free of {} MiB",
+        "{} volume '{}', {} B clusters, {} MiB free of {} MiB{}",
         if stats.fat_type == fat::FatType::Fat32 { "FAT32" } else { "FAT16" },
         fs.label(),
         stats.cluster_size,
         u64::from(stats.free_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
         u64::from(stats.total_clusters) * u64::from(stats.cluster_size) / (1024 * 1024),
+        slot_suffix,
     );
     let installed = VOLUME.lock().install(fs);
     installed.map_err(|_uninstalled| "root volume already set")?;
+    if let Some(info) = slot {
+        mount_data_volume(disk, &info);
+    }
     #[cfg(feature = "wp163-root-observation")]
     let root_endpoint = disk.root_endpoint();
     #[cfg(feature = "volume-inventory")]
@@ -314,8 +406,96 @@ pub fn init() -> Result<(String, String), &'static str> {
     Ok((label, text))
 }
 
+/// Монтирует `QAH-DATA` в `/data` при A/B-загрузке. Данные переживают
+/// переключение слотов именно потому, что раздел не принадлежит ни
+/// одному слоту. Ошибка не фатальна для корня, но называется честно:
+/// `/data` тогда остаётся каталогом корневого слота.
+fn mount_data_volume(disk: Disk, info: &abi::boot::BootSlotInfo) {
+    if info.data_first_lba == 0 {
+        crate::log_warn!("boot-slot: no QAH-DATA partition; /data is on the root slot");
+        return;
+    }
+    let _ = mkdir("/", "/data");
+    match stat("/", "/data") {
+        Ok(entry) if entry.is_dir() => {}
+        _ => {
+            crate::log_warn!("boot-slot: /data is not a directory on the root slot; QAH-DATA not mounted");
+            return;
+        }
+    }
+    let dev = mounts::MountDisk::Part(PartitionDisk::partition(
+        disk,
+        info.data_first_lba,
+        info.data_last_lba,
+    ));
+    let mut fs = match FatFs::mount(dev) {
+        Ok(fs) => fs,
+        Err(e) => {
+            crate::log_warn!("boot-slot: QAH-DATA mount failed: {}", e.as_str());
+            return;
+        }
+    };
+    if live_ram() {
+        if fs.is_dirty().unwrap_or(false) {
+            crate::log_warn!("live-ram: QAH-DATA dirty; NOT checking/repairing (read-only)");
+        }
+    } else {
+        if fs.is_dirty().unwrap_or(false) {
+            crate::log_warn!("QAH-DATA dirty: checking FAT");
+            match fs.fsck_report() {
+                Ok(report) => crate::log_ok!(
+                    "fsck /data: {} lost cluster(s) freed, {} cross-link(s) repaired, {} directory repair(s)",
+                    report.lost_freed, report.cross_links, report.dir_repairs
+                ),
+                Err(e) => crate::log_warn!("fsck /data failed: {}", e.as_str()),
+            }
+        }
+        let _ = fs.set_clean(false);
+    }
+    match mounts::mount_prepared("/data", "QAH-DATA", fs) {
+        Ok(line) => crate::log_ok!(
+            "{} lba {}..{}",
+            line,
+            info.data_first_lba,
+            info.data_last_lba
+        ),
+        Err(e) => crate::log_warn!("boot-slot: /data mount refused: errno {e}"),
+    }
+}
+
+/// Сектор BOOTCTRL по абсолютному LBA. Доступ ограничен первым и
+/// последним сектором раздела из BootSlotInfo: ядро не получает сырого
+/// доступа ко всему диску ради записи состояния загрузки.
+fn bootctrl_lba_ok(lba: u64) -> bool {
+    crate::boot_slot_info().is_some_and(|info| {
+        lba == info.bootctrl_first_lba || lba == info.bootctrl_last_lba
+    })
+}
+
+pub fn bootctrl_read_sector(lba: u64, buf: &mut [u8; 512]) -> Result<(), i64> {
+    if !bootctrl_lba_ok(lba) {
+        return Err(errno::EINVAL);
+    }
+    let mut disk = WHOLE_DISK.get().copied().ok_or(errno::ENODEV)?;
+    disk.read_sector(lba, buf).map_err(errno_of)
+}
+
+pub fn bootctrl_write_sector(lba: u64, buf: &[u8; 512]) -> Result<(), i64> {
+    if !bootctrl_lba_ok(lba) {
+        return Err(errno::EINVAL);
+    }
+    let mut disk = WHOLE_DISK.get().copied().ok_or(errno::ENODEV)?;
+    // Live/RAM барьер — внутри Disk::write_sector (EROFS).
+    disk.write_sector(lba, buf).map_err(errno_of)
+}
+
+pub fn bootctrl_flush() -> Result<(), i64> {
+    let mut disk = WHOLE_DISK.get().copied().ok_or(errno::ENODEV)?;
+    disk.flush_persistent().map_err(errno_of)
+}
+
 /// WP3.3: блочное устройство тома для сырой записи (путь паники; без замков).
-pub fn raw_disk() -> Option<Disk> {
+pub fn raw_disk() -> Option<PartitionDisk> {
     RAW_DISK.get().copied()
 }
 
@@ -350,7 +530,7 @@ pub fn disk_bench(total: usize) -> Result<(u64, u64), i64> {
 
 /// 15.5 row12: диагностика и счётчики активного накопителя для `storage`.
 pub fn storage_report() -> String {
-    let Some(disk) = raw_disk() else { return String::from("storage: no disk"); };
+    let Some(disk) = raw_disk().map(|d| d.inner()) else { return String::from("storage: no disk"); };
     match disk {
         Disk::Ahci(_) => { let st = ahci::stats(); format!(
             "storage: ahci0 port {} sectors {} cmds {} read-sectors {} write-sectors {} max-sectors-per-cmd {} flushes {} errors {} irq-waits {} irqs {}",
@@ -406,7 +586,7 @@ fn storage_counters(disk: Disk) -> (u64, u64, u64, u64) {
 /// концом диска. Файл удаляется, том снова sync-ится.
 pub fn storage_test() -> Result<String, i64> {
     if live_ram() { return Err(errno::EROFS); }
-    let disk = raw_disk().ok_or(errno::EIO)?;
+    let disk = raw_disk().map(|d| d.inner()).ok_or(errno::EIO)?;
     let transport = storage_transport(disk);
     let (_, irq0, flush0, err0) = storage_counters(disk);
     const SIZE: usize = 1024 * 1024;
@@ -460,7 +640,7 @@ pub fn storage_test() -> Result<String, i64> {
 /// чтение через ФС и сырое чтение секторов, затем удаление и sync.
 pub fn storage_check() -> Result<String, i64> {
     if live_ram() { return Err(errno::EROFS); }
-    let disk = raw_disk().ok_or(errno::EIO)?;
+    let disk = raw_disk().map(|d| d.inner()).ok_or(errno::EIO)?;
     const SIZE: usize = 1024 * 1024;
     let mut data = alloc::vec![0u8; SIZE];
     for (i, b) in data.iter_mut().enumerate() {
@@ -664,7 +844,8 @@ fn pseudo_namespace(abs: &str) -> bool {
 pub fn proc_mounts() -> String {
     let mut text = String::from("/ root fat rw\n/dev devfs rw\n/proc procfs ro\n");
     for (point, source, label) in mounts::list() {
-        text.push_str(&format!("{point} {source} fat16 rw ({label})\n"));
+        let kind = if source == "ram" { "fat16" } else { "fat" };
+        text.push_str(&format!("{point} {source} {kind} rw ({label})\n"));
     }
     text
 }

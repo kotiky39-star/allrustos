@@ -760,6 +760,37 @@ fn format_fat16_ram_volume() {
     assert_eq!(format_fat16(&mut small, 1024, b"SMALL      "), Err(FatError::Unsupported));
 }
 
+// Аудит 2026-12-29: итерация размера FAT до неподвижной точки ходила по
+// 2-циклу при размерах без неподвижной точки (FAT32 64/129/194 МиБ в
+// imgtool; у FAT16 таких total_sectors сотни, например 4160). Замкнутая
+// форма обязана давать минимальный размер, вмещающий все кластеры, на
+// каждом размере, а форматирование циклического тома — завершаться.
+#[test]
+fn fat_size_sectors_minimal_and_format_never_cycles() {
+    // FAT16-геометрия format_fat16: резерв 1 + корень 32, 2 копии, 2 байта.
+    for total in 100..65536u32 {
+        let fat_size = fat_size_sectors(total, 33, 2, 2);
+        let clusters = total.saturating_sub(33 + 2 * fat_size);
+        assert!(
+            u64::from(fat_size) * (SECTOR_SIZE as u64) >= (u64::from(clusters) + 2) * 2,
+            "total {total}: FAT {fat_size} too small for {clusters} clusters"
+        );
+        if fat_size > 1 {
+            let clusters_prev = total.saturating_sub(33 + 2 * (fat_size - 1));
+            assert!(
+                u64::from(fat_size - 1) * (SECTOR_SIZE as u64) < (u64::from(clusters_prev) + 2) * 2,
+                "total {total}: FAT {fat_size} not minimal"
+            );
+        }
+    }
+    // 4160 секторов: старая итерация циклила 16<->17 вечно.
+    let mut disk = MemDisk(vec![0u8; 4160 * SECTOR_SIZE]);
+    format_fat16(&mut disk, 4160, b"QAH CYCLE  ").expect("format cycling size");
+    let mut fs = FatFs::mount(disk).expect("mount cycling size");
+    assert_eq!(fs.fat_type(), FatType::Fat16);
+    assert_eq!(fs.fsck_report().expect("fsck clean"), FsckReport::default());
+}
+
 #[test]
 fn fsck_repairs_cross_link_lost_and_dir_entries() {
     let mut fs = volume(16, 16, "fsckfix");

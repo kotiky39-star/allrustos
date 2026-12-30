@@ -1,15 +1,15 @@
 //! Таблица монтирования VFS (реестр 15.5, строка 13; WP6.5–6.7).
 //!
-//! Корень — прежний единственный дисковой том (`super::VOLUME`), поверх него
-//! таблица дополнительных томов: сейчас источник один — `ram`, свежий
-//! FAT16-том в памяти на 4 МиБ (`fat::format_fat16`). Пути разрешаются по
-//! самому длинному префиксу точки монтирования; точка обязана существовать
+//! Корень — дисковой том выбранного слота (`super::VOLUME`), поверх него
+//! таблица дополнительных томов: `ram` (свежий FAT16-том в памяти на
+//! 4 МиБ, `fat::format_fat16`) и раздел `QAH-DATA` GPT-диска, который
+//! ядро монтирует в `/data` при A/B-загрузке, чтобы пользовательские
+//! данные переживали переключение слотов. Пути разрешаются по самому
+//! длинному префиксу точки монтирования; точка обязана существовать
 //! каталогом корневого тома, вложенные монтирования в этом срезе запрещены.
 //! Размонтирование безопасное: при открытых файлах — `EBUSY`, иначе sync,
 //! метка чистого закрытия и только затем удаление из таблицы (данные RAM
 //! после этого пропадают — это семантика источника, а не потеря записи).
-//! Второй физический диск/раздел источником пока не является: выбор корня
-//! и read-only USB остаются прежними путями (честное ограничение среза).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -60,11 +60,60 @@ impl DurableBlockDevice for RamDisk {
     }
 }
 
+/// Устройство дополнительного тома: RAM или GPT-раздел загрузочного
+/// диска с жёсткой границей (`super::PartitionDisk`).
+pub(super) enum MountDisk {
+    Ram(RamDisk),
+    Part(super::PartitionDisk),
+}
+
+impl BlockDevice for MountDisk {
+    fn read_sector(&mut self, lba: u64, buf: &mut [u8; 512]) -> FatResult<()> {
+        match self {
+            Self::Ram(d) => d.read_sector(lba, buf),
+            Self::Part(d) => d.read_sector(lba, buf),
+        }
+    }
+    fn write_sector(&mut self, lba: u64, buf: &[u8; 512]) -> FatResult<()> {
+        match self {
+            Self::Ram(d) => d.write_sector(lba, buf),
+            Self::Part(d) => d.write_sector(lba, buf),
+        }
+    }
+    fn read_sectors(&mut self, lba: u64, buf: &mut [u8]) -> FatResult<()> {
+        match self {
+            Self::Ram(d) => d.read_sectors(lba, buf),
+            Self::Part(d) => d.read_sectors(lba, buf),
+        }
+    }
+    fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> FatResult<()> {
+        match self {
+            Self::Ram(d) => d.write_sectors(lba, buf),
+            Self::Part(d) => d.write_sectors(lba, buf),
+        }
+    }
+    fn timestamp(&self) -> fat::FatTimestamp {
+        match self {
+            Self::Ram(d) => d.timestamp(),
+            Self::Part(d) => d.timestamp(),
+        }
+    }
+}
+
+impl DurableBlockDevice for MountDisk {
+    fn flush_persistent(&mut self) -> FatResult<()> {
+        match self {
+            Self::Ram(d) => d.flush_persistent(),
+            Self::Part(d) => d.flush_persistent(),
+        }
+    }
+}
+
 struct Mount {
     id: u32,
     point: String,
     source: String,
-    fs: FatFs<RamDisk>,
+    fs: FatFs<MountDisk>,
     open_refs: u32,
 }
 
@@ -96,7 +145,7 @@ pub(super) fn is_mount_point(abs: &str) -> bool {
 /// Выполняет `f` над томом `id`; том уже размонтирован — `ENOENT`.
 pub(super) fn with_mount<R>(
     id: u32,
-    f: impl FnOnce(&mut FatFs<RamDisk>) -> Result<R, i64>,
+    f: impl FnOnce(&mut FatFs<MountDisk>) -> Result<R, i64>,
 ) -> Result<R, i64> {
     let mut mounts = MOUNTS.lock();
     let mount = mounts.iter_mut().find(|m| m.id == id).ok_or(errno::ENOENT)?;
@@ -108,7 +157,7 @@ pub(super) fn with_mount<R>(
 /// тома и учётом открытого файла. Ошибка операции ссылку снимает.
 pub(super) fn with_mount_ref<R>(
     id: u32,
-    f: impl FnOnce(&mut FatFs<RamDisk>) -> Result<R, i64>,
+    f: impl FnOnce(&mut FatFs<MountDisk>) -> Result<R, i64>,
 ) -> Result<R, i64> {
     let mut mounts = MOUNTS.lock();
     let mount = mounts.iter_mut().find(|m| m.id == id).ok_or(errno::ENOENT)?;
@@ -145,12 +194,38 @@ pub(super) fn mount_ram(point: &str) -> Result<String, i64> {
         return Err(errno::ENOSPC);
     }
     let disk = RamDisk::formatted(b"QAH RAM    ")?;
-    let mut fs = FatFs::mount(disk).map_err(super::errno_of)?;
+    let mut fs = FatFs::mount(MountDisk::Ram(disk)).map_err(super::errno_of)?;
     // Том «в работе» до чистого размонтирования, как корень (WP6.7).
     fs.set_clean(false).map_err(super::errno_of)?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     mounts.push(Mount { id, point: String::from(point), source: String::from("ram"), fs, open_refs: 0 });
     Ok(format!("mount: ram on {point} (fat16, {} MiB)", RAM_SECTORS / 2048))
+}
+
+/// Монтирует уже подготовленный том (раздел QAH-DATA в `/data` при
+/// A/B-загрузке; грязная метка и fsck — забота вызывающего, как у корня).
+pub(super) fn mount_prepared(
+    point: &str,
+    source: &str,
+    fs: FatFs<MountDisk>,
+) -> Result<String, i64> {
+    let mut mounts = MOUNTS.lock();
+    if mounts.iter().any(|m| m.point == point) {
+        return Err(errno::EBUSY);
+    }
+    if mounts.len() >= MAX_MOUNTS {
+        return Err(errno::ENOSPC);
+    }
+    let label = fs.label();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    mounts.push(Mount {
+        id,
+        point: String::from(point),
+        source: String::from(source),
+        fs,
+        open_refs: 0,
+    });
+    Ok(format!("mount: {source} on {point} (fat, '{label}')"))
 }
 
 /// Безопасное размонтирование: открытые файлы — `EBUSY`; sync и чистая
@@ -190,7 +265,7 @@ pub(super) fn shutdown_all() {
         let _ = m.fs.set_clean(true);
     }
     if !mounts.is_empty() {
-        crate::log_ok!("mounts: {} ram volume(s) unmounted clean", mounts.len());
+        crate::log_ok!("mounts: {} additional volume(s) unmounted clean", mounts.len());
     }
     mounts.clear();
 }

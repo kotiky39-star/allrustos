@@ -167,6 +167,86 @@ pub struct BootInfo {
     pub flags: u64,
 }
 
+/// Расширение BootInfo для A/B-загрузки с GPT: загрузчик кладёт его в ту
+/// же страницу BootInfo по фиксированному смещению
+/// [`BOOT_SLOT_INFO_OFFSET`] (после BootInfo и хвоста boot_source, внутри
+/// одной страницы). Отдельная магия, а не поля BootInfo: размер и раскладка
+/// BootInfo (144 байта) — зафиксированный контракт legacy-stub и kexec, а
+/// отсутствие расширения честно означает «слот не выбирался» (один FAT-том,
+/// legacy BIOS, kexec без переноса расширения).
+pub const BOOT_SLOT_INFO_MAGIC: u64 = u64::from_le_bytes(*b"QAHSLOT1");
+pub const BOOT_SLOT_INFO_OFFSET: usize = 1024;
+
+/// Решение загрузчика о слоте (`BootSlotInfo::decision`).
+pub mod boot_decision {
+    /// Слот не выбирался: обычная загрузка с одного тома.
+    pub const NONE: u64 = 0;
+    /// Загружен подтверждённый (known-good) слот.
+    pub const KNOWN_GOOD: u64 = 1;
+    /// Загружен пробный кандидат; попытка уже потреблена загрузчиком.
+    pub const TRIAL: u64 = 2;
+    /// Попытки исчерпаны: загрузчик откатил на подтверждённый слот.
+    pub const ROLLED_BACK: u64 = 3;
+    /// Кандидат не загрузился (нет/битый kernel.elf, запись BOOTCTRL не
+    /// удалась): в эту загрузку поднят подтверждённый слот, пробная
+    /// запись не подтверждена и не сброшена.
+    pub const FALLBACK: u64 = 4;
+    /// BOOTCTRL пуст: загружен слот A как начальный, запись создаст ядро.
+    pub const UNINITIALIZED: u64 = 5;
+}
+
+/// Что загрузчик выбрал на GPT-диске и где лежат разделы выбранного слота.
+/// Все LBA — абсолютные на загрузочном диске, границы включительные;
+/// нулевая пара first/last означает «раздела нет». Ядро монтирует корень
+/// строго внутри `[root_first_lba, root_last_lba]`, `/data` — внутри DATA,
+/// а BOOTCTRL переписывает только в его первом/последнем секторе.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BootSlotInfo {
+    pub magic: u64,
+    /// Фактически загруженный слот: 1 = A, 2 = B (коды stage_control).
+    pub slot: u64,
+    /// Одно из `boot_decision::*`.
+    pub decision: u64,
+    /// Поколение записи BOOTCTRL после решения загрузчика (0 — записи нет).
+    pub generation: u64,
+    /// Остаток пробных попыток после потребления этой загрузки.
+    pub tries_left: u64,
+    /// Причина последнего отката (`boot_control::Reason` как u8).
+    pub reason: u64,
+    pub root_first_lba: u64,
+    pub root_last_lba: u64,
+    pub data_first_lba: u64,
+    pub data_last_lba: u64,
+    pub bootctrl_first_lba: u64,
+    pub bootctrl_last_lba: u64,
+}
+
+impl BootSlotInfo {
+    /// Расширение действительно только целиком: магия, слот, решение и
+    /// непустой корневой раздел внутри BOOTCTRL-геометрии диска. Частично
+    /// доверять расширению нельзя — корень монтируется по этим границам.
+    pub fn valid(&self) -> bool {
+        self.magic == BOOT_SLOT_INFO_MAGIC
+            && matches!(self.slot, 1 | 2)
+            && (boot_decision::KNOWN_GOOD..=boot_decision::UNINITIALIZED).contains(&self.decision)
+            && self.root_first_lba != 0
+            && self.root_first_lba <= self.root_last_lba
+            && self.bootctrl_first_lba != 0
+            && self.bootctrl_last_lba > self.bootctrl_first_lba
+            && (self.data_first_lba == 0
+                || (self.data_first_lba <= self.data_last_lba
+                    && (self.data_last_lba < self.root_first_lba
+                        || self.data_first_lba > self.root_last_lba)))
+            && (self.bootctrl_last_lba < self.root_first_lba
+                || self.bootctrl_first_lba > self.root_last_lba)
+    }
+}
+
+const _: () = {
+    assert!(BOOT_SLOT_INFO_OFFSET + core::mem::size_of::<BootSlotInfo>() <= 4096);
+};
+
 /// WP13.1: Live/RAM — ядро не пишет ни на одно блочное устройство:
 /// корень монтируется read-only, записи получают EROFS, dump-резерв
 /// и clean/dirty-метки не трогаются. Ставится stub-ом по LoadOptions

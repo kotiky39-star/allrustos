@@ -398,10 +398,13 @@ pub struct KernelStaged {
 
 /// Стейдж ядра только по разрешению автомата: хэш пакета перепроверяется,
 /// компоненты из подписанного манифеста пишутся WP16.3 stage-ab в
-/// неактивный слот устройства (копия образа на стенде), затем WP16.4
-/// вооружает пробную загрузку. Активный слот и DATA не трогаются
-/// (гарантия stage-ab). Подтверждение после перезагрузки и откат —
-/// автомат boot_control вызывающего.
+/// неактивный слот устройства (копия образа на стенде), а пробная
+/// загрузка с бюджетом попыток вооружается той же записью BOOTCTRL,
+/// которую читает загрузчик. Активный слот и DATA не трогаются
+/// (гарантия stage-ab). `boot_state` вызывающего — только зеркало для
+/// его автомата подтверждения/отката; авторитетна запись BOOTCTRL, и
+/// зеркало предпроверяется до записи, чтобы отказ зеркала не оставил
+/// вооружённую запись без ведома вызывающего.
 pub fn stage_kernel<D: Device>(
     dev: &mut D,
     boot_state: &mut boot_control::State,
@@ -444,12 +447,24 @@ pub fn stage_kernel<D: Device>(
             source,
         })
         .collect();
-    let staged = stage_ab::stage(dev, active, verified.sequence, &mut components)
-        .map_err(InstallError::Stage)?;
-    let candidate = match staged.target {
+    let candidate = match active.other() {
         Slot::A => boot_control::Slot::A,
         Slot::B => boot_control::Slot::B,
     };
+    // Pre-check the caller's mirror before the authoritative record is
+    // armed; after this, mirroring cannot fail.
+    if boot_state.pending().is_some() {
+        return Err(InstallError::BootControl(boot_control::Error::AlreadyPending));
+    }
+    if boot_state.confirmed() == candidate {
+        return Err(InstallError::BootControl(boot_control::Error::SameSlot));
+    }
+    if tries == 0 || tries > boot_control::MAX_TRIES {
+        return Err(InstallError::BootControl(boot_control::Error::BadTries));
+    }
+    let staged =
+        stage_ab::stage_with_tries(dev, active, verified.sequence, tries, &mut components)
+            .map_err(InstallError::Stage)?;
     boot_state
         .stage(candidate, tries)
         .map_err(InstallError::BootControl)?;

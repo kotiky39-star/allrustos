@@ -70,7 +70,7 @@ mod virtio;
 mod volatile;
 mod xhci;
 
-use abi::boot::{BOOT_INFO_MAGIC, BootInfo, HHDM_BASE};
+use abi::boot::{BOOT_INFO_MAGIC, BOOT_SLOT_INFO_OFFSET, BootInfo, BootSlotInfo, HHDM_BASE};
 use arch::cpu::{self, Feature};
 use arch::pci;
 use sync::{Once, StaticCell};
@@ -83,6 +83,7 @@ struct BootStack([u8; BOOT_STACK_SIZE]);
 
 static BOOT_STACK: StaticCell<BootStack> = StaticCell::new(BootStack([0; BOOT_STACK_SIZE]));
 static BOOT_INFO: Once<BootInfo> = Once::new();
+static BOOT_SLOT: Once<Option<BootSlotInfo>> = Once::new();
 #[cfg(feature = "wp163-boot-origin")]
 static BOOT_SOURCE: Once<abi::boot_source::BootSourceObservation> = Once::new();
 
@@ -96,6 +97,13 @@ pub fn boot_stack_range() -> (u64, u64) {
 /// Копия BootInfo, переданной загрузчиком.
 pub fn boot_info() -> &'static BootInfo {
     BOOT_INFO.get().expect("boot info is not initialised")
+}
+
+/// Решение UEFI-загрузчика о слоте A/B и геометрия разделов, если
+/// загрузка шла с GPT-диска. `None` — один FAT-том, legacy BIOS или
+/// kexec без расширения: слот не выбирался, корень прежний.
+pub fn boot_slot_info() -> Option<BootSlotInfo> {
+    BOOT_SLOT.get().copied().flatten()
 }
 
 /// Точка входа: загрузчик прыгает сюда с `rdi` = физический адрес BootInfo.
@@ -180,6 +188,51 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
     }
 
     let info = BOOT_INFO.call_once(|| raw);
+    // A/B: расширение слота в той же странице BootInfo. Читается только
+    // целиком и только при валидной магии/геометрии (BootSlotInfo::valid);
+    // страница обязана быть выровнена, как у boot_source.
+    let slot_info = BOOT_SLOT.call_once(|| {
+        if !boot_info_phys.is_multiple_of(4096) {
+            return None;
+        }
+        // SAFETY: страница BootInfo выделена загрузчиком и отображена в
+        // HHDM; расширение лежит внутри неё по смещению ABI.
+        let ext = unsafe {
+            core::ptr::read(
+                (HHDM_BASE + boot_info_phys + BOOT_SLOT_INFO_OFFSET as u64)
+                    as *const BootSlotInfo,
+            )
+        };
+        ext.valid().then_some(ext)
+    });
+    if let Some(slot) = slot_info {
+        let decision = match slot.decision {
+            abi::boot::boot_decision::KNOWN_GOOD => "known-good",
+            abi::boot::boot_decision::TRIAL => "trial",
+            abi::boot::boot_decision::ROLLED_BACK => "rolled-back",
+            abi::boot::boot_decision::FALLBACK => "fallback",
+            abi::boot::boot_decision::UNINITIALIZED => "uninitialized",
+            _ => "unknown",
+        };
+        serial_println!(
+            "[cos] boot-slot: slot={} decision={} generation={} tries-left={} root lba {}..{} data {}..{} bootctrl {}..{}",
+            if slot.slot == 1 { "A" } else { "B" },
+            decision,
+            slot.generation,
+            slot.tries_left,
+            slot.root_first_lba,
+            slot.root_last_lba,
+            slot.data_first_lba,
+            slot.data_last_lba,
+            slot.bootctrl_first_lba,
+            slot.bootctrl_last_lba
+        );
+    }
+    // Маркер сборки слота для A/B-прогонов: задаётся при сборке ядра
+    // кандидата (QAH_SLOT_MARKER), в обычной сборке отсутствует.
+    if let Some(marker) = option_env!("QAH_SLOT_MARKER") {
+        serial_println!("[cos] kernel-marker: {marker}");
+    }
     // 15.5 строка 1: источник загрузки честно назван в журнале; контракт
     // BootInfo общий, Legacy отличается картой E820->EFI и VBE вместо GOP.
     if info.flags & abi::boot::BOOT_FLAG_LEGACY_BIOS != 0 {

@@ -666,6 +666,33 @@ fuzz:
 wp1174-boot-check: build check-ovmf
 	python3 tools/wp1174_boot_check.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image $(IMG)
 
+.PHONY: gpt-image ab-boot-test
+# A/B GPT-диск: ESP + QAH-SYSTEM-A/B (корни из build/root, различаются
+# /slot-id.txt) + QAH-DATA + QAH-BOOTCTRL. Загрузчик выбирает слот по
+# BOOTCTRL, ядро монтирует корень слота и /data. Раскладку читает GPT,
+# в коде позиций разделов нет.
+gpt-image: build
+	rm -rf build/gpt-ab
+	mkdir -p build/gpt-ab/esp/EFI/BOOT build/gpt-ab/data
+	cp build/root/EFI/BOOT/BOOTX64.EFI build/gpt-ab/esp/EFI/BOOT/
+	cp build/root/kernel.elf build/gpt-ab/esp/kernel.elf
+	cp -r build/root build/gpt-ab/root-a
+	cp -r build/root build/gpt-ab/root-b
+	printf 'slot-a\n' > build/gpt-ab/root-a/slot-id.txt
+	printf 'slot-b\n' > build/gpt-ab/root-b/slot-id.txt
+	mkdir -p build/gpt-ab/root-a/data build/gpt-ab/root-b/data
+	printf 'qah-data\n' > build/gpt-ab/data/data-id.txt
+	python3 tools/mk_gpt_ab_image.py --out build/gpt-ab.img \
+		--esp-tree build/gpt-ab/esp --root-a build/gpt-ab/root-a \
+		--root-b build/gpt-ab/root-b --data-tree build/gpt-ab/data \
+		--mkimage $(MKIMAGE)
+	python3 tools/mk_gpt_ab_image.py --check build/gpt-ab.img
+
+# Гостевой A/B-прогон: многократные переключения слотов настоящими
+# перезагрузками, ручной и автоматический откат в обе стороны, /data.
+ab-boot-test: build check-ovmf
+	python3 tools/ab_boot_test.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --mem $(MEM) --smp $(SMP) $(if $(QEMU_EXTRA),--extra "$(QEMU_EXTRA)")
+
 .PHONY: wp169-candidate-check
 # WP16.9.2 точечная приёмка (не make unit/test: нужен QEMU+OVMF):
 # гость собирает приложение native-build и образ-кандидат, хост

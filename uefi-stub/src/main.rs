@@ -15,6 +15,7 @@
 mod con;
 mod efi;
 mod paging;
+mod slots;
 #[cfg(feature = "wp163-boot-origin")]
 mod source_probe;
 
@@ -46,12 +47,12 @@ const PAGE_SIZE: u64 = 4096;
 const GIB: u64 = 1 << 30;
 
 /// Ошибка загрузки с контекстом.
-struct BootError {
+pub(crate) struct BootError {
     what: &'static str,
     status: EfiStatus,
 }
 
-fn fail(what: &'static str, status: EfiStatus) -> BootError {
+pub(crate) fn fail(what: &'static str, status: EfiStatus) -> BootError {
     BootError { what, status }
 }
 
@@ -204,7 +205,54 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
     // с резидентными протоколами/живым DevicePath (см. capture_trusted);
     // фича выключена штатно и сама не удостоверяет предпосылки.
     let source_before = unsafe { source_probe::capture_trusted(bs, image, device) };
-    let (file_ptr, file_size) = read_file(bs, image, device, KERNEL_PATH)?;
+    // A/B: на GPT-диске слот выбирает BOOTCTRL (slots::select потребляет
+    // попытку до старта кандидата); без GPT-раскладки — прежний путь,
+    // kernel.elf с загрузочного тома и никакого решения о слоте.
+    let slot_boot = slots::select(bs, image, device, live_ram)?;
+    let mut slot_info = abi::boot::BootSlotInfo::default();
+    let attempt = |volume: EfiHandle| -> Result<(LoadedKernel, usize), BootError> {
+        let (file_ptr, file_size) = read_file(bs, image, volume, KERNEL_PATH)?;
+        // SAFETY: буфер выделен AllocatePool и заполнен ровно `file_size` байтами.
+        let file = unsafe { core::slice::from_raw_parts(file_ptr, file_size) };
+        let loaded = load_kernel(bs, file);
+        // SAFETY: буфер файла больше не нужен — сегменты скопированы
+        // (или загрузка отказала и буфер просто освобождается).
+        unsafe {
+            ((*bs).free_pool)(file_ptr as *mut c_void);
+        }
+        loaded.map(|kernel| (kernel, file_size))
+    };
+    let (kernel, file_size) = match slot_boot {
+        None => attempt(device)?,
+        Some(sb) => {
+            slot_info = sb.info;
+            let primary = match sb.kernel_device {
+                Some(volume) => attempt(volume),
+                None => Err(fail("no firmware volume for selected system partition", EFI_NOT_FOUND)),
+            };
+            match primary {
+                Ok(done) => done,
+                Err(error) => match sb.fallback {
+                    // Кандидат не загрузился: попытка уже потреблена,
+                    // пробная запись не подтверждена и не сброшена —
+                    // поднимаем подтверждённый слот в эту загрузку.
+                    Some((volume, slot, region)) => {
+                        println!(
+                            "  boot-slot      : selected kernel failed ({}); falling back to confirmed slot {}",
+                            error.what,
+                            slot.label()
+                        );
+                        slot_info.slot = u64::from(slot.code());
+                        slot_info.decision = abi::boot::boot_decision::FALLBACK;
+                        slot_info.root_first_lba = region.first_lba;
+                        slot_info.root_last_lba = region.last_lba;
+                        attempt(volume)?
+                    }
+                    None => return Err(error),
+                },
+            }
+        }
+    };
     #[cfg(feature = "wp163-boot-origin")]
     let boot_source = {
         // SAFETY: тот же доверенный Boot Services контекст, до выхода;
@@ -212,13 +260,6 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         let source_after = unsafe { source_probe::capture_trusted(bs, image, device) };
         abi::boot_source::BootSourceWire::observed_read(source_before, source_after)
     };
-    // SAFETY: буфер выделен AllocatePool и заполнен ровно `file_size` байтами.
-    let file = unsafe { core::slice::from_raw_parts(file_ptr, file_size) };
-    let kernel = load_kernel(bs, file)?;
-    // SAFETY: буфер файла больше не нужен — сегменты скопированы.
-    unsafe {
-        ((*bs).free_pool)(file_ptr as *mut c_void);
-    }
     // WP10.3.3: точный virt-диапазон и entry в журнал не печатаются —
     // при включённом KASLR (10.3.4) это готовая база для читателя лога.
     // Остаются размер файла, phys и размер образа.
@@ -330,6 +371,15 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         let packet = abi::boot_source::BootInfoWithSource::new(boot_info, boot_source);
         core::ptr::write(boot_info_phys as *mut abi::boot_source::BootInfoWithSource, packet);
     }
+    // SAFETY: та же страница; расширение слота лежит по фиксированному
+    // смещению ABI внутри неё и пишется всегда (нулевая магия без GPT),
+    // чтобы ядро не прочитало чужую память как решение о слоте.
+    unsafe {
+        core::ptr::write(
+            (boot_info_phys + abi::boot::BOOT_SLOT_INFO_OFFSET as u64) as *mut abi::boot::BootSlotInfo,
+            slot_info,
+        );
+    }
     // SAFETY: таблицы отображают текущий код (identity), ядро и HHDM; точка входа
     // проверена в `load_kernel`; BootInfo заполнена.
     unsafe { enter_kernel(tables.pml4(), kernel.entry, boot_info_phys) }
@@ -356,7 +406,7 @@ unsafe fn enter_kernel(pml4: u64, entry: u64, boot_info: u64) -> ! {
 }
 
 /// OpenProtocol(GET_PROTOCOL) с приведением типа.
-fn open_protocol<T>(
+pub(crate) fn open_protocol<T>(
     bs: *mut EfiBootServices,
     handle: EfiHandle,
     agent: EfiHandle,

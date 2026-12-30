@@ -211,6 +211,19 @@ mod sleep_wake;
 mod deadline;
 #[cfg(feature="wp87-exact")]
 pub(crate) use deadline::{on_deadline,sleep_precise,may_halt};
+/// Не-exact аналог may_halt для idle_wait (аудит 2026-12-29): idle CPU
+/// не должен засыпать, если в его очереди есть готовая задача, есть
+/// необработанный PENDING_EXIT или выставлен need_resched. Не-idle
+/// контексты (ожидание клавиатуры/sleep) спать вправе всегда.
+#[cfg(not(feature = "wp87-exact"))]
+pub(crate) fn may_halt() -> bool {
+    let pc = percpu::current();
+    let i = pc.cpu_id as usize;
+    pc.current_pid.load(Ordering::Relaxed) != pc.idle_pid.load(Ordering::Relaxed)
+        || (ready::len(i) == 0
+            && PENDING_EXIT[i].load(Ordering::Acquire) == 0
+            && !pc.need_resched.load(Ordering::Acquire))
+}
 pub(crate) use sleep_wake::Outcome as SleepOutcome;
 use sleep_wake::Wake as NativeWake;
 
@@ -294,6 +307,13 @@ impl Scheduler {
                     return Some(pid);
                 }
                 // Пока старый CPU не отпустил стек, работа остаётся в очереди.
+                // Аудит 2026-12-29: миграция irqtest на CPU1 — IPI приходил
+                // раньше, чем BSP публиковал context в switch_context;
+                // schedule() здесь выбирал idle, сбрасывал need_resched и
+                // AP засыпал в HLT с готовой задачей в очереди. Просим
+                // повторный schedule: idle_wait увидит need_resched и не
+                // заснёт, а context к тому моменту опубликуется.
+                percpu::current().need_resched.store(true, Ordering::Relaxed);
                 queue.push_back(pid);
             }
             None
@@ -429,7 +449,7 @@ fn enqueue_wake(pid: Pid, home: u32, front: bool, stopped: bool) -> bool {
 /// CPU и (если он чужой) пнул его reschedule-IPI.
 /// Вызов под SCHED безопасен: обработчик VECTOR_RESCHED замков не берёт.
 fn wake_task(pid: Pid, expected: TaskState) {
-    let wake;
+    let home;
     {
         let mut guard = SCHED.lock();
         let Some(sched) = guard.as_mut() else { return };
@@ -439,13 +459,19 @@ fn wake_task(pid: Pid, expected: TaskState) {
         if task.is_idle || task.state != expected {
             return;
         }
-        let home = task.home_cpu;
-        wake = enqueue_wake(pid, home, false, task.stopped);
+        home = task.home_cpu;
+        enqueue_wake(pid, home, false, task.stopped);
         task.state = TaskState::Ready;
-        drop(guard);
-        if wake && home != percpu::current().cpu_id {
-            crate::smp::reschedule_cpu(home);
-        }
+    }
+    // Аудит 2026-12-29: IPI/need_resched — по факту перехода в Ready, а не
+    // по изменению очереди. Задача могла уже стоять в runqueue (дубль от
+    // прежнего пробуждения), тогда enqueue_wake возвращал false, IPI не
+    // шёл, а целевой AP спал в HLT с готовой задачей и остановленным
+    // таймером. Локальный случай раньше полагался на вызывающего.
+    if home != percpu::current().cpu_id {
+        crate::smp::reschedule_cpu(home);
+    } else {
+        percpu::current().need_resched.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1069,8 +1095,13 @@ pub fn schedule() {
                                 prev.home_cpu = prev.affinity.iter().next().expect("пустая маска задачи");
                             }
                             ready::with_queue(prev.home_cpu as usize, |q| q.push_back(prev_pid));
-                            #[cfg(feature="wp87-exact")]
-                            if crate::time::precise::active() && prev.home_cpu!=pc.cpu_id {
+                            // Аудит 2026-12-29: задача, чья affinity увела
+                            // её на другой CPU (irqtest cpu1-only), клалась
+                            // в чужую очередь без IPI вне wp87-exact: целевой
+                            // AP спал в HLT с остановленным таймером, а
+                            // украсть задачу обратно запрещала affinity —
+                            // зависание. Пинок нужен в любом профиле.
+                            if prev.home_cpu != pc.cpu_id {
                                 crate::smp::reschedule_cpu(prev.home_cpu);
                             }
                         }
@@ -1123,8 +1154,41 @@ pub fn schedule() {
         // Запись атомарна и выровнена, load — RSP, сохранённый
         // switch_context или build_initial_context; прерывания запрещены.
         unsafe { switch_context(save, load) };
+        // Аудит 2026-12-29 (зависание после threadtest): зомби, ушедший с
+        // этого CPU, оставил PENDING_EXIT, а возобновившаяся задача (idle)
+        // раньше обрабатывала его только в следующем schedule() — но idle
+        // сначала уходил в HLT (таймер AP в простое остановлен), и родитель
+        // в wait не просыпался никогда. Обрабатываем сразу после switch:
+        // зомби уже не на своём стеке, wait может его забрать.
+        process_pending_exit();
     }
     cpu::irq_restore(irq);
+}
+
+/// WP8.2: отмечает зомби, окончательно ушедшего со стека этого CPU, и
+/// будит родителя. Вызывается из schedule() после switch_context и в
+/// начале schedule() (страховка для путей без переключения).
+fn process_pending_exit() {
+    let cpu_id = percpu::current().cpu_id as usize;
+    let pending = PENDING_EXIT[cpu_id].swap(0, Ordering::Relaxed);
+    if pending == 0 {
+        return;
+    }
+    let pid = pending - 1;
+    let parent = {
+        let mut guard = SCHED.lock();
+        let Some(sched) = guard.as_mut() else { return };
+        match sched.tasks.get_mut(&pid) {
+            Some(task) => {
+                task.exited = true;
+                task.parent
+            }
+            None => 0,
+        }
+    };
+    if parent != 0 {
+        wake_task(parent, TaskState::BlockedWait);
+    }
 }
 
 /// Добровольно отдаёт процессор.
@@ -1175,9 +1239,9 @@ pub fn on_tick(now: u64) {
             }
             task.state = TaskState::Ready;
             let home = task.home_cpu;
-            if enqueue_wake(task.pid, home, false, task.stopped) {
-                wakes.push(home);
-            }
+            enqueue_wake(task.pid, home, false, task.stopped);
+            // Пинок по переходу в Ready (см. wake_task, аудит HLT).
+            wakes.push(home);
         }
     }
     let current = percpu::current().current_pid.load(Ordering::Relaxed);
@@ -1643,15 +1707,16 @@ pub fn wake_on_count(key: u64) -> usize {
             if waiting {
                 task.state = TaskState::Ready;
                 woke += 1;
-                if enqueue_wake(task.pid, task.home_cpu, true, task.stopped) {
-                    if task.home_cpu == percpu::current().cpu_id {
-                        // WP6.2: разбуженная задача на этом же CPU — просим
-                        // переключиться сразу на выходе из обработчика, иначе она
-                        // ждёт, пока доработают кванты других задач (десятки мс).
-                        local = true;
-                    } else {
-                        remote = remote.union(slot_bit(task.home_cpu).expect("некорректный логический слот"));
-                    }
+                enqueue_wake(task.pid, task.home_cpu, true, task.stopped);
+                // Как в wake_task: пинок по переходу в Ready, даже если
+                // задача уже стояла в очереди (аудит 2026-12-29, HLT).
+                if task.home_cpu == percpu::current().cpu_id {
+                    // WP6.2: разбуженная задача на этом же CPU — просим
+                    // переключиться сразу на выходе из обработчика, иначе она
+                    // ждёт, пока доработают кванты других задач (десятки мс).
+                    local = true;
+                } else {
+                    remote = remote.union(slot_bit(task.home_cpu).expect("некорректный логический слот"));
                 }
             }
         }

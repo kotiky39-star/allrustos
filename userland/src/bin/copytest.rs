@@ -53,31 +53,50 @@ fn fail(what: &str) -> i32 {
 /// Ленивый буфер: страница не тронута ring 3, ядро обязано поднять её
 /// само в обе стороны (copy_from_user и copy_to_user).
 fn lazy_faultin() -> bool {
+    // Подшаги печатают код возврата: аудит 2026-12-29 видел отказ этой
+    // стадии на SMP=4 без указания, какой именно вызов упал.
     let addr = userland::mmap(0, PAGE, RW, ANON, 0, 0);
     if addr <= 0 {
+        eprintln!("COPYTEST lazy mmap1 = {}", addr);
         return false;
     }
     let Ok((r, w)) = userland::pipe() else { return false };
     // copy_from_user из нетронутой страницы: нули demand-страницы.
     let slice = slice_at(addr as u64, 16);
-    if userland::write(w, slice) != 16 {
+    let n = userland::write(w, slice);
+    if n != 16 {
+        eprintln!("COPYTEST lazy write-from-demand = {}", n);
         return false;
     }
     let mut buf = [0xAAu8; 16];
-    if userland::read(r, &mut buf) != 16 || buf != [0u8; 16] {
+    let n = userland::read(r, &mut buf);
+    if n != 16 || buf != [0u8; 16] {
+        eprintln!("COPYTEST lazy read-back = {} buf0={}", n, buf[0]);
         return false;
     }
     // copy_to_user в другую нетронутую страницу.
     let addr2 = userland::mmap(0, PAGE, RW, ANON, 0, 0);
-    if addr2 <= 0 || userland::write(w, b"lazy-copy-to-user!") != 18 {
+    if addr2 <= 0 {
+        eprintln!("COPYTEST lazy mmap2 = {}", addr2);
+        return false;
+    }
+    let n = userland::write(w, b"lazy-copy-to-user!");
+    if n != 18 {
+        eprintln!("COPYTEST lazy write-plain = {}", n);
         return false;
     }
     let dst = slice_at_mut(addr2 as u64, 18);
-    if userland::read(r, dst) != 18 {
+    let n = userland::read(r, dst);
+    if n != 18 {
+        eprintln!("COPYTEST lazy read-to-demand = {}", n);
         return false;
     }
     let got = slice_at(addr2 as u64, 18);
-    got == b"lazy-copy-to-user!"
+    if got != b"lazy-copy-to-user!" {
+        eprintln!("COPYTEST lazy content mismatch");
+        return false;
+    }
+    true
 }
 
 /// COW-буфер: потомок читает из канала в унаследованную страницу;
@@ -97,15 +116,34 @@ fn cow_copy_to() -> bool {
             && slice_at(addr as u64, 8) == b"cow-kid!";
         userland::exit(if ok { 0 } else { 3 });
     }
-    if pid < 0 || userland::write(w, b"cow-kid!") != 8 {
+    if pid < 0 {
+        eprintln!("COPYTEST cow fork = {}", pid);
+        return false;
+    }
+    let n = userland::write(w, b"cow-kid!");
+    if n != 8 {
+        eprintln!("COPYTEST cow parent write = {}", n);
         return false;
     }
     let code = match userland::wait(pid) {
         Ok((_, code)) => code,
-        Err(_) => -1,
+        Err(e) => {
+            eprintln!("COPYTEST cow wait err = {}", e);
+            -1
+        }
     };
     let parent = slice_at(addr as u64, 8);
-    code == 0 && parent == b"PPPPPPPP"
+    if code != 0 || parent != b"PPPPPPPP" {
+        // code=3: потомок получил не 8 байт или не то содержимое;
+        // parent != PPPP при code=0: COW не разорвался, запись ушла
+        // в общий фрейм.
+        eprintln!(
+            "COPYTEST cow child code={} parent0={}",
+            code, parent[0]
+        );
+        return false;
+    }
+    true
 }
 
 /// Отрицательные указатели: ядро, неотображённая страница, PROT_NONE и

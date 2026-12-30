@@ -43,6 +43,22 @@ SHIFTED = {
     "{": "bracket_left", "}": "bracket_right", "|": "backslash", "~": "grave_accent",
 }
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b[78c]|\r")
+_PARTIAL_ANSI_TAIL = re.compile(rb"\x1b(?:\[[0-9;?]*|)$")
+
+
+def mark_offset(raw):
+    """Позиция mark() в очищенном от ANSI тексте.
+
+    Гость пишет serial побайтно, поэтому файл может закончиться посреди
+    escape-последовательности (например, цветного prompt). Такая частичная
+    последовательность пока считается обычным текстом, а после дописывания
+    финальной буквы целиком вырезается ANSI-регуляркой: очищенный текст
+    укорачивается, и offset, взятый по его длине, съедает начало следующего
+    вывода. Частичный хвост в offset не включаем.
+    """
+    text = ANSI.sub(b"", raw).decode("utf-8", "replace")
+    partial = _PARTIAL_ANSI_TAIL.search(raw)
+    return len(text) - (len(partial.group(0)) if partial else 0)
 DUMP_TAIL_PROMPT = r"re:\| " + ROOT_PROMPT_REGEX + " crash panic"
 
 # Локальная сеть главной фазы (DHCP/ARP/ICMP/NDP/DNS на кадрах Ethernet,
@@ -289,7 +305,11 @@ class Machine:
         self._drain()
 
     def mark(self):
-        self.offset = len(self.text())
+        try:
+            with open(self.log_path, "rb") as f:
+                self.offset = mark_offset(f.read())
+        except FileNotFoundError:
+            self.offset = 0
 
     def wait_for(self, pattern, timeout=15.0):
         # Harness timing only: slow TCG hosts need longer waits; the
@@ -807,6 +827,7 @@ def main():
         "shell expanded destination": {"ring3"},
         "pipes after migration": {"ring3", "smp"},
         "cow fork": {"ring3"},
+        "thread clone futex": {"ring3"},
         "vm 15.5 row2": {"ring3"},
         "vm stack growth": {"ring3"},
         "vm cow mprotect isolation": {"ring3"},
@@ -1632,11 +1653,14 @@ def main():
          "native-build: BLOCKED sha256 mismatch for /nbcand.img", 60),
         # Уборка за собой: файлы в корне меняют значки рабочего стола
         # и ломают эталонные кадры WP15.12.
+        # Ожидание привязано к эху своей второй команды: голый
+        # [exit code 1] совпадает с хвостом native verify (exit 1),
+        # напечатанным уже после mark(), и шаг завершается до уборки.
         ("native cleanup",
          "rm /bin/nbapp.elf /nb-asm.elf /nb-bad.qc /nb.log /nb.report "
          "/nbcand.img /nbcand.manifest /nbcand.report\n"
          "ls / | grep nb\n",
-         r"re:\[exit code 1\]", 15),
+         r"re:grep nb[\s\S]{0,200}?\[exit code 1\]", 15),
         # Match exactly one standalone filename, not the serial echo of the command.
         ("shell pipeline", "ls /bin | grep hello\n", r"re:^hello\.elf\r?$", 45),
         ("shell nested pipeline", "ls /bin|grep hello|grep elf\n", r"re:^hello\.elf\r?$", 45),
@@ -1657,6 +1681,9 @@ def main():
          "export WP113_FILE=wp113exp.txt\necho wp113 expanded redirect>$WP113_FILE\ncat $WP113_FILE\n",
          r"re:^wp113 expanded redirect$", 20),
         ("cow fork", "cowtest\n", "COWTEST: ALL OK", 15),
+        # WP5.6 clone+futex: раньше threadtest в смоук не входил и аудит
+        # 2026-12-29 нашёл его падающим на SMP (гонка в самом тесте).
+        ("thread clone futex", "threadtest\n", "THREADTEST: ALL OK", 15),
         # 15.5/2: виртуальная память — рост стека, COW против mprotect,
         # demand в потоке, MAP_FIXED поверх двух VMA, сверка фреймов.
         ("vm 15.5 row2", "vmtest\n", "VMTEST: ALL OK", 20),
@@ -2269,6 +2296,17 @@ def main():
                 # Ignore a preceding shell prompt (the previous test may have just finished).
                 ok = machine.wait_for(root_prompt_after(expect), 5)
                 output = machine.text()[machine.offset:]
+                # Срез с mark() может содержать хвост предыдущего шага:
+                # native cleanup завершается по [exit code 1], который мог
+                # совпасть с выходом native verify, и тогда его собственная
+                # команда ещё исполняется при вводе конвейера (флак
+                # 2026-12-30: вывод конвейера верный, но в срезе чужой
+                # [exit code 1]). Проверяем только вывод после эха своей
+                # команды; утверждение о самом конвейере не ослабляется.
+                echo = "grep never" if name == "shell pipeline no match" else "grep hello"
+                at = output.rfind(echo)
+                if at >= 0:
+                    output = output[at:]
                 names = re.findall(r"^([^\r\n]+\.elf)\r?$", output, re.M)
                 if name == "shell pipeline no match":
                     ok = ok and not names and re.findall(r"\[exit code (\d+)\]", output) == ["1"]
@@ -2277,6 +2315,11 @@ def main():
             dt = time.monotonic() - t0
             skip = ok and skip_expect is not None and machine.matches(skip_expect)
             record(name, ok, None, expect, skip=skip, elapsed=dt)
+            if not ok:
+                # Диагностика флаков: что гость реально напечатал с mark().
+                # Без этого serial-лог следующего прогона затирает доказательство.
+                tail = machine.text()[machine.offset:][-2000:]
+                print(f"--- output since mark for FAIL {name!r} ---\n{tail}\n--- end ---")
             if name == "boot to shell prompt" and not ok:
                 break
         if should_run("ctrl-c"):

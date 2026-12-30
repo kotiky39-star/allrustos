@@ -4,7 +4,12 @@
 slirp (10.0.2.3) и зависели от сети хоста, а в окружениях, где UDP-сокетам
 хоста запрещён sendto, slirp вообще не может доставить датаграмму гостя
 локальному ответчику. Здесь гость подключён через `-netdev dgram` на
-unix-сокете: кадры Ethernet целиком приходят в этот процесс, и он честно
+unix-сокете (если AF_UNIX SOCK_DGRAM запрещён окружением — fallback:
+UDP loopback 127.0.0.1, а если окружение запрещает ещё и inet sendto
+(QEMU dgram inet шлёт именно sendto на неподключённом сокете) — TCP
+stream `-netdev socket,connect=` с 4-байтным префиксом длины кадра;
+кадры Ethernet те же; принудительно QAH_LOCAL_NET_TRANSPORT=udp|tcp|unix):
+кадры целиком приходят в процесс, и он честно
 играет роль сети 10.0.2.0/24 — DHCP-сервер, шлюз (ARP/ICMP), IPv6-шлюз
 (NDP/ICMPv6) и DNS-сервер 10.0.2.100. Значения аренды те же, что у slirp
 (10.0.2.15/24, gw 10.0.2.2, dns 10.0.2.3), запросы гостя валидируются;
@@ -173,6 +178,12 @@ class LocalNet:
         self._stop = threading.Event()
         self.qemu_path = None
         self.responder_path = None
+        self.transport = None  # "unix" | "udp" | "tcp" после start()
+        self.qemu_addr = None       # ("127.0.0.1", port) для udp
+        self.responder_addr = None
+        self._workdir = None
+        self._listener = None
+        self._conn = None
         self._dhcp_nak_sent = False  # первый REQUEST получает NAK (строка 14)
         self._dns_dropped = False    # первый запрос example.net теряется
         self.tcp = {}                # состояние/статистика TCP-пира :8080
@@ -555,24 +566,115 @@ class LocalNet:
                                 _icmp6(GATEWAY_IP6, src, bytes(reply))))
         return None
 
-    # -- транспорт: unix dgram для -netdev dgram ---------------------------
+    # -- транспорт: unix dgram для -netdev dgram, fallback UDP loopback --
+    # Семантика одна: датаграмма = целый кадр Ethernet. Unix — основной;
+    # если создание/bind AF_UNIX SOCK_DGRAM падает с OSError (облако аудита
+    # запрещает такие сокеты), честно переключаемся на UDP 127.0.0.1 и
+    # печатаем выбранный транспорт. Принуждение для проверки fallback:
+    # QAH_LOCAL_NET_TRANSPORT=udp (или =unix — без fallback, ошибка наружу).
 
     def start(self):
-        """Привязывает сокет ответчика; пути — для аргументов QEMU."""
-        workdir = tempfile.mkdtemp(prefix="cos-local-net-")
-        self.qemu_path = os.path.join(workdir, "qemu.sock")
-        self.responder_path = os.path.join(workdir, "responder.sock")
-        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self._sock.bind(self.responder_path)
-        self._sock.settimeout(0.2)
+        """Привязывает сокет ответчика; адрес — для аргументов QEMU."""
+        forced = os.environ.get("QAH_LOCAL_NET_TRANSPORT", "auto").lower()
+        if forced not in ("auto", "unix", "udp", "tcp"):
+            raise ValueError(
+                f"QAH_LOCAL_NET_TRANSPORT={forced!r}: "
+                "ожидается auto|unix|udp|tcp")
+        if forced == "udp":
+            self._start_udp("принудительно QAH_LOCAL_NET_TRANSPORT=udp")
+        elif forced == "tcp":
+            self._start_tcp("принудительно QAH_LOCAL_NET_TRANSPORT=tcp")
+        else:
+            try:
+                self._start_unix()
+            except OSError as error:
+                if forced == "unix":
+                    raise
+                self._start_fallback(f"AF_UNIX SOCK_DGRAM недоступен: {error}")
+        if self.transport != "tcp":
+            self._sock.settimeout(0.2)
         self._thread = threading.Thread(target=self._serve, daemon=True,
                                         name="local-net-responder")
         self._thread.start()
         return self
 
+    def _start_fallback(self, reason):
+        """UDP, если inet sendto разрешён; иначе TCP stream эквивалент.
+
+        QEMU `-netdev dgram` inet держит неподключённый сокет и шлёт
+        кадры гостя sendto; в окружениях с запретом inet sendto (EPERM,
+        эта VM) кадры гостя до ответчика просто не доходят, что видно
+        только по таймаутам гостя. Поэтому честно пробуем sendto сами:
+        не работает — берём `-netdev socket,connect=` (TCP, кадры с
+        4-байтным префиксом длины), семантика кадров та же.
+        """
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            probe.sendto(b"", ("127.0.0.1", 9))  # discard, ответа не ждём
+        except OSError as error:
+            self._start_tcp(f"{reason}; inet sendto запрещён: {error}")
+        else:
+            self._start_udp(reason)
+        finally:
+            probe.close()
+
+    def _start_tcp(self, reason):
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(0.2)
+        self._listener = listener
+        self.responder_addr = listener.getsockname()
+        self.transport = "tcp"
+        print(f"local-net transport: tcp stream "
+              f"responder={self.responder_addr} ({reason})", flush=True)
+
+    def _start_unix(self):
+        self._workdir = tempfile.mkdtemp(prefix="cos-local-net-")
+        self.qemu_path = os.path.join(self._workdir, "qemu.sock")
+        self.responder_path = os.path.join(self._workdir, "responder.sock")
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            sock.bind(self.responder_path)
+        except OSError:
+            sock.close()
+            self.qemu_path = self.responder_path = None
+            raise
+        self._sock = sock
+        self.transport = "unix"
+        print("local-net transport: unix dgram", flush=True)
+
+    def _start_udp(self, reason):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self.responder_addr = sock.getsockname()
+        # Свободный порт для стороны QEMU: QEMU сам привяжет его при старте,
+        # держать его здесь нельзя. Гонка минимальна (loopback, эфемерный).
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        self.qemu_addr = probe.getsockname()
+        probe.close()
+        # connect + send, а не sendto: в ряде окружений (эта VM) хосту
+        # запрещён sendto на неподключённом UDP-сокете (EPERM), а
+        # подключённый сокет работает; QEMU dgram inet делает так же.
+        sock.connect(self.qemu_addr)
+        self._sock = sock
+        self.transport = "udp"
+        print(f"local-net transport: udp loopback "
+              f"qemu={self.qemu_addr} responder={self.responder_addr} "
+              f"({reason})", flush=True)
+
     @property
     def netdev(self):
         """Аргумент -netdev dgram: QEMU шлёт кадры гостя в наш сокет."""
+        if self.transport == "tcp":
+            return f"socket,id=net0,connect=127.0.0.1:{self.responder_addr[1]}"
+        if self.transport == "udp":
+            return ("dgram,id=net0,local.type=inet,local.host=127.0.0.1,"
+                    f"local.port={self.qemu_addr[1]},"
+                    "remote.type=inet,remote.host=127.0.0.1,"
+                    f"remote.port={self.responder_addr[1]}")
         return (f"dgram,id=net0,local.type=unix,local.path={self.qemu_path},"
                 f"remote.type=unix,remote.path={self.responder_path}")
 
@@ -582,19 +684,79 @@ class LocalNet:
             self._thread.join(timeout=2)
         if self._sock:
             self._sock.close()
+            self._sock = None
+        for sock in (self._conn, self._listener):
+            if sock:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self._conn = self._listener = None
 
     def _serve(self):
+        if self.transport == "tcp":
+            return self._serve_tcp()
+        target = self.qemu_addr if self.transport == "udp" else self.qemu_path
         while not self._stop.is_set():
             try:
-                frame = self._sock.recv(65536)
+                frame, peer = self._sock.recvfrom(65536)
             except socket.timeout:
                 continue
             except OSError as error:
                 if not self._stop.is_set():
                     self.errors.append(f"recv: {error}")
                 return
+            if self.transport == "udp" and peer != self.qemu_addr:
+                continue  # чужие датаграммы на loopback — не кадры гостя
             for reply in self.handle_frame(frame):
                 try:
-                    self._sock.sendto(reply, self.qemu_path)
+                    if self.transport == "udp":
+                        self._sock.send(reply)  # сокет подключён к QEMU
+                    else:
+                        self._sock.sendto(reply, target)
                 except OSError as error:
                     self.errors.append(f"sendto qemu: {error}")
+
+    def _serve_tcp(self):
+        """TCP stream: QEMU подключается сам, кадр = u32be длина + кадр."""
+        conn = None
+        while not self._stop.is_set() and conn is None:
+            try:
+                conn, _peer = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError as error:
+                if not self._stop.is_set():
+                    self.errors.append(f"accept: {error}")
+                return
+        if conn is None:
+            return
+        self._conn = conn
+        conn.settimeout(0.2)
+        buffer = b""
+        while not self._stop.is_set():
+            try:
+                chunk = conn.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError as error:
+                if not self._stop.is_set():
+                    self.errors.append(f"recv: {error}")
+                return
+            if not chunk:
+                return  # QEMU закрыл соединение (конец фазы)
+            buffer += chunk
+            while len(buffer) >= 4:
+                length = int.from_bytes(buffer[0:4], "big")
+                if length > 65535:
+                    self.errors.append(f"tcp frame length {length}")
+                    return
+                if len(buffer) < 4 + length:
+                    break
+                frame, buffer = buffer[4:4 + length], buffer[4 + length:]
+                for reply in self.handle_frame(frame):
+                    try:
+                        conn.sendall(len(reply).to_bytes(4, "big") + reply)
+                    except OSError as error:
+                        self.errors.append(f"send qemu: {error}")
+                        return
