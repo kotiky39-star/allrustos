@@ -1,9 +1,12 @@
 //! WP16.5.2: проверка подписей для будущей цепочки сертификатов TLS.
 //!
 //! Только verify, только публичные данные, без внешних крейтов (`core`):
-//! - ECDSA P-256 с SHA-256 (FIPS 186-5, SEC 1): подпись `r || s`
-//!   (формат TLS 1.3 CertificateVerify) и строгий DER
-//!   `SEQUENCE { INTEGER r, INTEGER s }` (формат X.509);
+//! - ECDSA P-256 с SHA-256 и P-384 с SHA-384 (FIPS 186-5, SEC 1):
+//!   подпись `r || s` и строгий DER `SEQUENCE { INTEGER r, INTEGER s }`
+//!   (формат X.509 и TLS 1.3 CertificateVerify). Для цепочек X.509
+//!   внутри крейта доступны и кросс-пары P-256/SHA-384 (дайджест
+//!   усекается до левых 256 бит) и P-384/SHA-256: алгоритм подписи
+//!   сертификата задаёт хэш, а не кривую ключа издателя;
 //! - RSA PKCS#1 v1.5 с SHA-256 (RFC 8017 §8.2);
 //! - RSA-PSS с SHA-256 / MGF1-SHA-256 (RFC 8017 §8.1), длина соли
 //!   задаётся вызывающим явно и проверяется точно.
@@ -14,52 +17,109 @@
 //! ключ, подпись, дайджест сообщения — секретов нет, но переиспользовать
 //! для подписи/ключевого обмена нельзя); код не аудировался. RSA:
 //! модуль 2048..=4096 бит, экспонента нечётная, `3 <= e < 2^64`.
-//! P-384/SHA-384 и другие хэши не реализованы: расширять осознанно
-//! под целевой сервер, а не тихим fallback-ом.
+//! Другие кривые и хэши (P-521, SHA-1, ECDSA с SHA-512) не
+//! реализованы: расширять осознанно под целевой сервер, а не тихим
+//! fallback-ом.
 
-use super::{ct_eq, sha256};
+use super::{ct_eq, sha256, sha384};
 
 // ---------------------------------------------------------------------
-// 256-битная модульная арифметика (P-256: поле p и порядок n).
-// Умножение — double-and-add по битам публичного множителя: медленно,
-// но просто и проверяемо; для verify этого достаточно.
+// Модульная арифметика ECDSA (P-256: 4 лимба, P-384: 6 лимбов; поле p
+// и порядок n). Умножение — double-and-add по битам публичного
+// множителя: медленно, но просто и проверяемо; для verify этого
+// достаточно. Секретных операндов нет, constant-time не обещается.
 // ---------------------------------------------------------------------
 
-type U256 = [u64; 4]; // little-endian limbs
+type Uint<const N: usize> = [u64; N]; // little-endian limbs
 
-const P256_P: U256 = [
-    0xffffffffffffffff,
-    0x00000000ffffffff,
-    0x0000000000000000,
-    0xffffffff00000001,
-];
-const P256_N: U256 = [
-    0xf3b9cac2fc632551,
-    0xbce6faada7179e84,
-    0xffffffffffffffff,
-    0xffffffff00000000,
-];
-const P256_B: U256 = [
-    0x3bce3c3e27d2604b,
-    0x651d06b0cc53b0f6,
-    0xb3ebbd55769886bc,
-    0x5ac635d8aa3a93e7,
-];
-const P256_GX: U256 = [
-    0xf4a13945d898c296,
-    0x77037d812deb33a0,
-    0xf8bce6e563a440f2,
-    0x6b17d1f2e12c4247,
-];
-const P256_GY: U256 = [
-    0xcbb6406837bf51f5,
-    0x2bce33576b315ece,
-    0x8ee7eb4a7c0f9e16,
-    0x4fe342e2fe1a7f9b,
-];
+struct Curve<const N: usize> {
+    p: Uint<N>,
+    n: Uint<N>,
+    b: Uint<N>,
+    gx: Uint<N>,
+    gy: Uint<N>,
+}
 
-fn cmp256(a: &U256, b: &U256) -> core::cmp::Ordering {
-    for i in (0..4).rev() {
+// Параметры FIPS 186-5 / SEC 2; у обеих кривых a = -3.
+const P256: Curve<4> = Curve {
+    p: [
+        0xffffffffffffffff,
+        0x00000000ffffffff,
+        0x0000000000000000,
+        0xffffffff00000001,
+    ],
+    n: [
+        0xf3b9cac2fc632551,
+        0xbce6faada7179e84,
+        0xffffffffffffffff,
+        0xffffffff00000000,
+    ],
+    b: [
+        0x3bce3c3e27d2604b,
+        0x651d06b0cc53b0f6,
+        0xb3ebbd55769886bc,
+        0x5ac635d8aa3a93e7,
+    ],
+    gx: [
+        0xf4a13945d898c296,
+        0x77037d812deb33a0,
+        0xf8bce6e563a440f2,
+        0x6b17d1f2e12c4247,
+    ],
+    gy: [
+        0xcbb6406837bf51f5,
+        0x2bce33576b315ece,
+        0x8ee7eb4a7c0f9e16,
+        0x4fe342e2fe1a7f9b,
+    ],
+};
+
+const P384: Curve<6> = Curve {
+    // p = 2^384 - 2^128 - 2^96 + 2^32 - 1
+    p: [
+        0x00000000ffffffff,
+        0xffffffff00000000,
+        0xfffffffffffffffe,
+        0xffffffffffffffff,
+        0xffffffffffffffff,
+        0xffffffffffffffff,
+    ],
+    n: [
+        0xecec196accc52973,
+        0x581a0db248b0a77a,
+        0xc7634d81f4372ddf,
+        0xffffffffffffffff,
+        0xffffffffffffffff,
+        0xffffffffffffffff,
+    ],
+    b: [
+        0x2a85c8edd3ec2aef,
+        0xc656398d8a2ed19d,
+        0x0314088f5013875a,
+        0x181d9c6efe814112,
+        0x988e056be3f82d19,
+        0xb3312fa7e23ee7e4,
+    ],
+    gx: [
+        0x3a545e3872760ab7,
+        0x5502f25dbf55296c,
+        0x59f741e082542a38,
+        0x6e1d3b628ba79b98,
+        0x8eb1c71ef320ad74,
+        0xaa87ca22be8b0537,
+    ],
+    gy: [
+        0x7a431d7c90ea0e5f,
+        0x0a60b1ce1d7e819d,
+        0xe9da3113b5f0b8c0,
+        0xf8f41dbd289a147c,
+        0x5d9e98bf9292dc29,
+        0x3617de4a96262c6f,
+    ],
+};
+
+fn cmp<const N: usize>(a: &Uint<N>, b: &Uint<N>) -> core::cmp::Ordering {
+    for i in (0..N).rev() {
         match a[i].cmp(&b[i]) {
             core::cmp::Ordering::Equal => {}
             other => return other,
@@ -68,15 +128,15 @@ fn cmp256(a: &U256, b: &U256) -> core::cmp::Ordering {
     core::cmp::Ordering::Equal
 }
 
-fn is_zero(a: &U256) -> bool {
+fn is_zero<const N: usize>(a: &Uint<N>) -> bool {
     a.iter().all(|&x| x == 0)
 }
 
 /// a - b, требует a >= b.
-fn sub256(a: &U256, b: &U256) -> U256 {
-    let mut out = [0u64; 4];
+fn sub<const N: usize>(a: &Uint<N>, b: &Uint<N>) -> Uint<N> {
+    let mut out = [0u64; N];
     let mut borrow = false;
-    for i in 0..4 {
+    for i in 0..N {
         let (v, b1) = a[i].overflowing_sub(b[i]);
         let (v, b2) = v.overflowing_sub(borrow as u64);
         out[i] = v;
@@ -86,38 +146,38 @@ fn sub256(a: &U256, b: &U256) -> U256 {
 }
 
 /// (a + b) mod m, требует a, b < m.
-fn addmod(a: &U256, b: &U256, m: &U256) -> U256 {
-    let mut out = [0u64; 4];
+fn addmod<const N: usize>(a: &Uint<N>, b: &Uint<N>, m: &Uint<N>) -> Uint<N> {
+    let mut out = [0u64; N];
     let mut carry = false;
-    for i in 0..4 {
+    for i in 0..N {
         let (v, c1) = a[i].overflowing_add(b[i]);
         let (v, c2) = v.overflowing_add(carry as u64);
         out[i] = v;
         carry = c1 || c2;
     }
-    if carry || cmp256(&out, m) != core::cmp::Ordering::Less {
-        out = sub256(&out, m);
+    if carry || cmp(&out, m) != core::cmp::Ordering::Less {
+        out = sub(&out, m);
     }
     out
 }
 
 /// (a - b) mod m, требует a, b < m.
-fn submod(a: &U256, b: &U256, m: &U256) -> U256 {
-    if cmp256(a, b) == core::cmp::Ordering::Less {
+fn submod<const N: usize>(a: &Uint<N>, b: &Uint<N>, m: &Uint<N>) -> Uint<N> {
+    if cmp(a, b) == core::cmp::Ordering::Less {
         // a + (m - b); оба слагаемых < m, сумма < 2m.
-        addmod(a, &sub256(m, b), m)
+        addmod(a, &sub(m, b), m)
     } else {
-        sub256(a, b)
+        sub(a, b)
     }
 }
 
-fn mulmod(a: &U256, b: &U256, m: &U256) -> U256 {
-    let mut result = [0u64; 4];
+fn mulmod<const N: usize>(a: &Uint<N>, b: &Uint<N>, m: &Uint<N>) -> Uint<N> {
+    let mut result = [0u64; N];
     let mut cur = *a;
-    if cmp256(&cur, m) != core::cmp::Ordering::Less {
-        cur = sub256(&cur, m);
+    if cmp(&cur, m) != core::cmp::Ordering::Less {
+        cur = sub(&cur, m);
     }
-    for i in 0..4 {
+    for i in 0..N {
         for bit in 0..64 {
             if (b[i] >> bit) & 1 == 1 {
                 result = addmod(&result, &cur, m);
@@ -128,10 +188,11 @@ fn mulmod(a: &U256, b: &U256, m: &U256) -> U256 {
     result
 }
 
-fn powmod(base: &U256, exp: &U256, m: &U256) -> U256 {
-    let mut result = [1u64, 0, 0, 0];
+fn powmod<const N: usize>(base: &Uint<N>, exp: &Uint<N>, m: &Uint<N>) -> Uint<N> {
+    let mut result = [0u64; N];
+    result[0] = 1;
     let mut cur = *base;
-    for i in 0..4 {
+    for i in 0..N {
         for bit in 0..64 {
             if (exp[i] >> bit) & 1 == 1 {
                 result = mulmod(&result, &cur, m);
@@ -143,196 +204,238 @@ fn powmod(base: &U256, exp: &U256, m: &U256) -> U256 {
 }
 
 /// Обратный элемент по простому модулю m (Ферма: a^(m-2)); None при a = 0.
-fn invmod(a: &U256, m: &U256) -> Option<U256> {
+fn invmod<const N: usize>(a: &Uint<N>, m: &Uint<N>) -> Option<Uint<N>> {
     if is_zero(a) {
         return None;
     }
-    Some(powmod(a, &sub256(m, &[2, 0, 0, 0]), m))
+    let mut two = [0u64; N];
+    two[0] = 2;
+    Some(powmod(a, &sub(m, &two), m))
 }
 
-fn from_be(bytes: &[u8; 32]) -> U256 {
-    let mut out = [0u64; 4];
-    for i in 0..4 {
-        let mut limb = [0u8; 8];
-        limb.copy_from_slice(&bytes[24 - 8 * i..32 - 8 * i]);
-        out[i] = u64::from_be_bytes(limb);
+/// Big-endian байты (не длиннее 8*N) в Uint; короткие входы дополняются
+/// нулями слева, как целое число.
+fn from_be<const N: usize>(bytes: &[u8]) -> Uint<N> {
+    debug_assert!(bytes.len() <= 8 * N);
+    let mut out = [0u64; N];
+    for (i, &byte) in bytes.iter().rev().enumerate() {
+        out[i / 8] |= (byte as u64) << (8 * (i % 8));
     }
     out
 }
 
 // ---------------------------------------------------------------------
-// P-256 в якобиановых координатах (a = -3).
+// Точки в якобиановых координатах (a = -3 у обеих кривых).
 // ---------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
-struct Point {
-    x: U256,
-    y: U256,
-    z: U256, // z = 0 — точка на бесконечности
+struct Point<const N: usize> {
+    x: Uint<N>,
+    y: Uint<N>,
+    z: Uint<N>, // z = 0 — точка на бесконечности
 }
 
-const INFINITY: Point = Point { x: [0; 4], y: [1, 0, 0, 0], z: [0; 4] };
-
-fn fe_add(a: &U256, b: &U256) -> U256 {
-    addmod(a, b, &P256_P)
-}
-fn fe_sub(a: &U256, b: &U256) -> U256 {
-    submod(a, b, &P256_P)
-}
-fn fe_mul(a: &U256, b: &U256) -> U256 {
-    mulmod(a, b, &P256_P)
-}
-fn fe_sqr(a: &U256) -> U256 {
-    mulmod(a, a, &P256_P)
+fn infinity<const N: usize>() -> Point<N> {
+    let mut y = [0u64; N];
+    y[0] = 1;
+    Point { x: [0; N], y, z: [0; N] }
 }
 
-fn point_double(p: &Point) -> Point {
+fn fe_add<const N: usize>(c: &Curve<N>, a: &Uint<N>, b: &Uint<N>) -> Uint<N> {
+    addmod(a, b, &c.p)
+}
+fn fe_sub<const N: usize>(c: &Curve<N>, a: &Uint<N>, b: &Uint<N>) -> Uint<N> {
+    submod(a, b, &c.p)
+}
+fn fe_mul<const N: usize>(c: &Curve<N>, a: &Uint<N>, b: &Uint<N>) -> Uint<N> {
+    mulmod(a, b, &c.p)
+}
+fn fe_sqr<const N: usize>(c: &Curve<N>, a: &Uint<N>) -> Uint<N> {
+    mulmod(a, a, &c.p)
+}
+
+fn point_double<const N: usize>(c: &Curve<N>, p: &Point<N>) -> Point<N> {
     if is_zero(&p.z) || is_zero(&p.y) {
-        return INFINITY;
+        return infinity();
     }
     // delta = Z^2, gamma = Y^2, beta = X*gamma,
     // alpha = 3*(X-delta)*(X+delta)  (a = -3)
-    let delta = fe_sqr(&p.z);
-    let gamma = fe_sqr(&p.y);
-    let beta = fe_mul(&p.x, &gamma);
+    let delta = fe_sqr(c, &p.z);
+    let gamma = fe_sqr(c, &p.y);
+    let beta = fe_mul(c, &p.x, &gamma);
     let alpha = {
-        let t = fe_mul(&fe_sub(&p.x, &delta), &fe_add(&p.x, &delta));
-        fe_add(&fe_add(&t, &t), &t)
+        let t = fe_mul(c, &fe_sub(c, &p.x, &delta), &fe_add(c, &p.x, &delta));
+        fe_add(c, &fe_add(c, &t, &t), &t)
     };
     // X' = alpha^2 - 8*beta
-    let beta2 = fe_add(&beta, &beta);
-    let beta4 = fe_add(&beta2, &beta2);
-    let beta8 = fe_add(&beta4, &beta4);
-    let x3 = fe_sub(&fe_sqr(&alpha), &beta8);
+    let beta2 = fe_add(c, &beta, &beta);
+    let beta4 = fe_add(c, &beta2, &beta2);
+    let beta8 = fe_add(c, &beta4, &beta4);
+    let x3 = fe_sub(c, &fe_sqr(c, &alpha), &beta8);
     // Z' = (Y+Z)^2 - gamma - delta
-    let z3 = fe_sub(&fe_sub(&fe_sqr(&fe_add(&p.y, &p.z)), &gamma), &delta);
+    let z3 = fe_sub(c, &fe_sub(c, &fe_sqr(c, &fe_add(c, &p.y, &p.z)), &gamma), &delta);
     // Y' = alpha*(4*beta - X') - 8*gamma^2
-    let gamma2 = fe_sqr(&gamma);
-    let gamma2x2 = fe_add(&gamma2, &gamma2);
-    let gamma2x4 = fe_add(&gamma2x2, &gamma2x2);
-    let gamma8 = fe_add(&gamma2x4, &gamma2x4); // 8*gamma^2
-    let y3 = fe_sub(&fe_mul(&alpha, &fe_sub(&beta4, &x3)), &gamma8);
+    let gamma2 = fe_sqr(c, &gamma);
+    let gamma2x2 = fe_add(c, &gamma2, &gamma2);
+    let gamma2x4 = fe_add(c, &gamma2x2, &gamma2x2);
+    let gamma8 = fe_add(c, &gamma2x4, &gamma2x4); // 8*gamma^2
+    let y3 = fe_sub(c, &fe_mul(c, &alpha, &fe_sub(c, &beta4, &x3)), &gamma8);
     Point { x: x3, y: y3, z: z3 }
 }
 
-fn point_add(p: &Point, q: &Point) -> Point {
+fn point_add<const N: usize>(c: &Curve<N>, p: &Point<N>, q: &Point<N>) -> Point<N> {
     if is_zero(&p.z) {
         return *q;
     }
     if is_zero(&q.z) {
         return *p;
     }
-    let z1z1 = fe_sqr(&p.z);
-    let z2z2 = fe_sqr(&q.z);
-    let u1 = fe_mul(&p.x, &z2z2);
-    let u2 = fe_mul(&q.x, &z1z1);
-    let s1 = fe_mul(&fe_mul(&p.y, &q.z), &z2z2);
-    let s2 = fe_mul(&fe_mul(&q.y, &p.z), &z1z1);
+    let z1z1 = fe_sqr(c, &p.z);
+    let z2z2 = fe_sqr(c, &q.z);
+    let u1 = fe_mul(c, &p.x, &z2z2);
+    let u2 = fe_mul(c, &q.x, &z1z1);
+    let s1 = fe_mul(c, &fe_mul(c, &p.y, &q.z), &z2z2);
+    let s2 = fe_mul(c, &fe_mul(c, &q.y, &p.z), &z1z1);
     if u1 == u2 {
         if s1 != s2 {
-            return INFINITY; // P + (-P)
+            return infinity(); // P + (-P)
         }
-        return point_double(p);
+        return point_double(c, p);
     }
-    let h = fe_sub(&u2, &u1);
-    let h2 = fe_add(&h, &h);
-    let i = fe_sqr(&h2);
-    let j = fe_mul(&h, &i);
+    let h = fe_sub(c, &u2, &u1);
+    let h2 = fe_add(c, &h, &h);
+    let i = fe_sqr(c, &h2);
+    let j = fe_mul(c, &h, &i);
     let r = {
-        let t = fe_sub(&s2, &s1);
-        fe_add(&t, &t)
+        let t = fe_sub(c, &s2, &s1);
+        fe_add(c, &t, &t)
     };
-    let v = fe_mul(&u1, &i);
-    let x3 = fe_sub(&fe_sub(&fe_sqr(&r), &j), &fe_add(&v, &v));
+    let v = fe_mul(c, &u1, &i);
+    let x3 = fe_sub(c, &fe_sub(c, &fe_sqr(c, &r), &j), &fe_add(c, &v, &v));
     let y3 = {
-        let t = fe_mul(&s1, &j);
-        fe_sub(&fe_mul(&r, &fe_sub(&v, &x3)), &fe_add(&t, &t))
+        let t = fe_mul(c, &s1, &j);
+        fe_sub(c, &fe_mul(c, &r, &fe_sub(c, &v, &x3)), &fe_add(c, &t, &t))
     };
     let z3 = {
-        let t = fe_sub(&fe_sub(&fe_sqr(&fe_add(&p.z, &q.z)), &z1z1), &z2z2);
-        fe_mul(&t, &h)
+        let t = fe_sub(c, &fe_sub(c, &fe_sqr(c, &fe_add(c, &p.z, &q.z)), &z1z1), &z2z2);
+        fe_mul(c, &t, &h)
     };
     Point { x: x3, y: y3, z: z3 }
 }
 
-fn scalar_mul(k: &U256, p: &Point) -> Point {
-    let mut result = INFINITY;
-    for i in (0..4).rev() {
+fn scalar_mul<const N: usize>(c: &Curve<N>, k: &Uint<N>, p: &Point<N>) -> Point<N> {
+    let mut result = infinity();
+    for i in (0..N).rev() {
         for bit in (0..64).rev() {
-            result = point_double(&result);
+            result = point_double(c, &result);
             if (k[i] >> bit) & 1 == 1 {
-                result = point_add(&result, p);
+                result = point_add(c, &result, p);
             }
         }
     }
     result
 }
 
-fn on_curve(x: &U256, y: &U256) -> bool {
+fn on_curve<const N: usize>(c: &Curve<N>, x: &Uint<N>, y: &Uint<N>) -> bool {
     // y^2 == x^3 - 3x + b (mod p)
-    let lhs = fe_sqr(y);
-    let x3 = fe_mul(&fe_sqr(x), x);
-    let three_x = fe_add(&fe_add(x, x), x);
-    let rhs = fe_add(&fe_sub(&x3, &three_x), &P256_B);
+    let lhs = fe_sqr(c, y);
+    let x3 = fe_mul(c, &fe_sqr(c, x), x);
+    let three_x = fe_add(c, &fe_add(c, x, x), x);
+    let rhs = fe_add(c, &fe_sub(c, &x3, &three_x), &c.b);
     lhs == rhs
 }
 
+/// ECDSA verify по готовому дайджесту (FIPS 186-5 §6.4): `public_key`
+/// — несжатая точка SEC 1 (`0x04 || X || Y`), `e` — левые
+/// `bitlen(n)` бит дайджеста (у P-256/P-384 bitlen n ровно 256/384,
+/// поэтому это первые 32/48 байт либо весь короткий дайджест).
+/// Любой malformed вход — `false`, частичного зачёта нет.
+fn ecdsa_verify<const N: usize>(
+    c: &Curve<N>,
+    public_key: &[u8],
+    digest: &[u8],
+    r: &Uint<N>,
+    s: &Uint<N>,
+) -> bool {
+    let coord = 8 * N;
+    if public_key.len() != 1 + 2 * coord || public_key[0] != 0x04 {
+        return false;
+    }
+    let qx = from_be::<N>(&public_key[1..1 + coord]);
+    let qy = from_be::<N>(&public_key[1 + coord..]);
+    if cmp(&qx, &c.p) != core::cmp::Ordering::Less
+        || cmp(&qy, &c.p) != core::cmp::Ordering::Less
+        || !on_curve(c, &qx, &qy)
+    {
+        return false;
+    }
+    let mut one = [0u64; N];
+    one[0] = 1;
+    if cmp(r, &one) == core::cmp::Ordering::Less
+        || cmp(r, &c.n) != core::cmp::Ordering::Less
+        || cmp(s, &one) == core::cmp::Ordering::Less
+        || cmp(s, &c.n) != core::cmp::Ordering::Less
+    {
+        return false;
+    }
+    let e = from_be::<N>(&digest[..digest.len().min(coord)]);
+    let Some(w) = invmod(s, &c.n) else { return false };
+    let u1 = mulmod(&e, &w, &c.n);
+    let u2 = mulmod(r, &w, &c.n);
+    let g = Point { x: c.gx, y: c.gy, z: one };
+    let q = Point { x: qx, y: qy, z: one };
+    let point = point_add(c, &scalar_mul(c, &u1, &g), &scalar_mul(c, &u2, &q));
+    if is_zero(&point.z) {
+        return false;
+    }
+    let Some(z_inv) = invmod(&point.z, &c.p) else { return false };
+    let x_affine = fe_mul(c, &point.x, &fe_sqr(c, &z_inv));
+    // x mod n: у обеих кривых x < p < 2n, достаточно одного вычитания.
+    let v = if cmp(&x_affine, &c.n) != core::cmp::Ordering::Less {
+        sub(&x_affine, &c.n)
+    } else {
+        x_affine
+    };
+    v == *r
+}
+
 /// ECDSA P-256 / SHA-256 verify. `public_key` — несжатая точка SEC 1
-/// (`0x04 || X || Y`, 65 байт), `signature` — `r || s` (64 байта,
-/// формат TLS 1.3). Любой malformed вход — `false`, частичного
-/// зачёта нет.
+/// (`0x04 || X || Y`, 65 байт), `signature` — `r || s` (64 байта).
 pub fn ecdsa_p256_sha256_verify(
     public_key: &[u8; 65],
     message: &[u8],
     signature: &[u8; 64],
 ) -> bool {
-    if public_key[0] != 0x04 {
-        return false;
-    }
-    let qx = from_be(public_key[1..33].try_into().unwrap());
-    let qy = from_be(public_key[33..65].try_into().unwrap());
-    if cmp256(&qx, &P256_P) != core::cmp::Ordering::Less
-        || cmp256(&qy, &P256_P) != core::cmp::Ordering::Less
-        || !on_curve(&qx, &qy)
-    {
-        return false;
-    }
-    let r = from_be(signature[..32].try_into().unwrap());
-    let s = from_be(signature[32..].try_into().unwrap());
-    let one = [1u64, 0, 0, 0];
-    if cmp256(&r, &one) == core::cmp::Ordering::Less
-        || cmp256(&r, &P256_N) != core::cmp::Ordering::Less
-        || cmp256(&s, &one) == core::cmp::Ordering::Less
-        || cmp256(&s, &P256_N) != core::cmp::Ordering::Less
-    {
-        return false;
-    }
     let Some(digest) = sha256(message) else { return false };
-    let e = from_be(&digest);
-    let Some(w) = invmod(&s, &P256_N) else { return false };
-    let u1 = mulmod(&e, &w, &P256_N);
-    let u2 = mulmod(&r, &w, &P256_N);
-    let g = Point { x: P256_GX, y: P256_GY, z: one };
-    let q = Point { x: qx, y: qy, z: one };
-    let point = point_add(&scalar_mul(&u1, &g), &scalar_mul(&u2, &q));
-    if is_zero(&point.z) {
-        return false;
-    }
-    let Some(z_inv) = invmod(&point.z, &P256_P) else { return false };
-    let x_affine = fe_mul(&point.x, &fe_sqr(&z_inv));
-    // x mod n: x < p < 2n, достаточно одного вычитания.
-    let v = if cmp256(&x_affine, &P256_N) != core::cmp::Ordering::Less {
-        sub256(&x_affine, &P256_N)
-    } else {
-        x_affine
-    };
-    v == r
+    ecdsa_verify(
+        &P256,
+        public_key,
+        &digest,
+        &from_be::<4>(&signature[..32]),
+        &from_be::<4>(&signature[32..]),
+    )
+}
+
+/// ECDSA P-384 / SHA-384 verify. `public_key` — несжатая точка SEC 1
+/// (`0x04 || X || Y`, 97 байт), `signature` — `r || s` (96 байт).
+pub fn ecdsa_p384_sha384_verify(
+    public_key: &[u8; 97],
+    message: &[u8],
+    signature: &[u8; 96],
+) -> bool {
+    ecdsa_verify(
+        &P384,
+        public_key,
+        &sha384(message),
+        &from_be::<6>(&signature[..48]),
+        &from_be::<6>(&signature[48..]),
+    )
 }
 
 /// Строгий DER-разбор `SEQUENCE { INTEGER r, INTEGER s }` (X.509):
 /// минимальные длины, INTEGER неотрицателен и минимален, лишних
-/// байтов нет. Возвращает `r || s`.
-fn ecdsa_der_to_raw(der: &[u8]) -> Option<[u8; 64]> {
+/// байтов нет, значение влезает в координату кривой.
+fn ecdsa_der_parse<const N: usize>(der: &[u8]) -> Option<(Uint<N>, Uint<N>)> {
     fn read_len(input: &[u8], pos: &mut usize) -> Option<usize> {
         let first = *input.get(*pos)?;
         *pos += 1;
@@ -350,13 +453,13 @@ fn ecdsa_der_to_raw(der: &[u8]) -> Option<[u8; 64]> {
         }
         Some(len)
     }
-    fn read_int(input: &[u8], pos: &mut usize) -> Option<[u8; 32]> {
+    fn read_int<const N: usize>(input: &[u8], pos: &mut usize) -> Option<Uint<N>> {
         if *input.get(*pos)? != 0x02 {
             return None;
         }
         *pos += 1;
         let len = read_len(input, pos)?;
-        if len == 0 || len > 33 || *pos + len > input.len() {
+        if len == 0 || len > 8 * N + 1 || *pos + len > input.len() {
             return None;
         }
         let bytes = &input[*pos..*pos + len];
@@ -373,12 +476,10 @@ fn ecdsa_der_to_raw(der: &[u8]) -> Option<[u8; 64]> {
         } else {
             bytes
         };
-        if value.len() > 32 {
+        if value.len() > 8 * N {
             return None;
         }
-        let mut out = [0u8; 32];
-        out[32 - value.len()..].copy_from_slice(value);
-        Some(out)
+        Some(from_be::<N>(value))
     }
     if der.first() != Some(&0x30) {
         return None;
@@ -388,27 +489,65 @@ fn ecdsa_der_to_raw(der: &[u8]) -> Option<[u8; 64]> {
     if pos + total != der.len() {
         return None;
     }
-    let r = read_int(der, &mut pos)?;
-    let s = read_int(der, &mut pos)?;
+    let r = read_int::<N>(der, &mut pos)?;
+    let s = read_int::<N>(der, &mut pos)?;
     if pos != der.len() {
         return None;
     }
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&r);
-    out[32..].copy_from_slice(&s);
-    Some(out)
+    Some((r, s))
 }
 
-/// ECDSA P-256 / SHA-256 verify с DER-подписью (формат X.509).
+/// ECDSA P-256 / SHA-256 verify с DER-подписью (формат X.509 и
+/// TLS 1.3 CertificateVerify).
 pub fn ecdsa_p256_sha256_verify_der(
     public_key: &[u8; 65],
     message: &[u8],
     der_signature: &[u8],
 ) -> bool {
-    match ecdsa_der_to_raw(der_signature) {
-        Some(raw) => ecdsa_p256_sha256_verify(public_key, message, &raw),
+    let (Some((r, s)), Some(digest)) = (ecdsa_der_parse::<4>(der_signature), sha256(message))
+    else {
+        return false;
+    };
+    ecdsa_verify(&P256, public_key, &digest, &r, &s)
+}
+
+/// ECDSA P-384 / SHA-384 verify с DER-подписью (формат X.509 и
+/// TLS 1.3 CertificateVerify `ecdsa_secp384r1_sha384`, 0x0503).
+pub fn ecdsa_p384_sha384_verify_der(
+    public_key: &[u8; 97],
+    message: &[u8],
+    der_signature: &[u8],
+) -> bool {
+    match ecdsa_der_parse::<6>(der_signature) {
+        Some((r, s)) => ecdsa_verify(&P384, public_key, &sha384(message), &r, &s),
         None => false,
     }
+}
+
+/// Кросс-пара для цепочек X.509: ключ P-256, подпись ecdsa-with-SHA384
+/// (дайджест усекается до левых 256 бит, FIPS 186-5 §6.4).
+pub(crate) fn ecdsa_p256_sha384_verify_der(
+    public_key: &[u8; 65],
+    message: &[u8],
+    der_signature: &[u8],
+) -> bool {
+    match ecdsa_der_parse::<4>(der_signature) {
+        Some((r, s)) => ecdsa_verify(&P256, public_key, &sha384(message), &r, &s),
+        None => false,
+    }
+}
+
+/// Кросс-пара для цепочек X.509: ключ P-384, подпись ecdsa-with-SHA256.
+pub(crate) fn ecdsa_p384_sha256_verify_der(
+    public_key: &[u8; 97],
+    message: &[u8],
+    der_signature: &[u8],
+) -> bool {
+    let (Some((r, s)), Some(digest)) = (ecdsa_der_parse::<6>(der_signature), sha256(message))
+    else {
+        return false;
+    };
+    ecdsa_verify(&P384, public_key, &digest, &r, &s)
 }
 
 // ---------------------------------------------------------------------

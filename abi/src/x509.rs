@@ -9,10 +9,13 @@
 //! Profile (anything outside it is refused, never silently accepted):
 //! * X.509 v3 only, DER ≤ [`MAX_DER`] bytes per certificate, path
 //!   length ≤ [`MAX_CHAIN`] certificates including leaf and anchor;
-//! * signature algorithms: ECDSA P-256/SHA-256, RSA PKCS#1 v1.5/
-//!   SHA-256, RSA-PSS/SHA-256/MGF1-SHA-256 (parameters parsed, salt
-//!   length enforced), Ed25519. No SHA-1, no P-384/SHA-384 yet;
-//! * subject public keys: EC P-256, RSA 2048..=4096, Ed25519;
+//! * signature algorithms: ECDSA with SHA-256 or SHA-384 (issuer key
+//!   P-256 or P-384, any pairing: the OID names the hash, not the
+//!   curve), RSA PKCS#1 v1.5/SHA-256, RSA-PSS/SHA-256/MGF1-SHA-256
+//!   (parameters parsed, salt length enforced), Ed25519. No SHA-1,
+//!   no SHA-512, no P-521;
+//! * subject public keys: EC P-256, EC P-384, RSA 2048..=4096,
+//!   Ed25519;
 //! * basicConstraints CA/pathLen, keyUsage, extKeyUsage (serverAuth),
 //!   subjectAltName are processed; an unknown critical extension, or
 //!   a known-but-unprocessed one (nameConstraints, policy*,
@@ -32,10 +35,11 @@
 //! mapping. A certificate that needs them is refused, not waved
 //! through.
 
-use crate::crypto::{
-    ecdsa_p256_sha256_verify_der, ed25519_verify, rsa_pkcs1v15_sha256_verify,
-    rsa_pss_sha256_verify,
+use crate::crypto::sig::{
+    ecdsa_p256_sha256_verify_der, ecdsa_p256_sha384_verify_der, ecdsa_p384_sha256_verify_der,
+    ecdsa_p384_sha384_verify_der,
 };
+use crate::crypto::{ed25519_verify, rsa_pkcs1v15_sha256_verify, rsa_pss_sha256_verify};
 use core::fmt::{self, Display};
 
 /// Maximum DER size of one certificate.
@@ -83,6 +87,7 @@ const OID_ANY_EKU: &[u8] = &[0x55, 0x1d, 0x25, 0x00]; // 2.5.29.37.0
 
 // Algorithm OIDs (DER content bytes).
 const OID_ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+const OID_ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 const OID_RSA_PKCS1_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b];
 const OID_RSA_PSS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a];
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
@@ -90,6 +95,7 @@ const OID_MGF1: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x08];
 const OID_SHA256: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01];
 const OID_EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
 const OID_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+const OID_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22]; // 1.3.132.0.34
 const OID_ED25519: &[u8] = &[0x2b, 0x65, 0x70];
 
 /// Why a certificate or path was refused. Every variant is a hard
@@ -233,6 +239,8 @@ impl Calendar {
 pub enum PublicKey<'a> {
     /// Uncompressed SEC 1 point `0x04 || X || Y`.
     EcP256([u8; 65]),
+    /// Uncompressed SEC 1 point `0x04 || X || Y` on P-384.
+    EcP384([u8; 97]),
     /// RSA modulus (no leading zero) and exponent, big-endian.
     Rsa { modulus: &'a [u8], exponent: &'a [u8] },
     Ed25519([u8; 32]),
@@ -241,7 +249,10 @@ pub enum PublicKey<'a> {
 /// Signature algorithm of a certificate (inner and outer must agree).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignatureAlgorithm {
-    EcdsaP256Sha256,
+    /// ecdsa-with-SHA256; issuer key may be P-256 or P-384.
+    EcdsaSha256,
+    /// ecdsa-with-SHA384; issuer key may be P-256 or P-384.
+    EcdsaSha384,
     RsaPkcs1Sha256,
     RsaPssSha256 { salt_len: u16 },
     Ed25519,
@@ -490,12 +501,16 @@ fn small_uint(raw: &[u8]) -> Option<u16> {
 fn signature_algorithm(data: &[u8]) -> Result<SignatureAlgorithm, Error> {
     let (oid, params) = algorithm_id(data)?;
     match oid {
-        OID_ECDSA_SHA256 => {
+        OID_ECDSA_SHA256 | OID_ECDSA_SHA384 => {
             // RFC 5758: parameters MUST be absent.
             if params.is_some() {
                 return Err(Error::UnsupportedAlgorithm);
             }
-            Ok(SignatureAlgorithm::EcdsaP256Sha256)
+            Ok(if oid == OID_ECDSA_SHA256 {
+                SignatureAlgorithm::EcdsaSha256
+            } else {
+                SignatureAlgorithm::EcdsaSha384
+            })
         }
         OID_RSA_PKCS1_SHA256 => {
             if !params_absent_or_null(params) {
@@ -530,14 +545,25 @@ fn spki<'a>(data: &'a [u8]) -> Result<PublicKey<'a>, Error> {
             let Some((OID_TAG, curve)) = params else {
                 return Err(Error::UnsupportedAlgorithm);
             };
-            if curve != OID_P256 {
-                return Err(Error::UnsupportedAlgorithm);
+            match curve {
+                OID_P256 => {
+                    let point: [u8; 65] =
+                        raw.try_into().map_err(|_| Error::UnsupportedKey)?;
+                    if point[0] != 0x04 {
+                        return Err(Error::UnsupportedKey);
+                    }
+                    Ok(PublicKey::EcP256(point))
+                }
+                OID_P384 => {
+                    let point: [u8; 97] =
+                        raw.try_into().map_err(|_| Error::UnsupportedKey)?;
+                    if point[0] != 0x04 {
+                        return Err(Error::UnsupportedKey);
+                    }
+                    Ok(PublicKey::EcP384(point))
+                }
+                _ => Err(Error::UnsupportedAlgorithm),
             }
-            let point: [u8; 65] = raw.try_into().map_err(|_| Error::UnsupportedKey)?;
-            if point[0] != 0x04 {
-                return Err(Error::UnsupportedKey);
-            }
-            Ok(PublicKey::EcP256(point))
         }
         OID_RSA_ENCRYPTION | OID_RSA_PSS => {
             if oid == OID_RSA_ENCRYPTION {
@@ -1263,8 +1289,20 @@ impl Certificate<'_> {
     /// самоподписанности корней бандла; доверие даёт не это, а источник).
     pub fn verify_signature_by(&self, issuer: &Certificate<'_>) -> bool {
         match (self.signature_algorithm, issuer.spki) {
-            (SignatureAlgorithm::EcdsaP256Sha256, PublicKey::EcP256(point)) => {
+            (SignatureAlgorithm::EcdsaSha256, PublicKey::EcP256(point)) => {
                 ecdsa_p256_sha256_verify_der(&point, self.tbs, self.signature)
+            }
+            (SignatureAlgorithm::EcdsaSha384, PublicKey::EcP384(point)) => {
+                ecdsa_p384_sha384_verify_der(&point, self.tbs, self.signature)
+            }
+            // Cross pairings occur in real chains (P-384 CA signing
+            // with SHA-256, P-256 CA with SHA-384): the signature OID
+            // fixes the hash, the issuer key fixes the curve.
+            (SignatureAlgorithm::EcdsaSha256, PublicKey::EcP384(point)) => {
+                ecdsa_p384_sha256_verify_der(&point, self.tbs, self.signature)
+            }
+            (SignatureAlgorithm::EcdsaSha384, PublicKey::EcP256(point)) => {
+                ecdsa_p256_sha384_verify_der(&point, self.tbs, self.signature)
             }
             (
                 SignatureAlgorithm::RsaPkcs1Sha256,

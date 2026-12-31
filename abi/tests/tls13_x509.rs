@@ -19,6 +19,9 @@ fn fixture(name: &str) -> Vec<u8> {
         "ed-root" => include_str!("fixtures/x509/ed-root.der.b64"),
         "ed-leaf" => include_str!("fixtures/x509/ed-leaf.der.b64"),
         "other-root" => include_str!("fixtures/x509/other-root.der.b64"),
+        "p384-root" => include_str!("fixtures/x509/p384-root.der.b64"),
+        "p384-inter" => include_str!("fixtures/x509/p384-inter.der.b64"),
+        "p384-leaf" => include_str!("fixtures/x509/p384-leaf.der.b64"),
         other => panic!("unknown fixture {other}"),
     };
     unbase64(text)
@@ -132,4 +135,24 @@ fn wrong_name_unknown_root_and_empty_inputs_refuse() {
         validator.validate(chain, "api.example.test", 2_082_758_401),
         Err(())
     );
+}
+
+#[test]
+fn p384_chain_through_tls_validator_yields_p384_leaf_spki() {
+    // The leaf key handed to CertificateVerify is the P-384 point,
+    // so a 0x0503 ecdsa_secp384r1_sha384 signature can be checked.
+    let (root, inter, leaf) = (
+        fixture("p384-root"),
+        fixture("p384-inter"),
+        fixture("p384-leaf"),
+    );
+    let roots: &[&[u8]] = &[&root];
+    let chain: &[&[u8]] = &[&leaf, &inter];
+    let key = X509Validator::new(roots)
+        .validate(chain, "api.example.test", NOW)
+        .expect("valid P-384 chain must pass the TLS validator");
+    let PublicKey::EcP384(point) = x509::parse(&leaf).unwrap().spki else {
+        panic!("p384-leaf fixture must carry a P-384 SPKI");
+    };
+    assert_eq!(key, LeafKey::EcdsaP384(point));
 }

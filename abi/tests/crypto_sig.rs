@@ -2,7 +2,9 @@
 //!
 //! Sources: Ed25519 — RFC 8032 §7.1 (TEST 1/2); ECDSA P-256 —
 //! RFC 6979 Appendix A.2.5 (SHA-256, message "sample") plus an
-//! OpenSSL 3.0-generated key/signature pair; RSA PKCS#1 v1.5 and
+//! OpenSSL 3.0-generated key/signature pair; ECDSA P-384/SHA-384 —
+//! OpenSSL 3.0-generated pair over the same message, cross-checked
+//! with `openssl dgst -sha384 -verify` (Verified OK); RSA PKCS#1 v1.5 and
 //! RSA-PSS (salt 32, MGF1-SHA-256) — OpenSSL 3.0-generated 2048-bit
 //! key and signatures over the same message, cross-checked with
 //! `openssl dgst -verify` (Verified OK) before embedding. Only public
@@ -11,8 +13,9 @@
 //! signature and key and require rejection.
 
 use abi::crypto::{
-    ecdsa_p256_sha256_verify, ecdsa_p256_sha256_verify_der, ed25519_verify,
-    rsa_pkcs1v15_sha256_verify, rsa_pss_sha256_verify,
+    ecdsa_p256_sha256_verify, ecdsa_p256_sha256_verify_der, ecdsa_p384_sha384_verify,
+    ecdsa_p384_sha384_verify_der, ed25519_verify, rsa_pkcs1v15_sha256_verify,
+    rsa_pss_sha256_verify,
 };
 
 fn unhex(s: &str) -> Vec<u8> {
@@ -152,4 +155,57 @@ fn rsa_pkcs1v15_and_pss_openssl_vectors_and_negatives() {
     assert!(!rsa_pkcs1v15_sha256_verify(&modulus, &exponent, MSG, &too_big));
     too_big[255] = too_big[255].wrapping_add(2);
     assert!(!rsa_pss_sha256_verify(&modulus, &exponent, MSG, &too_big, 32));
+}
+
+#[test]
+fn ecdsa_p384_openssl_raw_and_der_vectors_and_negatives() {
+    // OpenSSL 3.0 P-384 key, SHA-384 signature over MSG (Verified OK
+    // with `openssl dgst -sha384 -verify` before embedding).
+    let pk: [u8; 97] = unhex("0456a7853f6b87a45c376f1a2b1a6c8da1f64a137ec6cd273dc05b191c1f3821d99e7379b900e463e67e459e6c2b9bd7d333d7fb958833505ec268eff3bc99beb5974bc14185f4401cd4988a8589c4aac1087e6f58ee88b482aa36468e557707a9").try_into().unwrap();
+    let raw: [u8; 96] = unhex("36dee4e0375c03d6d04288df61801c8dd6175629051c09966dab7776e8f945787979de7d4fbc287efc17266eadeda29b1a3d2de7d1a39b6251ac9fb3a635944c3c9aafbef38fbb2227178386a164ad30dc24030818869dc60d0c756353a12d34").try_into().unwrap();
+    let der = unhex("3064023036dee4e0375c03d6d04288df61801c8dd6175629051c09966dab7776e8f945787979de7d4fbc287efc17266eadeda29b02301a3d2de7d1a39b6251ac9fb3a635944c3c9aafbef38fbb2227178386a164ad30dc24030818869dc60d0c756353a12d34");
+    assert!(ecdsa_p384_sha384_verify(&pk, MSG, &raw));
+    assert!(ecdsa_p384_sha384_verify_der(&pk, MSG, &der));
+    assert!(!ecdsa_p384_sha384_verify(&pk, b"other", &raw));
+    // Bit flips in r and in s.
+    for at in [47, 95] {
+        let mut bad = raw;
+        bad[at] ^= 1;
+        assert!(!ecdsa_p384_sha384_verify(&pk, MSG, &bad), "raw flip at {at}");
+    }
+    // r = 0, s = 0 and s >= n are out of range.
+    let mut zero_r = raw;
+    zero_r[..48].fill(0);
+    assert!(!ecdsa_p384_sha384_verify(&pk, MSG, &zero_r));
+    let mut zero_s = raw;
+    zero_s[48..].fill(0);
+    assert!(!ecdsa_p384_sha384_verify(&pk, MSG, &zero_s));
+    let mut big_s = raw;
+    big_s[48..].fill(0xff);
+    assert!(!ecdsa_p384_sha384_verify(&pk, MSG, &big_s));
+    // Off-curve, compressed-form and coordinate >= p public keys.
+    let mut bad_pk = pk;
+    bad_pk[96] ^= 1;
+    assert!(!ecdsa_p384_sha384_verify(&bad_pk, MSG, &raw));
+    let mut bad_pk = pk;
+    bad_pk[0] = 0x03;
+    assert!(!ecdsa_p384_sha384_verify(&bad_pk, MSG, &raw));
+    let mut bad_pk = pk;
+    bad_pk[1..49].fill(0xff); // X >= p
+    assert!(!ecdsa_p384_sha384_verify(&bad_pk, MSG, &raw));
+    // Truncated, extended, empty and non-minimal DER must be refused:
+    // a leading zero on r whose next byte has no high bit is not DER.
+    assert!(!ecdsa_p384_sha384_verify_der(&pk, MSG, &der[..der.len() - 1]));
+    let mut extended = der.clone();
+    extended.push(0);
+    assert!(!ecdsa_p384_sha384_verify_der(&pk, MSG, &extended));
+    assert!(!ecdsa_p384_sha384_verify_der(&pk, MSG, &[]));
+    let mut nonminimal = vec![0x30, 0x65, 0x02, 0x31, 0x00];
+    nonminimal.extend_from_slice(&raw[..48]);
+    nonminimal.extend_from_slice(&der[52..]);
+    assert!(!ecdsa_p384_sha384_verify_der(&pk, MSG, &nonminimal));
+    // The P-256 verifier must not accept this key/signature shape:
+    // cross-curve confusion is refused by construction (sizes), and
+    // the DER form parsed as P-256 (r,s > 2^256) is refused too.
+    assert!(!ecdsa_p256_sha256_verify_der(&pk[..65].try_into().unwrap(), MSG, &der));
 }

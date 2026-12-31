@@ -5,9 +5,11 @@
 //! только TLS 1.3, только `TLS_CHACHA20_POLY1305_SHA256` (0x1303),
 //! только x25519 key_share, SNI, ALPN `http/1.1`, signature_algorithms
 //! по возможностям 16.5.2: ed25519 (0x0807), ecdsa_secp256r1_sha256
-//! (0x0403), rsa_pss_rsae_sha256 (0x0804, соль = длина хеша по RFC 8446
-//! §4.2.3). `rsa_pkcs1_*` в CertificateVerify TLS 1.3 запрещён, поэтому
-//! не предлагается. Без 0-RTT, без PSK/resumption (NewSessionTicket
+//! (0x0403), ecdsa_secp384r1_sha384 (0x0503), rsa_pss_rsae_sha256
+//! (0x0804, соль = длина хеша по RFC 8446 §4.2.3). Отдельного
+//! signature_algorithms_cert нет: по RFC 8446 §4.2.3 тот же список
+//! действует и для подписей цепочки. `rsa_pkcs1_*` в CertificateVerify
+//! TLS 1.3 запрещён, поэтому не предлагается. Без 0-RTT, без PSK/resumption (NewSessionTicket
 //! принимается и игнорируется), без клиентских сертификатов
 //! (CertificateRequest — отказ).
 //!
@@ -54,8 +56,8 @@
 
 use crate::crypto::{
     chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, ct_eq, ecdsa_p256_sha256_verify_der,
-    ed25519_verify, hkdf_expand, hkdf_extract, hmac_sha256, rsa_pss_sha256_verify, sha256,
-    x25519, x25519_public, Digest, Sha256,
+    ecdsa_p384_sha384_verify_der, ed25519_verify, hkdf_expand, hkdf_extract, hmac_sha256,
+    rsa_pss_sha256_verify, sha256, x25519, x25519_public, Digest, Sha256,
 };
 
 /// Максимум открытого текста одной записи (RFC 8446 §5.1: 2^14).
@@ -88,6 +90,7 @@ const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 const GROUP_X25519: u16 = 0x001d;
 const SIG_ED25519: u16 = 0x0807;
 const SIG_ECDSA_P256_SHA256: u16 = 0x0403;
+const SIG_ECDSA_P384_SHA384: u16 = 0x0503;
 const SIG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 
 /// Ошибки TLS-клиента. `Handshake`/`Unsupported` несут короткую
@@ -150,6 +153,8 @@ pub enum LeafKey {
     Ed25519([u8; 32]),
     /// Несжатая точка P-256 `04||X||Y`.
     EcdsaP256([u8; 65]),
+    /// Несжатая точка P-384 `04||X||Y`.
+    EcdsaP384([u8; 97]),
     Rsa {
         modulus: [u8; 512],
         modulus_len: u16,
@@ -252,6 +257,7 @@ impl CertValidator for X509Validator<'_> {
         match validated.leaf.spki {
             crate::x509::PublicKey::Ed25519(key) => Ok(LeafKey::Ed25519(key)),
             crate::x509::PublicKey::EcP256(key) => Ok(LeafKey::EcdsaP256(key)),
+            crate::x509::PublicKey::EcP384(key) => Ok(LeafKey::EcdsaP384(key)),
             crate::x509::PublicKey::Rsa { modulus, exponent } => {
                 LeafKey::rsa(modulus, exponent).ok_or(())
             }
@@ -551,12 +557,13 @@ fn build_client_hello(
     w.u16(2)?;
     w.u16(GROUP_X25519)?;
     w.patch2(at)?;
-    // signature_algorithms по 16.5.2
+    // signature_algorithms по 16.5.2 (+ P-384/SHA-384 для 16.5.8)
     w.u16(13)?;
     let at = w.reserve2()?;
-    w.u16(6)?;
+    w.u16(8)?;
     w.u16(SIG_ED25519)?;
     w.u16(SIG_ECDSA_P256_SHA256)?;
+    w.u16(SIG_ECDSA_P384_SHA384)?;
     w.u16(SIG_RSA_PSS_RSAE_SHA256)?;
     w.patch2(at)?;
     // ALPN http/1.1
@@ -1459,6 +1466,9 @@ fn verify_certificate_verify(
         }
         (SIG_ECDSA_P256_SHA256, LeafKey::EcdsaP256(key)) => {
             ecdsa_p256_sha256_verify_der(key, &content, signature)
+        }
+        (SIG_ECDSA_P384_SHA384, LeafKey::EcdsaP384(key)) => {
+            ecdsa_p384_sha384_verify_der(key, &content, signature)
         }
         (
             SIG_RSA_PSS_RSAE_SHA256,

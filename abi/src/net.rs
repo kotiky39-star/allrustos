@@ -266,6 +266,230 @@ pub fn parse_dhcpv6_addr(msg: &[u8]) -> Option<[u8; 16]> {
     None
 }
 
+/// Источник текущего глобального IPv6-адреса. Приоритет при повторных RA:
+/// адрес DHCPv6 не затирается SLAAC-адресом того же префикса — роутеры
+/// шлют RA периодически, а DHCPv6 после Reply находится в терминальном
+/// состоянии и сам не перезапустится, чтобы вернуть свой адрес.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ipv6AddrSource {
+    /// Статический адрес по умолчанию, RA/DHCPv6 ещё не дали другой.
+    Static,
+    /// Адрес собран по SLAAC из префикса RA (EUI-64).
+    Slaac,
+    /// Адрес выдан DHCPv6 IA_NA.
+    Dhcp6,
+}
+
+/// SLAAC-адрес из последнего RA с дедлайнами lifetimes (в тиках вызывающего;
+/// `u64::MAX` — бесконечный lifetime `0xFFFF_FFFF`). Помнится и тогда,
+/// когда текущим адресом является DHCPv6: повторный RA обязан обновлять
+/// lifetimes, а не терять их вместе с отказом от перезаписи адреса.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlaacAddr {
+    pub addr: [u8; 16],
+    pub prefix: [u8; 16],
+    pub prefix_len: u8,
+    pub valid_until: u64,
+    pub preferred_until: u64,
+}
+
+/// Что сделал RA с текущим адресом (ядро по этому пишет лог и решает про DAD).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RaOutcomeKind {
+    /// SLAAC-адрес стал текущим (первый RA или смена префикса при SLAAC).
+    AdoptedSlaac,
+    /// Тот же SLAAC-адрес: обновлены только lifetimes.
+    RefreshedSlaac,
+    /// Повторный RA того же префикса при адресе DHCPv6: адрес сохранён,
+    /// lifetimes SLAAC-кандидата обновлены.
+    KeptDhcp6,
+    /// Префикс сменился и адрес DHCPv6 в новый префикс не входит: он
+    /// устарел, текущим стал SLAAC нового префикса, DHCPv6 сброшен и
+    /// может стартовать заново по M-флагу того же RA.
+    Renumbered,
+}
+
+/// Результат обработки префикса RA машиной [`Ipv6AddrState`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RaOutcome {
+    pub kind: RaOutcomeKind,
+    /// Текущий адрес после RA.
+    pub addr: [u8; 16],
+    /// Значение текущего адреса изменилось (нужна DAD-проба).
+    pub addr_changed: bool,
+    /// Состояние DHCPv6 сброшено в «нет» (смена префикса): транзакция
+    /// старого префикса не должна завершаться адресом чужой сети.
+    pub dhcp6_reset: bool,
+}
+
+/// Входит ли `addr` в `prefix/prefix_len`.
+pub fn ipv6_prefix_contains(prefix: [u8; 16], prefix_len: u8, addr: [u8; 16]) -> bool {
+    if prefix_len > 128 {
+        return false;
+    }
+    let plen = usize::from(prefix_len);
+    let full = plen / 8;
+    if prefix[..full] != addr[..full] {
+        return false;
+    }
+    let rem = plen % 8;
+    rem == 0 || (prefix[full] ^ addr[full]) >> (8 - rem) == 0
+}
+
+/// Машина состояния глобального IPv6-адреса: текущий адрес, его источник,
+/// SLAAC-кандидат с lifetimes и состояние DHCPv6 (0 нет, 1 solicit,
+/// 2 request, 3 готово) — одним объектом, чтобы ядро меняло всё под одним
+/// замком и RA не мог перезаписать адрес между проверкой источника и
+/// записью, пока параллельный poll обрабатывает DHCPv6 Reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6AddrState {
+    pub addr: [u8; 16],
+    pub prefix_len: u8,
+    pub source: Ipv6AddrSource,
+    pub slaac: Option<SlaacAddr>,
+    pub dhcp6_state: u8,
+}
+
+impl Ipv6AddrState {
+    pub const fn new(static_addr: [u8; 16]) -> Self {
+        Self {
+            addr: static_addr,
+            prefix_len: 64,
+            source: Ipv6AddrSource::Static,
+            slaac: None,
+            dhcp6_state: 0,
+        }
+    }
+
+    /// Префикс из RA (автономный, /64; `slaac_addr` — префикс + EUI-64,
+    /// собран вызывающим). Lifetimes кандидата обновляются всегда, в том
+    /// числе когда текущий адрес DHCPv6 сохраняется.
+    pub fn on_ra_prefix(
+        &mut self,
+        prefix: [u8; 16],
+        prefix_len: u8,
+        slaac_addr: [u8; 16],
+        valid_secs: u32,
+        preferred_secs: u32,
+        now_ticks: u64,
+        ticks_per_sec: u64,
+    ) -> RaOutcome {
+        let deadline = |secs: u32| {
+            if secs == u32::MAX {
+                u64::MAX
+            } else {
+                now_ticks.saturating_add(u64::from(secs).saturating_mul(ticks_per_sec))
+            }
+        };
+        let prefix_changed = self
+            .slaac
+            .is_some_and(|old| old.prefix != prefix || old.prefix_len != prefix_len);
+        self.slaac = Some(SlaacAddr {
+            addr: slaac_addr,
+            prefix,
+            prefix_len,
+            valid_until: deadline(valid_secs),
+            preferred_until: deadline(preferred_secs.min(valid_secs)),
+        });
+        let outcome = |kind, addr, addr_changed, dhcp6_reset| RaOutcome {
+            kind,
+            addr,
+            addr_changed,
+            dhcp6_reset,
+        };
+        match self.source {
+            Ipv6AddrSource::Dhcp6 if ipv6_prefix_contains(prefix, prefix_len, self.addr) => {
+                // Периодический RA того же префикса: адрес DHCPv6 старше
+                // SLAAC, lifetimes кандидата уже обновлены выше.
+                self.prefix_len = prefix_len;
+                outcome(RaOutcomeKind::KeptDhcp6, self.addr, false, false)
+            }
+            Ipv6AddrSource::Dhcp6 => {
+                // Смена префикса: адрес DHCPv6 остался в старой сети.
+                // Честная перенумерация — SLAAC нового префикса сейчас,
+                // DHCPv6 заново по M-флагу, а не мёртвый адрес навсегда.
+                self.addr = slaac_addr;
+                self.prefix_len = prefix_len;
+                self.source = Ipv6AddrSource::Slaac;
+                self.dhcp6_state = 0;
+                outcome(RaOutcomeKind::Renumbered, self.addr, true, true)
+            }
+            Ipv6AddrSource::Slaac if self.addr == slaac_addr => {
+                self.prefix_len = prefix_len;
+                outcome(RaOutcomeKind::RefreshedSlaac, self.addr, false, false)
+            }
+            Ipv6AddrSource::Static | Ipv6AddrSource::Slaac => {
+                let addr_changed = self.addr != slaac_addr;
+                self.addr = slaac_addr;
+                self.prefix_len = prefix_len;
+                self.source = Ipv6AddrSource::Slaac;
+                // Транзакция DHCPv6 старого префикса не должна принести
+                // адрес чужой сети; первый префикс (кандидата не было)
+                // транзакцию не трогает — она идёт с link-local.
+                let dhcp6_reset = prefix_changed && self.dhcp6_state != 0;
+                if dhcp6_reset {
+                    self.dhcp6_state = 0;
+                }
+                outcome(
+                    RaOutcomeKind::AdoptedSlaac,
+                    self.addr,
+                    addr_changed,
+                    dhcp6_reset,
+                )
+            }
+        }
+    }
+
+    /// Старт DHCPv6 по M-флагу RA: только из состояния «нет» (повторный
+    /// RA при готовой аренде транзакцию не перезапускает).
+    pub fn start_dhcp6(&mut self) -> bool {
+        if self.dhcp6_state != 0 {
+            return false;
+        }
+        self.dhcp6_state = 1;
+        true
+    }
+
+    /// Advertise получен: solicit -> request.
+    pub fn on_dhcp6_advertise(&mut self) -> bool {
+        if self.dhcp6_state != 1 {
+            return false;
+        }
+        self.dhcp6_state = 2;
+        true
+    }
+
+    /// Reply получен: адрес IA_NA становится текущим с источником DHCPv6.
+    pub fn on_dhcp6_reply(&mut self, addr: [u8; 16]) -> bool {
+        if self.dhcp6_state != 2 {
+            return false;
+        }
+        self.addr = addr;
+        self.source = Ipv6AddrSource::Dhcp6;
+        self.dhcp6_state = 3;
+        true
+    }
+
+    /// Истёк valid lifetime SLAAC-кандидата. `Some(true)` — истёк текущий
+    /// SLAAC-адрес, откатились на статический; `Some(false)` — истёк только
+    /// кандидат при живом адресе DHCPv6, текущий адрес не тронут.
+    pub fn expire_slaac(&mut self, now_ticks: u64, static_addr: [u8; 16]) -> Option<bool> {
+        let slaac = self.slaac?;
+        if now_ticks < slaac.valid_until {
+            return None;
+        }
+        self.slaac = None;
+        if self.source == Ipv6AddrSource::Slaac {
+            self.addr = static_addr;
+            self.prefix_len = 64;
+            self.source = Ipv6AddrSource::Static;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+}
+
 /// Контрольная сумма TCP с псевдозаголовком IPv4 (RFC 793), без аллокаций.
 /// Для принятого сегмента с верной суммой результат — 0.
 pub fn tcp_checksum(src: Ipv4, dst: Ipv4, seg: &[u8]) -> u16 {
@@ -606,6 +830,81 @@ mod tests {
         assert_eq!(parse_dhcpv6_addr(&msg).map(|a| a[15]), Some(0x99));
         msg[0] = 1;
         assert!(parse_dhcpv6_addr(&msg).is_none());
+    }
+
+    #[test]
+    fn ipv6_repeat_ra_keeps_dhcp6_and_prefix_change_renumbers() {
+        // Периодический RA того же префикса не затирает адрес DHCPv6
+        // SLAAC-ом: DHCPv6 в терминальном состоянии сам не вернётся.
+        let fec0 = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let fec1 = [0xfe, 0xc1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut slaac0 = fec0;
+        slaac0[8..].copy_from_slice(&[0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56]);
+        let mut slaac1 = fec1;
+        slaac1[8..].copy_from_slice(&slaac0[8..]);
+        let mut dhcp6 = fec0;
+        dhcp6[15] = 0x99;
+        let mut static_addr = fec0;
+        static_addr[15] = 0x15;
+
+        let mut st = Ipv6AddrState::new(static_addr);
+        let out = st.on_ra_prefix(fec0, 64, slaac0, 3600, 1800, 0, 100);
+        assert_eq!(out.kind, RaOutcomeKind::AdoptedSlaac);
+        assert!(out.addr_changed && !out.dhcp6_reset);
+        assert_eq!((st.addr, st.source), (slaac0, Ipv6AddrSource::Slaac));
+        assert_eq!(st.slaac.map(|s| s.valid_until), Some(360_000));
+        assert_eq!(st.slaac.map(|s| s.preferred_until), Some(180_000));
+
+        // Повторный RA при SLAAC: только lifetimes, адрес тот же.
+        let out = st.on_ra_prefix(fec0, 64, slaac0, 3600, 1800, 1_000, 100);
+        assert_eq!(out.kind, RaOutcomeKind::RefreshedSlaac);
+        assert!(!out.addr_changed);
+        assert_eq!(st.slaac.map(|s| s.valid_until), Some(361_000));
+
+        // DHCPv6 по M-флагу: старт один раз, Reply только после Advertise.
+        assert!(st.start_dhcp6());
+        assert!(!st.start_dhcp6());
+        assert!(!st.on_dhcp6_reply(dhcp6));
+        assert!(st.on_dhcp6_advertise());
+        assert!(st.on_dhcp6_reply(dhcp6));
+        assert_eq!((st.addr, st.source, st.dhcp6_state), (dhcp6, Ipv6AddrSource::Dhcp6, 3));
+
+        // Главный изъян: периодический RA того же префикса после DHCPv6.
+        let out = st.on_ra_prefix(fec0, 64, slaac0, 3600, 1800, 2_000, 100);
+        assert_eq!(out.kind, RaOutcomeKind::KeptDhcp6);
+        assert_eq!((out.addr, out.addr_changed, out.dhcp6_reset), (dhcp6, false, false));
+        assert_eq!((st.addr, st.source, st.dhcp6_state), (dhcp6, Ipv6AddrSource::Dhcp6, 3));
+        // Lifetimes SLAAC-кандидата при этом обновлены, а не потеряны.
+        assert_eq!(st.slaac.map(|s| (s.addr, s.valid_until)), Some((slaac0, 362_000)));
+        assert!(!st.start_dhcp6(), "готовая аренда не перезапускается RA");
+
+        // Истечение кандидата при живом DHCPv6 текущий адрес не трогает.
+        assert_eq!(st.expire_slaac(362_000, static_addr), Some(false));
+        assert_eq!((st.addr, st.source), (dhcp6, Ipv6AddrSource::Dhcp6));
+
+        // Смена префикса: адрес DHCPv6 вне нового префикса — перенумерация
+        // на SLAAC и сброс DHCPv6, чтобы M-флаг мог запустить его заново.
+        let out = st.on_ra_prefix(fec1, 64, slaac1, 3600, 1800, 3_000, 100);
+        assert_eq!(out.kind, RaOutcomeKind::Renumbered);
+        assert!(out.addr_changed && out.dhcp6_reset);
+        assert_eq!((st.addr, st.source, st.dhcp6_state), (slaac1, Ipv6AddrSource::Slaac, 0));
+        assert!(st.start_dhcp6());
+
+        // Смена префикса при идущей транзакции DHCPv6 тоже сбрасывает её.
+        let out = st.on_ra_prefix(fec0, 64, slaac0, 3600, 1800, 4_000, 100);
+        assert_eq!(out.kind, RaOutcomeKind::AdoptedSlaac);
+        assert!(out.dhcp6_reset);
+        assert_eq!(st.dhcp6_state, 0);
+
+        // Истечение текущего SLAAC-адреса — откат на статический.
+        assert_eq!(st.expire_slaac(363_999, static_addr), None);
+        assert_eq!(st.expire_slaac(364_000, static_addr), Some(true));
+        assert_eq!((st.addr, st.source), (static_addr, Ipv6AddrSource::Static));
+
+        assert!(ipv6_prefix_contains(fec0, 64, dhcp6));
+        assert!(!ipv6_prefix_contains(fec1, 64, dhcp6));
+        assert!(ipv6_prefix_contains(fec0, 0, dhcp6));
+        assert!(!ipv6_prefix_contains(fec0, 129, dhcp6));
     }
 
     fn allocless_packet() -> [u8; 56] {

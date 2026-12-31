@@ -340,12 +340,16 @@ def check_guest(machine, report, record, selected):
         machine.type("clear\n")
         cleared = machine.wait_for(ROOT_PROMPT_EXPECT, 15)
         machine.mark()
-        machine.type("echo ")
+        # Два пробела перед словом: вывод не встаёт вплотную к рамке
+        # консоли (x=80), чей столбец ломает точное совпадение глифов,
+        # когда DHCP-лог вклинивается в команду и меняет перенос строки
+        # (CI 2026-12-31 SMP4: слово на кадре есть, find_word — None).
+        machine.type("echo '  ")
         machine.chord("alt-shift")
         machine.type("Ghbdtn")  # ЙЦУКЕН: «Привет»
         machine.chord("alt-shift")
-        machine.type("\n")
-        echoed = machine.wait_for(r"re:^Привет$", 15)
+        machine.type("'\n")
+        echoed = machine.wait_for(r"re:^  Привет$", 15)
         if echoed:
             frame, found, bg = wait_word(
                 lambda: capture(machine, WIDTH, HEIGHT), "Привет",

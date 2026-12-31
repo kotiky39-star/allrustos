@@ -590,34 +590,70 @@ fn posix_groups() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Барьер второго канала для SIGPIPE-кейсов: ребёнок не пишет в проверяемый
+/// pipe, пока родитель не закроет свой read-end и не пришлёт байт. Без
+/// барьера ребёнок мог записать раньше родительского close(r): читатель ещё
+/// существовал, запись проходила и кейс флакал (exit 3/4 вместо SIGPIPE).
+fn sigpipe_barrier_wait(gate_r: u64) -> bool {
+    let mut ack = [0u8; 1];
+    loop {
+        match userland::read(gate_r, &mut ack) {
+            1 => return ack == *b"g",
+            rc if rc == -abi::sys::errno::EINTR => continue,
+            _ => return false,
+        }
+    }
+}
+
 fn posix_sigpipe() -> Result<(), &'static str> {
     use abi::sys::errno;
     // По умолчанию: запись без читателей убивает писателя (128+13).
     let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    let (gate_r, gate_w) = userland::pipe().map_err(|_| "pipe")?;
     let child = userland::fork();
     if child == 0 {
         userland::close(r);
+        userland::close(gate_w);
+        if !sigpipe_barrier_wait(gate_r) {
+            userland::exit(3);
+        }
+        userland::close(gate_r);
         userland::write(w, b"x");
         userland::exit(3);
     }
     userland::close(r);
     userland::close(w);
+    // Read-end проверяемого pipe закрыт — только теперь отпускаем ребёнка.
+    // Свой gate_r держим до записи: если ребёнок уже умер, запись в барьер
+    // не убьёт родителя SIGPIPE, а wait ниже честно покажет провал кейса.
+    userland::write(gate_w, b"g");
+    userland::close(gate_w);
+    userland::close(gate_r);
     if userland::wait(child) != Ok((child, 141)) {
         return Err("SIGPIPE default death 141");
     }
     println!("POSIXTEST: SIGPIPE kills writer by default (141) OK");
     // Обработчик: сигнал доставлен, запись даёт EPIPE, процесс жив.
     let (r, w) = userland::pipe().map_err(|_| "pipe")?;
+    let (gate_r, gate_w) = userland::pipe().map_err(|_| "pipe")?;
     let child = userland::fork();
     if child == 0 {
         userland::close(r);
+        userland::close(gate_w);
         userland::sigaction(abi::sys::signals::SIGPIPE, handler_pipe as *const () as u64, 0, 0);
+        if !sigpipe_barrier_wait(gate_r) {
+            userland::exit(4);
+        }
+        userland::close(gate_r);
         let rc = userland::write(w, b"x");
         let ok = rc == -errno::EPIPE && PIPE_COUNT.load(Ordering::Relaxed) == 1;
         userland::exit(if ok { 0 } else { 4 });
     }
     userland::close(r);
     userland::close(w);
+    userland::write(gate_w, b"g");
+    userland::close(gate_w);
+    userland::close(gate_r);
     if userland::wait(child) != Ok((child, 0)) {
         return Err("SIGPIPE handler + EPIPE");
     }

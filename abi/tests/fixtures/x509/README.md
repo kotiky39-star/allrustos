@@ -37,3 +37,7 @@ pathLen/non-CA/wildcard negatives fail there too.
 | `eku-inter`, `ekuca-leaf` | CA extKeyUsage clientAuth only |
 | `d1`..`d7`, `deep-leaf` | root + 7 intermediates + leaf = 9-cert path |
 | `loop-a`, `loop-b2`, `loop-leaf` | cross-signed A↔B loop, no root |
+| `p384-root`, `p384-inter`, `p384-leaf` | EC P-384 chain, ecdsa-with-SHA384 at every link; intermediate `pathlen:0` |
+| `p384ca-p256leaf` | P-256 leaf under `p384-inter`, signed SHA-384 |
+| `p384ca-leaf-sha256` | P-384 leaf under `p384-inter`, signed SHA-256 |
+| `p256ca-root`, `p256ca-inter`, `p256ca-leaf-sha384` | P-384 leaf under a P-256 intermediate, signed SHA-384 |

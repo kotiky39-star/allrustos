@@ -50,6 +50,58 @@ pub fn write32(bus: u8, dev: u8, func: u8, reg: u8, value: u32) {
     }
 }
 
+/// Чтение конфигурационного пространства заданной ширины (WP13.3.4,
+/// AML PCI_Config поля): 8/16/32 бита, смещение < 256 и выровнено по
+/// ширине. Байт/word читаются портом нужной ширины по CFC+(reg&3), а
+/// не dword-RMW: у config-регистров бывают write-1-to-clear биты.
+/// `None` — ширина/смещение вне возможностей CF8/CFC (ECAM нет).
+pub fn read_config(bus: u8, dev: u8, func: u8, reg: u16, width_bits: u32) -> Option<u64> {
+    let bytes = width_bits / 8;
+    if !matches!(width_bits, 8 | 16 | 32) || reg >= 256 || u32::from(reg) % bytes != 0 {
+        return None;
+    }
+    // SAFETY: регистры PCI config; адрес формируется по типу 1, порт
+    // данных — CFC плюс байтовое смещение внутри dword.
+    unsafe {
+        crate::arch::port::Port::new(CONFIG_ADDR)
+            .write(config_address(bus, dev, func, reg as u8));
+        let data_port = CONFIG_DATA + (reg as u16 & 3);
+        Some(match width_bits {
+            8 => u64::from(crate::arch::port::Port::<u8>::new(data_port).read()),
+            16 => u64::from(crate::arch::port::Port::<u16>::new(data_port).read()),
+            _ => u64::from(crate::arch::port::Port::<u32>::new(data_port).read()),
+        })
+    }
+}
+
+/// Запись конфигурационного пространства заданной ширины; условия и
+/// причины отказа — как у `read_config`.
+pub fn write_config(
+    bus: u8,
+    dev: u8,
+    func: u8,
+    reg: u16,
+    width_bits: u32,
+    value: u64,
+) -> Option<()> {
+    let bytes = width_bits / 8;
+    if !matches!(width_bits, 8 | 16 | 32) || reg >= 256 || u32::from(reg) % bytes != 0 {
+        return None;
+    }
+    // SAFETY: см. read_config.
+    unsafe {
+        crate::arch::port::Port::new(CONFIG_ADDR)
+            .write(config_address(bus, dev, func, reg as u8));
+        let data_port = CONFIG_DATA + (reg as u16 & 3);
+        match width_bits {
+            8 => crate::arch::port::Port::<u8>::new(data_port).write(value as u8),
+            16 => crate::arch::port::Port::<u16>::new(data_port).write(value as u16),
+            _ => crate::arch::port::Port::<u32>::new(data_port).write(value as u32),
+        }
+    }
+    Some(())
+}
+
 /// Адрес BAR (регистры смещения 0x10..0x14). Читает BAR целиком.
 fn bar_raw(bus: u8, dev: u8, func: u8, bar: u8) -> u32 {
     read32(bus, dev, func, 0x10 + bar * 4)

@@ -50,6 +50,14 @@ fn fixture(name: &str) -> Vec<u8> {
         "loop-a" => include_str!("fixtures/x509/loop-a.der.b64"),
         "loop-b2" => include_str!("fixtures/x509/loop-b2.der.b64"),
         "loop-leaf" => include_str!("fixtures/x509/loop-leaf.der.b64"),
+        "p384-root" => include_str!("fixtures/x509/p384-root.der.b64"),
+        "p384-inter" => include_str!("fixtures/x509/p384-inter.der.b64"),
+        "p384-leaf" => include_str!("fixtures/x509/p384-leaf.der.b64"),
+        "p384ca-p256leaf" => include_str!("fixtures/x509/p384ca-p256leaf.der.b64"),
+        "p384ca-leaf-sha256" => include_str!("fixtures/x509/p384ca-leaf-sha256.der.b64"),
+        "p256ca-root" => include_str!("fixtures/x509/p256ca-root.der.b64"),
+        "p256ca-inter" => include_str!("fixtures/x509/p256ca-inter.der.b64"),
+        "p256ca-leaf-sha384" => include_str!("fixtures/x509/p256ca-leaf-sha384.der.b64"),
         other => panic!("unknown fixture {other}"),
     };
     unbase64(text)
@@ -128,7 +136,7 @@ fn parse_exposes_tbs_fields() {
     assert_eq!(cert.not_after.unix_seconds(), 2_082_758_400);
     assert!(!cert.is_ca && cert.has_basic_constraints);
     assert_eq!(cert.path_len, None);
-    assert_eq!(cert.signature_algorithm, SignatureAlgorithm::EcdsaP256Sha256);
+    assert_eq!(cert.signature_algorithm, SignatureAlgorithm::EcdsaSha256);
     assert!(matches!(cert.spki, PublicKey::EcP256(_)));
     assert!(cert.san.is_some());
     let inter = fixture("inter");
@@ -538,4 +546,80 @@ fn trust_store_is_a_parameter() {
         .expect("custom store validates");
     assert_eq!(validated.chain_len, 3);
     assert!(matches!(validated.leaf.spki, PublicKey::EcP256(_)));
+}
+
+#[test]
+fn p384_chain_and_cross_hash_pairings_validate() {
+    // All-P-384 chain, ecdsa-with-SHA384 at every link (the shape a
+    // P-384 root/intermediate presents in live TLS, 16.5.8).
+    let (root, inter, leaf) = (
+        fixture("p384-root"),
+        fixture("p384-inter"),
+        fixture("p384-leaf"),
+    );
+    let cert = x509::parse(&leaf).unwrap();
+    assert_eq!(cert.signature_algorithm, SignatureAlgorithm::EcdsaSha384);
+    assert!(matches!(cert.spki, PublicKey::EcP384(_)));
+    assert!(matches!(
+        x509::parse(&root).unwrap().spki,
+        PublicKey::EcP384(_)
+    ));
+    let roots: &[&[u8]] = &[&root];
+    let chain: &[&[u8]] = &[&inter];
+    assert_eq!(
+        validate(&leaf, chain, roots, "api.example.test", Some(NOW)),
+        Ok(3)
+    );
+    // Self-signature of the P-384 root verifies (bundle admission).
+    let root_cert = x509::parse(&root).unwrap();
+    assert!(root_cert.verify_signature_by(&root_cert));
+    // Cross pairings: P-256 leaf under the P-384 intermediate signed
+    // SHA-384, and a leaf under the same intermediate signed SHA-256
+    // (hash from the OID, curve from the issuer key).
+    let p256_leaf = fixture("p384ca-p256leaf");
+    assert!(matches!(
+        x509::parse(&p256_leaf).unwrap().spki,
+        PublicKey::EcP256(_)
+    ));
+    assert_eq!(
+        validate(&p256_leaf, chain, roots, "api.example.test", Some(NOW)),
+        Ok(3)
+    );
+    let sha256_leaf = fixture("p384ca-leaf-sha256");
+    assert_eq!(
+        x509::parse(&sha256_leaf).unwrap().signature_algorithm,
+        SignatureAlgorithm::EcdsaSha256
+    );
+    assert_eq!(
+        validate(&sha256_leaf, chain, roots, "api.example.test", Some(NOW)),
+        Ok(3)
+    );
+    // Reverse cross: P-384 leaf under a P-256 intermediate, signed
+    // ecdsa-with-SHA384 (digest truncated to the leftmost 256 bits).
+    let (root256, inter256, leaf384) = (
+        fixture("p256ca-root"),
+        fixture("p256ca-inter"),
+        fixture("p256ca-leaf-sha384"),
+    );
+    let roots256: &[&[u8]] = &[&root256];
+    let chain256: &[&[u8]] = &[&inter256];
+    assert_eq!(
+        validate(&leaf384, chain256, roots256, "api.example.test", Some(NOW)),
+        Ok(3)
+    );
+    // Negatives: a tampered leaf signature refuses, and
+    // trusted-time rules are unchanged on the P-384 path. (Name and
+    // unknown-anchor refusals are curve-independent and covered on
+    // the P-256 path above.)
+    let mut tampered = leaf.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 1;
+    assert_eq!(
+        validate(&tampered, chain, roots, "api.example.test", Some(NOW)),
+        Err(Error::BadSignature)
+    );
+    assert_eq!(
+        validate(&leaf, chain, roots, "api.example.test", None),
+        Err(Error::UntrustedTime)
+    );
 }

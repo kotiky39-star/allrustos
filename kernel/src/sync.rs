@@ -38,7 +38,8 @@
 //!
 //! Разрешённые цепочки (вложения только в этом порядке):
 //! * `console -> windows -> heap -> frames -> kernel-map`
-//! * `console -> serial`
+//! * `console -> serial -> windows` (print_fmt держит serial на весь формат,
+//!   глифы рисуются под ним; `windows -> serial`/`windows -> console` нет)
 //! * `scheduler -> heap`
 //! * `scheduler -> tls-state -> heap -> frames` (WP11.1.3: load_so расширяет
 //!   блок TLS под замком планировщика; clone/exit берут только

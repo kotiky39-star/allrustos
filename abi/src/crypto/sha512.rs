@@ -34,6 +34,7 @@ const K: [u64; 80] = [
     0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ];
 
+#[derive(Clone)]
 pub struct Sha512 {
     words: [u64; 8],
     tail: [u8; 128],
@@ -44,6 +45,22 @@ pub struct Sha512 {
 impl Sha512 {
     pub fn new() -> Self {
         Self { words: IV, tail: [0; 128], used: 0, bytes: 0 }
+    }
+
+    /// Тот же алгоритм с другим IV: SHA-384 (FIPS 180-4 §5.3.4) —
+    /// это SHA-512 с иным начальным состоянием и усечённым выходом;
+    /// обёртка живёт в `super::Sha384`.
+    pub(crate) fn with_iv(words: [u64; 8]) -> Self {
+        Self { words, tail: [0; 128], used: 0, bytes: 0 }
+    }
+
+    /// Усечённый выход (SHA-384: первые 48 байт), `N <= 64`.
+    pub(crate) fn finish_truncated<const N: usize>(self) -> [u8; N] {
+        debug_assert!(N <= 64);
+        let full = self.finish();
+        let mut out = [0u8; N];
+        out.copy_from_slice(&full[..N]);
+        out
     }
 
     pub fn update(&mut self, mut input: &[u8]) {

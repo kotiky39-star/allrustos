@@ -2261,9 +2261,10 @@ impl Shell {
             crate::net::backend_name().unwrap_or("none"),
             if crate::net::irq_enabled() { "on" } else { "off" },
             crate::net::irq_count());
-        outln!(self, "net: IPv6 {} link-local {}",
+        outln!(self, "net: IPv6 {} link-local {} source {}",
             crate::net::ipv6::addr_str(crate::net::ipv6::our_addr()),
-            crate::net::ipv6::addr_str(crate::net::ipv6::link_local()));
+            crate::net::ipv6::addr_str(crate::net::ipv6::link_local()),
+            crate::net::ipv6::addr_source());
     }
 
     fn cmd_boot_stage(&mut self, args: &[&str]) {

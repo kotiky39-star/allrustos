@@ -469,7 +469,10 @@ fn parse_fadt(table: u64, len: usize, info: &mut AcpiInfo) {
 /// загрузку — объекты до ошибки остаются, ошибка видна в диагностике.
 fn load_aml(info: &mut AcpiInfo, ssdt_addrs: &[u64]) {
     let mut ns = AML_NS.lock();
-    let load = |ns: &mut aml::Namespace, phys: u64, sig: &[u8; 4]| -> bool {
+    // WP13.3.4: предикаты If верхнего уровня исполняются при загрузке и
+    // могут читать поля регионов — даём тот же доступ, что методам.
+    let mut io = KernelRegionIo;
+    let mut load = |ns: &mut aml::Namespace, phys: u64, sig: &[u8; 4]| -> bool {
         if phys == 0 {
             return false;
         }
@@ -484,7 +487,7 @@ fn load_aml(info: &mut AcpiInfo, ssdt_addrs: &[u64]) {
         for i in SDT_HEADER_LEN..len {
             aml_bytes.push(read::<u8>(phys + i as u64));
         }
-        let _ = ns.load_table(&aml_bytes);
+        let _ = ns.load_table_with_io(&aml_bytes, &mut io);
         true
     };
     info.dsdt_found = load(&mut ns, info.dsdt_addr, b"DSDT");
@@ -508,8 +511,9 @@ fn load_aml(info: &mut AcpiInfo, ssdt_addrs: &[u64]) {
 }
 
 /// Доступ интерпретатора AML к регионам: SystemIO — порты,
-/// SystemMemory — MMIO через HHDM, прочие пространства — честный отказ
-/// (PCI_Config/EmbeddedControl — WP13.3.4).
+/// SystemMemory — MMIO через HHDM, PCI_Config (WP13.3.4) — CF8/CFC по
+/// BDF из `_BBN`/`_ADR` (смещение < 256, ширина 8/16/32; ECAM нет),
+/// прочие пространства — честный отказ (EmbeddedControl не реализован).
 struct KernelRegionIo;
 
 impl aml::RegionIo for KernelRegionIo {
@@ -544,7 +548,7 @@ impl aml::RegionIo for KernelRegionIo {
             }
             (1, _) => Err(err("systemio access width/address unsupported")),
             (0, _) => Err(err("systemmemory access width unsupported")),
-            _ => Err(err("region space unsupported (WP13.3.4)")),
+            _ => Err(err("region space unsupported (EmbeddedControl not implemented)")),
         }
     }
 
@@ -583,8 +587,39 @@ impl aml::RegionIo for KernelRegionIo {
             }
             (1, _) => Err(err("systemio access width/address unsupported")),
             (0, _) => Err(err("systemmemory access width unsupported")),
-            _ => Err(err("region space unsupported (WP13.3.4)")),
+            _ => Err(err("region space unsupported (EmbeddedControl not implemented)")),
         }
+    }
+
+    fn read_pci_config(
+        &mut self,
+        bus: u8,
+        device: u8,
+        function: u8,
+        offset: u16,
+        width_bits: u32,
+    ) -> Result<u64, aml::ExecError> {
+        crate::arch::pci::read_config(bus, device, function, offset, width_bits)
+            .ok_or(aml::ExecError {
+                offset: 0,
+                reason: "PCI_Config access unsupported (CF8/CFC: offset < 256, width 8/16/32, aligned)",
+            })
+    }
+
+    fn write_pci_config(
+        &mut self,
+        bus: u8,
+        device: u8,
+        function: u8,
+        offset: u16,
+        width_bits: u32,
+        value: u64,
+    ) -> Result<(), aml::ExecError> {
+        crate::arch::pci::write_config(bus, device, function, offset, width_bits, value)
+            .ok_or(aml::ExecError {
+                offset: 0,
+                reason: "PCI_Config access unsupported (CF8/CFC: offset < 256, width 8/16/32, aligned)",
+            })
     }
 }
 

@@ -37,6 +37,7 @@ START=260101000000Z
 END=360101000000Z
 
 ec_key() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$1.key" 2>/dev/null; }
+ec_key384() { openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-384 -out "$1.key" 2>/dev/null; }
 csr() { openssl req -new -key "$1.key" -subj "/CN=$2" -out "$1.csr" 2>/dev/null; }
 
 # extfile <name> <lines...>
@@ -61,12 +62,13 @@ sign() {
         -startdate "$start" -enddate "$end" \
         -extfile "$ext.ext" -extensions ext "$@" >/dev/null 2>&1
 }
-# selfsign <name> <cn> <extname>
+# selfsign <name> <cn> <extname> [extra ca args...]
 selfsign() {
-    csr "$1" "$2"
-    openssl ca -batch -notext -selfsign -config ca.cnf -keyfile "$1.key" \
-        -in "$1.csr" -out "$1.crt" -startdate "$START" -enddate "$END" \
-        -extfile "$3.ext" -extensions ext >/dev/null 2>&1
+    name=$1; cn=$2; ext=$3; shift 3
+    csr "$name" "$cn"
+    openssl ca -batch -notext -selfsign -config ca.cnf -keyfile "$name.key" \
+        -in "$name.csr" -out "$name.crt" -startdate "$START" -enddate "$END" \
+        -extfile "$ext.ext" -extensions ext "$@" >/dev/null 2>&1
 }
 
 # --- main EC chain: root -> inter(pathlen:0) -> leaf -----------------
@@ -202,6 +204,25 @@ csr loop-a "Loop A"; sign loop-a loop-b loop-a ca
 csr loop-b "Loop B"; sign loop-b2 loop-a loop-b ca
 ec_key loop-leaf; csr loop-leaf "api.example.test"
 sign loop-leaf loop-a loop-leaf leaf
+
+# --- P-384 chain (SHA-384) and cross hash/curve pairings -------------------
+ec_key384 p384-root; selfsign p384-root "QAH Test P-384 Root" ca -md sha384
+ec_key384 p384-inter; csr p384-inter "QAH Test P-384 Intermediate"
+sign p384-inter p384-root p384-inter ca_pl0 "$START" "$END" -md sha384
+ec_key384 p384-leaf; csr p384-leaf "api.example.test"
+sign p384-leaf p384-inter p384-leaf leaf "$START" "$END" -md sha384
+# P-256 leaf under the P-384 intermediate, signed SHA-384.
+ec_key p384ca-p256leaf; csr p384ca-p256leaf "api.example.test"
+sign p384ca-p256leaf p384-inter p384ca-p256leaf leaf "$START" "$END" -md sha384
+# Leaf under the P-384 intermediate signed SHA-256 (default_md).
+ec_key384 p384ca-leaf-sha256; csr p384ca-leaf-sha256 "api.example.test"
+sign p384ca-leaf-sha256 p384-inter p384ca-leaf-sha256 leaf
+# P-384 leaf under a P-256 intermediate, signed SHA-384.
+ec_key p256ca-root; selfsign p256ca-root "QAH Test Root" ca
+ec_key p256ca-inter; csr p256ca-inter "QAH Test Intermediate"
+sign p256ca-inter p256ca-root p256ca-inter ca_pl0
+ec_key384 p256ca-leaf-sha384; csr p256ca-leaf-sha384 "api.example.test"
+sign p256ca-leaf-sha384 p256ca-inter p256ca-leaf-sha384 leaf "$START" "$END" -md sha384
 
 # --- emit base64 text ------------------------------------------------------
 cd - >/dev/null

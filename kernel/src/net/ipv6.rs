@@ -5,14 +5,21 @@
 //! user-mode). Router Solicitation при старте netd: если придёт RA с
 //! автономным префиксом, адрес пересобирается по SLAAC (префикс + EUI-64
 //! из MAC), если RA ставит флаг M — запускается DHCPv6 (Solicit/Request,
-//! IA_NA). Link-local `fe80::/10` строится из MAC всегда. Соседний MAC
+//! IA_NA). Источник адреса помнится (`abi::net::Ipv6AddrState`):
+//! периодический RA того же префикса не затирает адрес DHCPv6 SLAAC-ом
+//! (lifetimes SLAAC-кандидата при этом обновляются), а смена префикса —
+//! честная перенумерация на новый SLAAC со сбросом DHCPv6. Link-local
+//! `fe80::/10` строится из MAC всегда. Соседний MAC
 //! разрешается через NDP с кэшем, как у ARP. Локальная передача (::1 и
 //! свой адрес) идёт через очередь loopback в `super`, а не в провод.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use abi::net::{PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, ipv4_checksum, parse_ipv6};
+use abi::net::{
+    Ipv6AddrSource, Ipv6AddrState, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, RaOutcomeKind,
+    ipv4_checksum, parse_ipv6,
+};
 
 use crate::sync::SpinLock;
 
@@ -27,17 +34,23 @@ pub const GATEWAY: Ipv6 = [0xfe, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
 /// Loopback `::1`.
 pub const LOOPBACK: Ipv6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
 
-/// Текущий глобальный адрес (SLAAC/DHCPv6 могут заменить статический).
-static ADDR: SpinLock<Ipv6> = SpinLock::new("ipv6-addr", OUR_ADDR);
-/// Длина префикса текущего адреса (для on-link решений).
-static PREFIX_LEN: SpinLock<u8> = SpinLock::new("ipv6-plen", 64);
+/// Текущий глобальный адрес, его источник и префикс, SLAAC-кандидат с
+/// lifetimes и состояние DHCPv6 — одним замком: решение RA «сохранить
+/// адрес DHCPv6» и запись адреса атомарны относительно DHCPv6 Reply из
+/// параллельного poll, иначе повторный RA мог затереть только что
+/// полученный адрес IA_NA между проверкой и записью.
+static ADDR_STATE: SpinLock<Ipv6AddrState> =
+    SpinLock::new("ipv6-addr", Ipv6AddrState::new(OUR_ADDR));
 /// RA уже приходил (SLAAC применился или M-флаг обработан).
 static RA_SEEN: AtomicBool = AtomicBool::new(false);
+/// Решение «повторный RA, адрес DHCPv6 сохранён» уже залогировано для
+/// текущей аренды: периодические RA роутера не должны спамить журнал,
+/// сбрасывается при новом адресе DHCPv6 и при перенумерации.
+static RA_KEPT_LOGGED: AtomicBool = AtomicBool::new(false);
 /// Сколько RS уже отправлено и когда следующий (тики).
 static RS_SENT: AtomicU64 = AtomicU64::new(0);
 static RS_NEXT: AtomicU64 = AtomicU64::new(0);
-/// DHCPv6: транзакция и состояние (0 нет, 1 solicit, 2 request, 3 готово).
-static DHCP6_STATE: AtomicU64 = AtomicU64::new(0);
+/// DHCPv6: когда повторять Solicit/Request (тики); состояние — в ADDR_STATE.
 static DHCP6_NEXT: AtomicU64 = AtomicU64::new(0);
 static DHCP6_XID: AtomicU64 = AtomicU64::new(0x5151_01);
 
@@ -57,7 +70,16 @@ static CACHE: SpinLock<[Option<(Ipv6, Mac)>; CACHE_SIZE]> = SpinLock::new("ndp",
 
 /// Текущий глобальный адрес.
 pub fn our_addr() -> Ipv6 {
-    *ADDR.lock()
+    ADDR_STATE.lock().addr
+}
+
+/// Источник текущего адреса для диагностики (`net`).
+pub fn addr_source() -> &'static str {
+    match ADDR_STATE.lock().source {
+        Ipv6AddrSource::Static => "static",
+        Ipv6AddrSource::Slaac => "slaac",
+        Ipv6AddrSource::Dhcp6 => "dhcpv6",
+    }
 }
 
 /// Link-local адрес из MAC (EUI-64): `fe80::xxxx:xxff:fexx:xxxx`.
@@ -232,8 +254,10 @@ fn on_link(dst: Ipv6) -> bool {
     if dst[0] == 0xfe && dst[1] & 0xc0 == 0x80 {
         return true; // link-local всегда on-link
     }
-    let plen = *PREFIX_LEN.lock() as usize;
-    let our = our_addr();
+    let (our, plen) = {
+        let state = ADDR_STATE.lock();
+        (state.addr, state.prefix_len as usize)
+    };
     let full = plen / 8;
     if our[..full] != dst[..full] {
         return false;
@@ -352,30 +376,70 @@ fn handle_icmp6(src: Ipv6, dst: Ipv6, msg: &[u8], src_mac: Mac) {
     }
 }
 
-/// SLAAC/DHCPv6 по Router Advertisement.
+/// SLAAC/DHCPv6 по Router Advertisement. Решение по префиксу принимает
+/// машина состояния адреса: повторный RA того же префикса сохраняет адрес
+/// DHCPv6 (обновляя lifetimes SLAAC-кандидата), смена префикса честно
+/// перенумеровывает на новый SLAAC и сбрасывает DHCPv6.
 fn handle_ra(src: Ipv6, src_mac: Mac, msg: &[u8]) {
     let Some(ra) = abi::net::parse_router_advert(msg) else { return };
     remember(src, src_mac);
     RA_SEEN.store(true, Ordering::Release);
-    if let Some((prefix, plen, valid, _preferred)) = ra.prefix {
+    if let Some((prefix, plen, valid, preferred)) = ra.prefix {
         if plen == 64 {
-            // Адрес = префикс/64 + EUI-64 из MAC.
+            // SLAAC-адрес = префикс/64 + EUI-64 из MAC.
             let ll = link_local();
-            let mut addr = prefix;
-            addr[8..16].copy_from_slice(&ll[8..16]);
-            if addr != our_addr() {
-                *ADDR.lock() = addr;
-                *PREFIX_LEN.lock() = plen;
-                crate::log_ok!("ipv6: SLAAC address {} (valid {}s)", addr_str(addr), valid);
-                ns(addr, true); // DAD-проба; конфликт ловит NA-обработчик
+            let mut slaac = prefix;
+            slaac[8..16].copy_from_slice(&ll[8..16]);
+            let outcome = ADDR_STATE.lock().on_ra_prefix(
+                prefix,
+                plen,
+                slaac,
+                valid,
+                preferred,
+                crate::time::ticks(),
+                crate::time::HZ,
+            );
+            match outcome.kind {
+                RaOutcomeKind::AdoptedSlaac => {
+                    crate::log_ok!(
+                        "ipv6: SLAAC address {} (valid {}s)",
+                        addr_str(outcome.addr),
+                        valid
+                    );
+                }
+                RaOutcomeKind::RefreshedSlaac => {
+                    // Обычный периодический RA: lifetimes обновлены молча.
+                }
+                RaOutcomeKind::KeptDhcp6 => {
+                    if !RA_KEPT_LOGGED.swap(true, Ordering::Relaxed) {
+                        crate::log_ok!(
+                            "ipv6: RA refresh, keeping DHCPv6 address {} (SLAAC valid {}s)",
+                            addr_str(outcome.addr),
+                            valid
+                        );
+                    }
+                }
+                RaOutcomeKind::Renumbered => {
+                    RA_KEPT_LOGGED.store(false, Ordering::Relaxed);
+                    crate::log_warn!(
+                        "ipv6: RA prefix changed, SLAAC address {} (valid {}s), DHCPv6 reset",
+                        addr_str(outcome.addr),
+                        valid
+                    );
+                }
+            }
+            if outcome.addr_changed {
+                ns(outcome.addr, true); // DAD-проба; конфликт ловит NA-обработчик
             }
         } else {
             crate::log_warn!("ipv6: RA prefix /{} not /64, SLAAC skipped", plen);
         }
     }
-    if ra.managed && DHCP6_STATE.load(Ordering::Relaxed) == 0 {
+    // M-флаг: старт только из «нет» — повторный RA готовую аренду не
+    // перезапускает, а после перенумерации состояние сброшено и тот же
+    // RA честно запускает DHCPv6 заново.
+    if ra.managed && ADDR_STATE.lock().start_dhcp6() {
         crate::log_ok!("ipv6: RA managed flag, starting DHCPv6");
-        DHCP6_STATE.store(1, Ordering::Release);
         dhcp6_send(1, None);
     }
 }
@@ -404,7 +468,8 @@ pub fn start() {
     send_rs();
 }
 
-/// Периодика из netd: повторы RS (до RA, максимум 3) и DHCPv6.
+/// Периодика из netd: повторы RS (до RA, максимум 3), истечение SLAAC
+/// по valid lifetime и повторы DHCPv6.
 pub fn tick() {
     let now = crate::time::ticks();
     if !RA_SEEN.load(Ordering::Relaxed)
@@ -416,7 +481,22 @@ pub fn tick() {
         RS_NEXT.store(now + crate::time::ms_to_ticks(4000), Ordering::Relaxed);
         send_rs();
     }
-    let state = DHCP6_STATE.load(Ordering::Relaxed);
+    // Lifetimes не только обновляются повторными RA, но и честно истекают:
+    // текущий SLAAC-адрес откатывается на статический, кандидат при живом
+    // адресе DHCPv6 просто забывается.
+    match ADDR_STATE.lock().expire_slaac(now, OUR_ADDR) {
+        Some(true) => {
+            crate::log_warn!(
+                "ipv6: SLAAC valid lifetime expired, back to static {}",
+                addr_str(OUR_ADDR)
+            );
+        }
+        Some(false) => {
+            crate::log_warn!("ipv6: SLAAC candidate expired, keeping DHCPv6 address");
+        }
+        None => {}
+    }
+    let state = ADDR_STATE.lock().dhcp6_state;
     if (state == 1 || state == 2) && now >= DHCP6_NEXT.load(Ordering::Relaxed) {
         dhcp6_send(if state == 1 { 1 } else { 3 }, None);
     }
@@ -482,13 +562,13 @@ fn dhcp6_send(kind: u8, addr: Option<Ipv6>) {
 pub fn dhcp6_handle(msg: &[u8]) {
     let Some(addr) = abi::net::parse_dhcpv6_addr(msg) else { return };
     match msg.first().copied() {
-        Some(2) if DHCP6_STATE.load(Ordering::Relaxed) == 1 => {
-            DHCP6_STATE.store(2, Ordering::Release);
+        // Переходы состояния и запись адреса — под тем же замком, что и
+        // решение RA: источник адреса не может разойтись с самим адресом.
+        Some(2) if ADDR_STATE.lock().on_dhcp6_advertise() => {
             dhcp6_send(3, Some(addr));
         }
-        Some(7) if DHCP6_STATE.load(Ordering::Relaxed) == 2 => {
-            *ADDR.lock() = addr;
-            DHCP6_STATE.store(3, Ordering::Release);
+        Some(7) if ADDR_STATE.lock().on_dhcp6_reply(addr) => {
+            RA_KEPT_LOGGED.store(false, Ordering::Relaxed);
             crate::log_ok!("ipv6: DHCPv6 address {}", addr_str(addr));
             ns(addr, true);
         }

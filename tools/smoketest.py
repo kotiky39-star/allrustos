@@ -64,7 +64,7 @@ DUMP_TAIL_PROMPT = r"re:\| " + ROOT_PROMPT_REGEX + " crash panic"
 # Локальная сеть главной фазы (DHCP/ARP/ICMP/NDP/DNS на кадрах Ethernet,
 # tools/local_net.py): make test не зависит от внешнего DNS и UDP-сокетов
 # хоста. Фазы tcp/virtio-net остаются на slirp.
-from local_net import LocalNet
+from local_net import DHCP6_ADDR, SLAAC_PREFIX6, LocalNet
 
 
 def demo_error(text, n):
@@ -751,6 +751,10 @@ def main():
         "dhcp lease": {"net"},
         "dhcp nak rediscovery": {"net"},
         "dhcp lease renewed": {"net"},
+        "ipv6 slaac live ra": {"net"},
+        "ipv6 dhcpv6 live ia-na": {"net"},
+        "ipv6 ra repeat keeps dhcpv6": {"net"},
+        "net ipv6 diag dhcpv6": {"net"},
         "nslookup fallback retry": {"net"},
         "nslookup aaaa": {"net"},
         "nslookup cache": {"net"},
@@ -1262,9 +1266,29 @@ def main():
         ("dhcp lease", None, "dhcp: lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3", 10),
         ("net backend registered", None, "net: backend e1000 (builtin)", 20),
         ("net icmp self-test", None, "net: ICMP echo reply from 10.0.2.2", 20),
+        # Строка 15: живой RA локальной сети (M-флаг + fec0::/64) —
+        # SLAAC-адрес EUI-64 применён ядром, а не только разобран парсером.
+        ("ipv6 slaac live ra", None,
+         r"re:ipv6: SLAAC address fec0:0:0:0:[0-9a-f]+:ff:fe[0-9a-f]+:[0-9a-f]+ \(valid 3600s\)", 20),
+        # Строка 15: по M-флагу гость сам ходит в DHCPv6 (Solicit/Request
+        # IA_NA) и получает fec0::99; статистику пира проверяет блок ниже.
+        ("ipv6 dhcpv6 live ia-na", None,
+         "ipv6: DHCPv6 address fec0:0:0:0:0:0:0:99", 20),
+        # Повторный периодический RA того же префикса сразу после DHCPv6
+        # Reply (local_net шлёт его unsolicited на ff02::1): ядро обязано
+        # сохранить адрес DHCPv6, а не откатиться на SLAAC — DHCPv6 после
+        # Reply терминален и сам адрес не вернёт. Статистику пира
+        # (ra_repeat) проверяет блок ниже.
+        ("ipv6 ra repeat keeps dhcpv6", None,
+         "ipv6: RA refresh, keeping DHCPv6 address fec0:0:0:0:0:0:0:99 (SLAAC valid 3600s)", 20),
         ("net config applied", "net\n", "net: IP 10.0.2.15 netmask 255.255.255.0 gateway 10.0.2.2 DNS 10.0.2.3 DNS2 10.0.2.100", 10),
+        # Строка 15: адрес DHCPv6 и его источник видны в диагностике сети
+        # уже после повторного RA (шаг выше доказал, что RA обработан).
+        ("net ipv6 diag dhcpv6", "net\n",
+         r"re:net: IPv6 fec0:0:0:0:0:0:0:99 link-local fe80:0:0:0:[0-9a-f:]+ source dhcpv6", 10),
         ("net ping command", "ping\n", "3 received", 15),
-        # WP7.7: IPv6/NDP/ICMPv6 echo до шлюза локальной сети (fec0::2).
+        # WP7.7: IPv6/NDP/ICMPv6 echo до шлюза локальной сети (fec0::2)
+        # уже с адреса DHCPv6 fec0::99.
         ("net ping6 command", "ping6\n", "3 received", 15),
         # WP7.3: DNS-резолвер против локального ответчика хоста: точный
         # документационный адрес 192.0.2.123, без SKIP и внешнего DNS.
@@ -2297,6 +2321,48 @@ def main():
                 if not all(checks.values()):
                     print(f"local network TCP peer: {checks} "
                           f"errors={local_net.errors}")
+                    ok = False
+            if name == "ipv6 dhcpv6 live ia-na" and ok:
+                # Пир обязан увидеть весь живой обмен строки 15: RS гостя,
+                # Solicit и Request с предложенным адресом, DAD-пробы обоих
+                # адресов (SLAAC EUI-64 и fec0::99). DAD после Reply может
+                # прийти чуть позже строки ядра — ждём до 5 с.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if DHCP6_ADDR in local_net.ipv6["dad"]:
+                        break
+                    time.sleep(0.1)
+                stats = local_net.ipv6
+                checks = {
+                    "rs>=1": stats["rs"] >= 1,
+                    "ra>=1": stats["ra"] >= 1,
+                    "solicit>=1": stats["solicit"] >= 1,
+                    "request>=1": stats["request"] >= 1,
+                    "request_addr_ok": stats["request_addr_ok"] is True,
+                    "dad_slaac": any(
+                        t[:8] == SLAAC_PREFIX6[:8] and t != DHCP6_ADDR
+                        for t in stats["dad"]),
+                    "dad_dhcp6": DHCP6_ADDR in stats["dad"],
+                    "no_errors": not local_net.errors,
+                }
+                if not all(checks.values()):
+                    print(f"local network RA/DHCPv6: {checks} "
+                          f"stats={stats} errors={local_net.errors}")
+                    ok = False
+            if name == "ipv6 ra repeat keeps dhcpv6" and ok:
+                # Пир обязан был отправить повторный RA после Reply:
+                # строка ядра выше без него не появилась бы, но счётчик
+                # пира доказывает отправку независимо от журнала гостя.
+                stats = local_net.ipv6
+                checks = {
+                    "ra_repeat>=1": stats["ra_repeat"] >= 1,
+                    "ra>=2": stats["ra"] >= 2,
+                    "request_addr_ok": stats["request_addr_ok"] is True,
+                    "no_errors": not local_net.errors,
+                }
+                if not all(checks.values()):
+                    print(f"local network RA repeat: {checks} "
+                          f"stats={stats} errors={local_net.errors}")
                     ok = False
             if name == "demo threads" and ok:
                 # WP8.8: одного сообщения с AP недостаточно. Проверяем каждый PID и все шаги.

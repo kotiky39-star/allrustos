@@ -27,6 +27,17 @@ DNS A-адрес — из TEST-NET-3 (RFC 5737, документационный
 диапазон RFC 3849). Плюс TCP-пир 10.0.2.100:8080: MSS 512, window scale,
 SACK; первый сегмент гостя теряется, ответ гостю идёт с перестановкой
 сегментов, FIN пира ретранслируется для проверки TIME_WAIT гостя.
+
+Строка 15 реестра 15.5: живой RA/DHCPv6. На Router Solicitation гостя
+шлюз fec0::2 отвечает unicast Router Advertisement (M-флаг, автономный
+префикс fec0::/64, valid 3600 с): гость обязан собрать SLAAC-адрес
+EUI-64 и по M-флагу запустить DHCPv6; сервер IA_NA выдаёт fec0::99
+(Solicit->Advertise, Request с предложенным адресом -> Reply). DAD-пробы
+гостя (NS с src ::) записываются в статистику, конфликта нет — молчим.
+Сразу после DHCPv6 Reply шлётся повторный периодический RA (unsolicited,
+ff02::1, тот же префикс и M-флаг): гость обязан сохранить адрес DHCPv6
+fec0::99, а не откатиться на SLAAC — DHCPv6 после Reply терминален и
+сам свой адрес не вернёт.
 """
 import os
 import socket
@@ -42,6 +53,13 @@ DNS_IP = bytes([10, 0, 2, 100])
 DNS_MAC = bytes([0x52, 0x55, 0x0A, 0x00, 0x02, 0x64])
 DNS_PORT = 53
 GATEWAY_IP6 = bytes.fromhex("fec00000000000000000000000000002")
+# Строка 15: префикс SLAAC и адрес DHCPv6 IA_NA (та же сеть fec0::/64,
+# что статический адрес и шлюз гостя; значения — как в хост-тесте abi).
+SLAAC_PREFIX6 = bytes.fromhex("fec00000000000000000000000000000")
+DHCP6_ADDR = bytes.fromhex("fec00000000000000000000000000099")
+ALL_ROUTERS6 = bytes.fromhex("ff020000000000000000000000000002")
+ALL_SERVERS6 = bytes.fromhex("ff020000000000000000000100000002")
+ALL_NODES6 = bytes.fromhex("ff020000000000000000000000000001")
 
 LOCAL_DNS_ANSWER = bytes([192, 0, 2, 123])
 LOCAL_DNS_QUESTION = b"\x07example\x03com\x00\x00\x01\x00\x01"  # example.com A IN
@@ -163,6 +181,17 @@ def _icmp6(src, dst, msg):
     return bytes(msg)
 
 
+def _udp6(src, dst, src_port, dst_port, data):
+    segment = bytearray(8 + len(data))
+    segment[0:2] = src_port.to_bytes(2, "big")
+    segment[2:4] = dst_port.to_bytes(2, "big")
+    segment[4:6] = len(segment).to_bytes(2, "big")
+    segment[8:] = data
+    pseudo = src + dst + len(segment).to_bytes(4, "big") + bytes([0, 0, 0, 17])
+    segment[6:8] = (checksum(pseudo + bytes(segment)) or 0xFFFF).to_bytes(2, "big")
+    return bytes(segment)
+
+
 class LocalNet:
     """Сеть 10.0.2.0/24 на кадрах Ethernet: DHCP, ARP, ICMP, NDP, DNS.
 
@@ -187,6 +216,9 @@ class LocalNet:
         self._dhcp_nak_sent = False  # первый REQUEST получает NAK (строка 14)
         self._dns_dropped = False    # первый запрос example.net теряется
         self.tcp = {}                # состояние/статистика TCP-пира :8080
+        # Строка 15: счётчики живого RA/DHCPv6 и цели DAD-проб гостя.
+        self.ipv6 = {"rs": 0, "ra": 0, "ra_repeat": 0, "solicit": 0,
+                     "request": 0, "request_addr_ok": False, "dad": []}
 
     # -- логика кадров ----------------------------------------------------
 
@@ -535,29 +567,39 @@ class LocalNet:
 
 
     def _ipv6_frame(self, src_mac, packet):
-        if len(packet) < 40 or packet[0] >> 4 != 6 or packet[6] != 58:
+        if len(packet) < 40 or packet[0] >> 4 != 6 or packet[6] not in (17, 58):
             return None
         length = int.from_bytes(packet[4:6], "big")
         if 40 + length > len(packet):
             return None
         src, dst, msg = packet[8:24], packet[24:40], packet[40:40 + length]
+        if packet[6] == 17:  # UDP: DHCPv6-клиент гостя (строка 15)
+            return self._dhcp6(src_mac, src, dst, msg)
         if len(msg) < 4:
             return None
         pseudo = src + dst + len(msg).to_bytes(4, "big") + bytes([0, 0, 0, 58])
         if checksum(pseudo + msg) != 0:
             return None
-        if msg[0] == 135 and len(msg) >= 24 and msg[8:24] == GATEWAY_IP6:
-            # Neighbor Solicitation -> Advertisement шлюза fec0::2.
-            na = bytearray(32)
-            na[0] = 136
-            na[4] = 0x60  # Solicited + Override
-            na[8:24] = GATEWAY_IP6
-            na[24] = 2  # Target Link-Layer Address
-            na[25] = 1
-            na[26:32] = GATEWAY_MAC
-            return _frame(src_mac, GATEWAY_MAC, ETH_IPV6,
-                          _ipv6(GATEWAY_IP6, src, 58,
-                                _icmp6(GATEWAY_IP6, src, bytes(na))))
+        if msg[0] == 135 and len(msg) >= 24:
+            if msg[8:24] == GATEWAY_IP6:
+                # Neighbor Solicitation -> Advertisement шлюза fec0::2.
+                na = bytearray(32)
+                na[0] = 136
+                na[4] = 0x60  # Solicited + Override
+                na[8:24] = GATEWAY_IP6
+                na[24] = 2  # Target Link-Layer Address
+                na[25] = 1
+                na[26:32] = GATEWAY_MAC
+                return _frame(src_mac, GATEWAY_MAC, ETH_IPV6,
+                              _ipv6(GATEWAY_IP6, src, 58,
+                                    _icmp6(GATEWAY_IP6, src, bytes(na))))
+            if src == bytes(16):
+                # DAD-проба гостя (строка 15): конфликта нет, молчим,
+                # но цель записываем — смоук проверяет обе пробы.
+                self.ipv6["dad"].append(msg[8:24])
+            return None
+        if msg[0] == 133:  # Router Solicitation -> RA (строка 15)
+            return self._router_advert(src_mac, src, dst, msg)
         if msg[0] == 128 and dst == GATEWAY_IP6 and len(msg) >= 8:
             reply = bytearray(msg)
             reply[0] = 129  # echo reply; id/seq/данные — как в запросе
@@ -565,6 +607,133 @@ class LocalNet:
                           _ipv6(GATEWAY_IP6, src, 58,
                                 _icmp6(GATEWAY_IP6, src, bytes(reply))))
         return None
+
+    def _router_advert(self, src_mac, src, dst, msg):
+        """RA на валидный RS: M-флаг + автономный префикс fec0::/64.
+
+        RS валидируется целиком: ff02::2, link-local источник, code 0,
+        опция Source Link-Layer Address совпадает с MAC кадра. Ответ —
+        unicast на link-local гостя (RFC 4861 допускает ответ на RS).
+        """
+        if dst != ALL_ROUTERS6 or len(msg) < 16 or msg[1] != 0:
+            return None
+        if src[0] != 0xFE or src[1] & 0xC0 != 0x80:
+            return None  # источник RS обязан быть link-local
+        if msg[8] != 1 or msg[9] != 1 or msg[10:16] != src_mac:
+            return None  # SLLA обязана совпасть с кадром
+        self.ipv6["rs"] += 1
+        return self._ra_frame(src_mac, src)
+
+    def _ra_frame(self, dst_mac, dst_ip6):
+        """Кадр RA шлюза: M-флаг + автономный fec0::/64 (valid 3600).
+
+        Один и тот же RA отвечает на RS (unicast на link-local гостя) и
+        уходит периодическим unsolicited на ff02::1 после DHCPv6 Reply.
+        """
+        ra = bytearray(16)
+        ra[0] = 134
+        ra[4] = 64     # Cur Hop Limit
+        ra[5] = 0x80   # M=1: адреса выдаёт DHCPv6 (O=0)
+        ra[6:8] = (1800).to_bytes(2, "big")  # Router Lifetime
+        # Source Link-Layer Address шлюза.
+        ra += bytes([1, 1]) + GATEWAY_MAC
+        # Prefix Information: fec0::/64, L+A, valid 3600, preferred 1800.
+        prefix = bytearray(32)
+        prefix[0] = 3
+        prefix[1] = 4
+        prefix[2] = 64
+        prefix[3] = 0xC0  # on-link + autonomous (SLAAC)
+        prefix[4:8] = (3600).to_bytes(4, "big")
+        prefix[8:12] = (1800).to_bytes(4, "big")
+        prefix[16:32] = SLAAC_PREFIX6
+        ra += prefix
+        self.ipv6["ra"] += 1
+        return _frame(dst_mac, GATEWAY_MAC, ETH_IPV6,
+                      _ipv6(GATEWAY_IP6, dst_ip6, 58,
+                            _icmp6(GATEWAY_IP6, dst_ip6, bytes(ra))))
+
+    @staticmethod
+    def _dhcp6_options(data):
+        """Опции DHCPv6 TLV -> {code: body}; None при битой длине."""
+        options = {}
+        off = 0
+        while off + 4 <= len(data):
+            code = int.from_bytes(data[off:off + 2], "big")
+            length = int.from_bytes(data[off + 2:off + 4], "big")
+            if off + 4 + length > len(data):
+                return None
+            options.setdefault(code, data[off + 4:off + 4 + length])
+            off += 4 + length
+        return options if off == len(data) else None
+
+    def _dhcp6(self, src_mac, src, dst, segment):
+        """DHCPv6 IA_NA сервер (строка 15): Solicit->Advertise fec0::99,
+        Request с этим адресом -> Reply + повторный периодический RA.
+        Запрос валидируется: ff02::1:2, link-local источник, порты
+        546->547, контрольная сумма UDP, Client Identifier и IA_NA на
+        месте; чужой адрес в Request — молчание, а не Reply."""
+        if len(segment) < 8:
+            return None
+        src_port, dst_port, length = (
+            int.from_bytes(segment[i:i + 2], "big") for i in (0, 2, 4))
+        if (src_port, dst_port) != (546, 547) or dst != ALL_SERVERS6:
+            return None
+        if src[0] != 0xFE or src[1] & 0xC0 != 0x80:
+            return None
+        if length < 8 or length > len(segment):
+            return None
+        segment = segment[:length]
+        pseudo = src + dst + len(segment).to_bytes(4, "big") + bytes([0, 0, 0, 17])
+        if checksum(pseudo + segment) != 0:
+            self.errors.append("dhcpv6: bad UDP checksum from guest")
+            return None
+        msg = segment[8:]
+        if len(msg) < 4 or msg[0] not in (1, 3):
+            return None
+        options = self._dhcp6_options(msg[4:])
+        if options is None or 1 not in options or 3 not in options:
+            return None  # без Client ID / IA_NA не отвечаем
+        ia_na = options[3]
+        if len(ia_na) < 12:
+            return None
+        iaid = ia_na[0:4]
+        if msg[0] == 1:  # Solicit -> Advertise
+            self.ipv6["solicit"] += 1
+            reply_type = 2
+        else:  # Request: внутри IA_NA обязан быть предложенный адрес
+            nested = self._dhcp6_options(ia_na[12:])
+            iaaddr = nested.get(5) if nested else None
+            if iaaddr is None or iaaddr[:16] != DHCP6_ADDR:
+                return None
+            self.ipv6["request"] += 1
+            self.ipv6["request_addr_ok"] = True
+            reply_type = 7
+        reply = bytearray([reply_type]) + msg[1:4]  # тот же transaction-id
+        def opt(code, body):
+            return code.to_bytes(2, "big") + len(body).to_bytes(2, "big") + body
+        # Server Identifier (DUID-LL шлюза) + эхо Client Identifier.
+        reply += opt(2, (3).to_bytes(2, "big") + (1).to_bytes(2, "big")
+                     + GATEWAY_MAC)
+        reply += opt(1, options[1])
+        # IA_NA: IAID гостя, T1 1800 / T2 2880, IAADDR fec0::99.
+        iaaddr = (DHCP6_ADDR + (3600).to_bytes(4, "big")
+                  + (7200).to_bytes(4, "big"))
+        reply += opt(3, iaid + (1800).to_bytes(4, "big")
+                     + (2880).to_bytes(4, "big") + opt(5, iaaddr))
+        # DNS-сервер, который гость просил опцией Option Request.
+        reply += opt(23, GATEWAY_IP6)
+        frame = _frame(src_mac, GATEWAY_MAC, ETH_IPV6,
+                       _ipv6(GATEWAY_IP6, src, 17,
+                             _udp6(GATEWAY_IP6, src, 547, 546, bytes(reply))))
+        if reply_type != 7:
+            return frame
+        # Периодический RA роутера сразу после Reply (unsolicited, на
+        # ff02::1, тот же префикс и M-флаг): гость обязан сохранить адрес
+        # DHCPv6, а не откатиться на SLAAC. Порядок кадров сохраняется
+        # транспортом, Reply обрабатывается гостем первым.
+        self.ipv6["ra_repeat"] += 1
+        repeat_ra = self._ra_frame(bytes.fromhex("333300000001"), ALL_NODES6)
+        return [frame, repeat_ra]
 
     # -- транспорт: unix dgram для -netdev dgram, fallback UDP loopback --
     # Семантика одна: датаграмма = целый кадр Ethernet. Unix — основной;

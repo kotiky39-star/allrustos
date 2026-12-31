@@ -12,6 +12,9 @@
 //! проверку подписей: [`sig`] (ECDSA P-256, RSA PKCS#1 v1.5 и RSA-PSS,
 //! все с SHA-256) и [`ed25519`] (принесён из WP16.2 вместе с [`sha512`]).
 //! Это всё ещё НЕ TLS и НЕ проверка цепочки сертификатов (16.5.3+).
+//! Для живой приёмки TLS (16.5.8) добавлены SHA-384 (FIPS 180-4 §6.5)
+//! и ECDSA P-384/SHA-384 verify в [`sig`]: цепочки с P-384 CA и
+//! CertificateVerify `ecdsa_secp384r1_sha384` (0x0503).
 //!
 //! Честные ограничения: код не проходил внешний аудит; constant-time —
 //! на уровне исходника (нет ветвлений/индексов по секрету в сравнении
@@ -27,8 +30,8 @@ pub mod sig;
 
 pub use ed25519::verify as ed25519_verify;
 pub use sig::{
-    ecdsa_p256_sha256_verify, ecdsa_p256_sha256_verify_der, rsa_pkcs1v15_sha256_verify,
-    rsa_pss_sha256_verify,
+    ecdsa_p256_sha256_verify, ecdsa_p256_sha256_verify_der, ecdsa_p384_sha384_verify,
+    ecdsa_p384_sha384_verify_der, rsa_pkcs1v15_sha256_verify, rsa_pss_sha256_verify,
 };
 
 pub type Digest = [u8; 32];
@@ -137,6 +140,52 @@ pub fn sha256(data: &[u8]) -> Option<Digest> {
     let mut h = Sha256::new();
     h.update(data)?;
     Some(h.finish())
+}
+
+// --- SHA-384 (FIPS 180-4 §5.3.4, §6.5) ---
+//
+// SHA-512 с другим IV и усечением выхода до 48 байт; ядро общее с
+// [`sha512`]. Длина в padding — 128-битная, поэтому в отличие от
+// SHA-256 отказ по длине недостижим для срезов в памяти и API
+// безусловный.
+
+pub type Digest384 = [u8; 48];
+
+const IV384: [u64; 8] = [
+    0xcbbb9d5dc1059ed8, 0x629a292a367cd507, 0x9159015a3070dd17, 0x152fecd8f70e5939,
+    0x67332667ffc00b31, 0x8eb44a8768581511, 0xdb0c2e0d64f98fa7, 0x47b5481dbefa4fa4,
+];
+
+#[derive(Clone)]
+pub struct Sha384 {
+    inner: sha512::Sha512,
+}
+
+impl Sha384 {
+    pub fn new() -> Self {
+        Self { inner: sha512::Sha512::with_iv(IV384) }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        self.inner.update(data);
+    }
+
+    pub fn finish(self) -> Digest384 {
+        self.inner.finish_truncated::<48>()
+    }
+}
+
+impl Default for Sha384 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// SHA-384 одним вызовом.
+pub fn sha384(data: &[u8]) -> Digest384 {
+    let mut h = Sha384::new();
+    h.update(data);
+    h.finish()
 }
 
 /// Сравнение без раннего выхода по содержимому (для тегов/MAC одинаковой
@@ -862,6 +911,46 @@ mod tests {
             h.update(&[*byte]).unwrap();
         }
         assert_eq!(h.finish(), sha256(b"abc").unwrap());
+    }
+
+    // FIPS 180-4 примеры SHA-384 (пустой, "abc", 112-байтовый) плюс
+    // границы padding блока 128 байт, сверенные с OpenSSL 3.0.
+    #[test]
+    fn sha384_fips_vectors() {
+        assert_eq!(
+            sha384(b""),
+            hex("38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+        );
+        assert_eq!(
+            sha384(b"abc"),
+            hex("cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+        );
+        // 112 байт: padding не влезает в блок (граница 112 для SHA-512-семейства).
+        assert_eq!(
+            sha384(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            hex("09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712fcc7c71a557e2db966c3e9fa91746039")
+        );
+        // 111/112/128 одинаковых байт: обе стороны границы и полный блок.
+        assert_eq!(
+            sha384(&[b'a'; 111]),
+            hex("3c37955051cb5c3026f94d551d5b5e2ac38d572ae4e07172085fed81f8466b8f90dc23a8ffcdea0b8d8e58e8fdacc80a")
+        );
+        assert_eq!(
+            sha384(&[b'a'; 112]),
+            hex("187d4e07cb306103c69967bf544d0dfbe9042577599c73c330abc0cb64c61236d5ed565ee19119d8c31779a38f791fcd")
+        );
+        assert_eq!(
+            sha384(&[b'a'; 128]),
+            hex("edb12730a366098b3b2beac75a3bef1b0969b15c48e2163c23d96994f8d1bef760c7e27f3c464d3829f56c0d53808b0b")
+        );
+        // Потоковая подача частями даёт тот же дайджест; SHA-384 не
+        // равен усечённому SHA-512 того же входа (другой IV).
+        let mut h = Sha384::new();
+        for chunk in [b"ab".as_slice(), b"c".as_slice()] {
+            h.update(chunk);
+        }
+        assert_eq!(h.finish(), sha384(b"abc"));
+        assert_ne!(&sha384(b"abc")[..], &sha512::sha512(&[b"abc"])[..48]);
     }
 
     // RFC 4231, случаи 1, 2, 3, 6 (ключ длиннее блока).

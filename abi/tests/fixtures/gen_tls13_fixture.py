@@ -14,6 +14,9 @@ example.com, подписи CertificateVerify для обычного поток
   openssl x509 -in cert.pem -outform DER -out cert.der
   openssl pkey -in key.pem -outform DER -out key.der
 Запуск: python3 gen_tls13_fixture.py cert.der key.der
+Фикстура перегенерирована целиком (новый ключ), когда в
+signature_algorithms ClientHello добавился ecdsa_secp384r1_sha384
+(0x0503): transcript изменился, а старого ключа в репозитории нет.
 Подпись проверяется независимо:
   openssl pkeyutl -verify -pubin -inkey pub.pem -rawin -in content -sigfile sig
 """
@@ -126,7 +129,7 @@ def client_hello(secret, cookie=None):
     body += u16(2) + u16(0x1303) + bytes([1, 0])
     exts = ext(0, u16(1 + 2 + 11) + b"\x00" + u16(11) + b"example.com")
     exts += ext(10, u16(2) + u16(0x001d))
-    exts += ext(13, u16(6) + u16(0x0807) + u16(0x0403) + u16(0x0804))
+    exts += ext(13, u16(8) + u16(0x0807) + u16(0x0403) + u16(0x0503) + u16(0x0804))
     exts += ext(16, u16(9) + bytes([8]) + b"http/1.1")
     exts += ext(43, bytes([2]) + u16(0x0304))  # vec8 версий
     exts += ext(51, u16(36) + u16(0x001d) + u16(32) + x25519(secret))

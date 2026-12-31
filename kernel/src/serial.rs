@@ -8,7 +8,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::arch::port::Port;
-use crate::sync::SpinLock;
+use crate::sync::{SpinLock, SpinLockGuard};
 
 const COM1: u16 = 0x3F8;
 
@@ -84,6 +84,20 @@ pub fn write_str(s: &str) {
 /// Пишет байты (`\n` -> `\r\n`).
 pub fn write_bytes(bytes: &[u8]) {
     let _guard = LOCK.lock();
+    write_bytes_locked(bytes);
+}
+
+/// Берёт замок serial на всю форматированную строку.
+///
+/// Порядок замков — `console -> serial` (аудит WP1.1e в `sync.rs`):
+/// вызывающий из консоли сначала держит `CONSOLE`. Пока замок взят,
+/// писать можно только через [`write_bytes_locked`].
+pub(crate) fn lock() -> SpinLockGuard<'static, ()> {
+    LOCK.lock()
+}
+
+/// Пишет байты (`\n` -> `\r\n`); вызывающий уже держит замок из [`lock`].
+pub(crate) fn write_bytes_locked(bytes: &[u8]) {
     // WP3.3: копия журнала в кольцевой буфер — хвост попадает в дамп при панике.
     crate::crashdump::klog_append(bytes);
     if !present() {
@@ -127,13 +141,21 @@ struct SerialWriter;
 
 impl Write for SerialWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        write_str(s);
+        // Замок уже взят в print_fmt на весь формат.
+        write_bytes_locked(s.as_bytes());
         Ok(())
     }
 }
 
 /// Форматированный вывод только в serial.
+///
+/// Замок держится на весь формат, а не на каждый кусок `write_str`:
+/// иначе вывод другого CPU вклинивается между полями строки (livepatch
+/// drain против shell: `drain complete for livepatch: sleeper pid ...`).
+/// Без аллокаций — путь безопасен до инициализации кучи и в панике,
+/// где замок снимается `force_unlock`, а куча может быть занята.
 pub fn print_fmt(args: fmt::Arguments) {
+    let _guard = LOCK.lock();
     let _ = SerialWriter.write_fmt(args);
 }
 

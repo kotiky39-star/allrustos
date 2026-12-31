@@ -8,7 +8,8 @@ from unittest import mock
 from boot_health_smoke import READY as HEALTH_READY, ROOT as HEALTH_ROOT, TIMEOUT as HEALTH_TIMEOUT, _finished
 from shell_prompt import ROOT_PROMPT_EXPECT, root_prompt_after, starts_root_prompt
 from local_net import (
-    GATEWAY_IP6, LOCAL_DNS_QUESTION, LocalNet, checksum, local_dns_response,
+    ALL_NODES6, ALL_ROUTERS6, ALL_SERVERS6, DHCP6_ADDR, GATEWAY_IP6,
+    LOCAL_DNS_QUESTION, SLAAC_PREFIX6, LocalNet, checksum, local_dns_response,
 )
 from smoketest import ANSI, DUMP_TAIL_PROMPT, Machine, demo_error
 from wp166_preview_smoke import BAD as PREVIEW_BAD, _expect_return
@@ -336,6 +337,126 @@ class LocalNetTest(unittest.TestCase):
             udp(guest_ip, bytes([10, 0, 2, 100]), 49152, 53,
                 dns_query(query_id=0x9999)))), [])
         self.assertEqual(len(net.errors), 1)
+
+    def test_frame_level_ra_slaac_dhcpv6(self):
+        # Строка 15: кадры гостя как в главной фазе — RS с link-local,
+        # DHCPv6 Solicit/Request на ff02::1:2, DAD-пробы с src ::.
+        net = LocalNet()
+        guest_mac = bytes.fromhex("525400123456")
+        link_local = bytes.fromhex("fe80000000000000505400fffe123456")
+
+        def frame6(src, dst, next_header, payload):
+            header = bytearray(40)
+            header[0] = 0x60
+            header[4:6] = len(payload).to_bytes(2, "big")
+            header[6] = next_header
+            header[7] = 255
+            header[8:24] = src
+            header[24:40] = dst
+            eth = (bytes.fromhex("333300000002") + guest_mac
+                   + (0x86DD).to_bytes(2, "big"))
+            return (eth + bytes(header) + payload).ljust(60, b"\x00")
+
+        def icmp6(src, dst, msg):
+            msg = bytearray(msg)
+            pseudo = src + dst + len(msg).to_bytes(4, "big") + bytes([0, 0, 0, 58])
+            msg[2:4] = checksum(pseudo + bytes(msg)).to_bytes(2, "big")
+            return bytes(msg)
+
+        # RS -> RA: M-флаг, автономный fec0::/64 valid 3600, сумма верна.
+        rs = bytearray(16)
+        rs[0] = 133
+        rs[8:16] = bytes([1, 1]) + guest_mac
+        reply = net.handle_frame(frame6(
+            link_local, ALL_ROUTERS6, 58, icmp6(link_local, ALL_ROUTERS6, rs)))
+        self.assertEqual(len(reply), 1)
+        ra = reply[0][14 + 40:14 + 40 + 56]
+        self.assertEqual(reply[0][14 + 8:14 + 24], GATEWAY_IP6)
+        self.assertEqual(reply[0][14 + 24:14 + 40], link_local)
+        self.assertEqual((ra[0], ra[5]), (134, 0x80))  # RA, M=1
+        self.assertEqual(ra[16:24], bytes([1, 1]) + bytes.fromhex("52550a000202"))
+        self.assertEqual(ra[24:28], bytes([3, 4, 64, 0xC0]))
+        self.assertEqual(int.from_bytes(ra[28:32], "big"), 3600)
+        self.assertEqual(ra[40:56], SLAAC_PREFIX6)
+        pseudo = (GATEWAY_IP6 + link_local + len(ra).to_bytes(4, "big")
+                  + bytes([0, 0, 0, 58]))
+        self.assertEqual(checksum(pseudo + ra), 0)
+        # RS с чужим SLLA ответа не получает.
+        bad_rs = bytearray(rs)
+        bad_rs[15] ^= 0xFF
+        self.assertEqual(net.handle_frame(frame6(
+            link_local, ALL_ROUTERS6, 58,
+            icmp6(link_local, ALL_ROUTERS6, bad_rs))), [])
+
+        def dhcp6(kind, xid, addr=None):
+            msg = bytearray([kind]) + xid.to_bytes(3, "big")
+            def opt(code, body):
+                return (code.to_bytes(2, "big")
+                        + len(body).to_bytes(2, "big") + body)
+            msg += opt(1, (3).to_bytes(2, "big") + (1).to_bytes(2, "big")
+                       + guest_mac)
+            ia = (1).to_bytes(4, "big") + bytes(8)
+            if addr is not None:
+                ia += opt(5, addr + (3600).to_bytes(4, "big")
+                          + (7200).to_bytes(4, "big"))
+            msg += opt(3, ia)
+            segment = bytearray(8 + len(msg))
+            segment[0:2] = (546).to_bytes(2, "big")
+            segment[2:4] = (547).to_bytes(2, "big")
+            segment[4:6] = len(segment).to_bytes(2, "big")
+            segment[8:] = msg
+            pseudo = (link_local + ALL_SERVERS6
+                      + len(segment).to_bytes(4, "big") + bytes([0, 0, 0, 17]))
+            segment[6:8] = checksum(pseudo + bytes(segment)).to_bytes(2, "big")
+            return frame6(link_local, ALL_SERVERS6, 17, bytes(segment))
+
+        # Solicit -> Advertise с IAADDR fec0::99 и тем же transaction-id.
+        reply = net.handle_frame(dhcp6(1, 0x515101))
+        self.assertEqual(len(reply), 1)
+        self.assertEqual(reply[0][14 + 40 + 8], 2)  # Advertise
+        self.assertEqual(reply[0][14 + 40 + 9:14 + 40 + 12],
+                         (0x515101).to_bytes(3, "big"))
+        self.assertIn(DHCP6_ADDR, reply[0])
+        # Request чужого адреса — молчание; предложенного — Reply, а сразу
+        # за ним повторный периодический RA (unsolicited на ff02::1, тот
+        # же префикс и M-флаг): гость обязан сохранить адрес DHCPv6.
+        wrong = bytes.fromhex("fec00000000000000000000000000098")
+        self.assertEqual(net.handle_frame(dhcp6(3, 0x515102, wrong)), [])
+        reply = net.handle_frame(dhcp6(3, 0x515103, DHCP6_ADDR))
+        self.assertEqual(len(reply), 2)
+        self.assertEqual(reply[0][14 + 40 + 8], 7)  # Reply первым кадром
+        self.assertIn(DHCP6_ADDR, reply[0])
+        repeat = reply[1]
+        self.assertEqual(repeat[0:6], bytes.fromhex("333300000001"))
+        self.assertEqual(repeat[14 + 8:14 + 24], GATEWAY_IP6)
+        self.assertEqual(repeat[14 + 24:14 + 40], ALL_NODES6)
+        ra = repeat[14 + 40:14 + 40 + 56]
+        self.assertEqual((ra[0], ra[5]), (134, 0x80))  # RA, M=1
+        self.assertEqual(ra[24:28], bytes([3, 4, 64, 0xC0]))
+        self.assertEqual(int.from_bytes(ra[28:32], "big"), 3600)
+        self.assertEqual(ra[40:56], SLAAC_PREFIX6)
+        pseudo = (GATEWAY_IP6 + ALL_NODES6 + len(ra).to_bytes(4, "big")
+                  + bytes([0, 0, 0, 58]))
+        self.assertEqual(checksum(pseudo + ra), 0)
+
+        # DAD-пробы (NS src ::) записываются, ответа на них нет.
+        for target in (bytes.fromhex("fec0000000000000505400fffe123456"),
+                       DHCP6_ADDR):
+            ns = bytearray(32)
+            ns[0] = 135
+            ns[8:24] = target
+            ns[24:32] = bytes([1, 1]) + guest_mac
+            solicited = bytes.fromhex("ff0200000000000000000001ff000099")
+            self.assertEqual(net.handle_frame(frame6(
+                bytes(16), solicited, 58, icmp6(bytes(16), solicited, ns))), [])
+        self.assertEqual(net.ipv6["rs"], 1)
+        self.assertEqual(net.ipv6["ra"], 2)  # ответ на RS + повторный после Reply
+        self.assertEqual(net.ipv6["ra_repeat"], 1)
+        self.assertEqual(net.ipv6["solicit"], 1)
+        self.assertEqual(net.ipv6["request"], 1)
+        self.assertTrue(net.ipv6["request_addr_ok"])
+        self.assertEqual(len(net.ipv6["dad"]), 2)
+        self.assertEqual(net.errors, [])
 
     def test_udp_fallback_transport(self):
         # Аудит P1: AF_UNIX SOCK_DGRAM может быть запрещён окружением;

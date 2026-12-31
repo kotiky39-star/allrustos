@@ -614,7 +614,8 @@ struct Writer<'a> {
 
 impl Write for Writer<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        serial::write_str(s);
+        // Замок serial уже взят в print_fmt на весь формат.
+        serial::write_bytes_locked(s.as_bytes());
         if let Some(console) = self.console.as_deref_mut() {
             console.write_bytes(s.as_bytes());
         }
@@ -623,18 +624,26 @@ impl Write for Writer<'_> {
 }
 
 /// Форматированный вывод (используется макросами `print!`/`println!`).
+///
+/// `CONSOLE` и замок serial держатся на весь формат (порядок
+/// `console -> serial`): если serial отпускать между кусками `write_str`,
+/// строка другого CPU (`serial_println!`) вклинивается между полями этой,
+/// и наоборот. Без аллокаций — безопасно до кучи и на пути паники.
 pub fn print_fmt(args: fmt::Arguments) {
     let mut guard = CONSOLE.lock();
+    let _serial = serial::lock();
     let mut writer = Writer { console: guard.as_mut() };
     let _ = writer.write_fmt(args);
 }
 
 /// Выводит сырые байты (например, из системного вызова write).
 pub fn write_bytes(bytes: &[u8]) {
-    // Как в print_fmt, держим CONSOLE до записи в COM1. Иначе write с
-    // другого CPU может попасть между полями одной строки оболочки.
+    // Как в print_fmt, держим CONSOLE и serial до конца записи в COM1.
+    // Иначе write с другого CPU может попасть между полями одной строки
+    // оболочки.
     let mut guard = CONSOLE.lock();
-    serial::write_bytes(bytes);
+    let _serial = serial::lock();
+    serial::write_bytes_locked(bytes);
     if let Some(console) = guard.as_mut() {
         console.write_bytes(bytes);
     }

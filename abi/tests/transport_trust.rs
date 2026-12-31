@@ -195,7 +195,7 @@ fn expected_client_hello(server_name: &str) -> Vec<u8> {
     sni_list.extend(sni);
     exts.extend(ext(0, &sni_list));
     exts.extend(ext(10, &[0, 2, 0, 0x1d]));
-    exts.extend(ext(13, &[0, 6, 0x08, 0x07, 0x04, 0x03, 0x08, 0x04]));
+    exts.extend(ext(13, &[0, 8, 0x08, 0x07, 0x04, 0x03, 0x05, 0x03, 0x08, 0x04]));
     exts.extend(ext(16, &[0, 9, 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']));
     exts.extend(ext(43, &[2, 0x03, 0x04]));
     let mut share = vec![0, 36, 0, 0x1d, 0, 32];
