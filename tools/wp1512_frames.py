@@ -264,6 +264,27 @@ def find_word(frame, word, bg):
     return None
 
 
+def wait_word(capture_frame, word, bg_at, timeout=10.0, sleep=time.sleep,
+              clock=time.monotonic):
+    """Кадр со словом по точным глифам, с ожиданием предъявления.
+
+    Serial-echo «Привет» приходит раньше, чем композитор предъявит
+    кадр с глифами: один снимок сразу после echo флачит под TCG
+    (лог flake-full-smp2-3: cleared=True echoed=True, глифов нет).
+    Критерий тот же — точные битмапы find_word; ждём предъявления
+    повторными снимками в пределах окна, как wait_stable ниже.
+    Возвращает (frame, found, bg) последнего снимка.
+    """
+    deadline = clock() + timeout
+    while True:
+        frame = capture_frame()
+        bg = bg_at(frame)
+        found = find_word(frame, word, bg) if frame else None
+        if found or clock() >= deadline:
+            return frame, found, bg
+        sleep(0.3)
+
+
 # ---- гостевой сценарий ----
 
 def pixel(frame, x, y):
@@ -325,10 +346,13 @@ def check_guest(machine, report, record, selected):
         machine.chord("alt-shift")
         machine.type("\n")
         echoed = machine.wait_for(r"re:^Привет$", 15)
-        frame = capture(machine, WIDTH, HEIGHT)
+        if echoed:
+            frame, found, bg = wait_word(
+                lambda: capture(machine, WIDTH, HEIGHT), "Привет",
+                lambda f: f[3 * (650 * WIDTH + 900):3 * (650 * WIDTH + 900) + 3])
+        else:
+            frame, found, bg = capture(machine, WIDTH, HEIGHT), None, b""
         save("cyrillic-echo", frame)
-        bg = frame[3 * (650 * WIDTH + 900):3 * (650 * WIDTH + 900) + 3]
-        found = find_word(frame, "Привет", bg) if echoed else None
         done[0] = bool(cleared and echoed and found)
         details[0] = (f"echo glyphs at {found}, console bg {tuple(bg)}"
                       if found else f"cleared={cleared} echoed={echoed} glyphs not found")

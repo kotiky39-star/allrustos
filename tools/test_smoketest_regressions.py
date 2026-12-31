@@ -15,7 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from smoketest import DUMP_TAIL_PROMPT, cpuinfo_counters, idle_timer_quiet, mark_offset
+from smoketest import (DUMP_TAIL_PROMPT, cpuinfo_counters, idle_timer_quiet,
+                       mark_offset, netd_blocked, poll_netd_blocked)
 from wp124_visual import read_ppm
 
 
@@ -109,6 +110,47 @@ class MarkOffset(unittest.TestCase):
 
     def test_lone_escape_byte_excluded(self):
         self.assertEqual(mark_offset(b"abc\x1b"), 3)
+
+
+class NetdWaits(unittest.TestCase):
+    """netd block ищется повторными снимками ps, критерий тот же."""
+
+    READY = "   9    0     0     0     9  kernel ready       0   0:00:00    0K    0K    0  netd\n"
+    BLOCK = "   9    0     0     0     9  kernel block       0   0:00:00    0K    0K    0  netd\n"
+
+    def test_blocked_only_when_block(self):
+        self.assertTrue(netd_blocked(self.BLOCK))
+        self.assertFalse(netd_blocked(self.READY))
+        self.assertFalse(netd_blocked("kernel block shell\n"))
+
+    def test_poll_survives_dhcp_wakeup_snapshot(self):
+        # Первый снимок — пробуждение продлением DHCP (ready),
+        # второй — сон: шаг обязан пройти без ослабления критерия.
+        class FakeMachine:
+            offset = 0
+            def __init__(self, snapshots):
+                self.snapshots = snapshots
+                self.current = ""
+            def mark(self):
+                self.offset = 0
+            def type(self, keys):
+                assert keys == "ps\n"
+                self.current = self.snapshots.pop(0)
+            def wait_for(self, pattern, timeout):
+                return True
+            def text(self):
+                return self.current
+        machine = FakeMachine([self.READY, self.BLOCK])
+        self.assertTrue(poll_netd_blocked(machine, timeout=5))
+
+    def test_poll_spinner_never_passes(self):
+        class FakeMachine:
+            offset = 0
+            def mark(self): self.offset = 0
+            def type(self, keys): pass
+            def wait_for(self, pattern, timeout): return True
+            def text(self): return NetdWaits.READY
+        self.assertFalse(poll_netd_blocked(FakeMachine(), timeout=0.2))
 
 
 if __name__ == "__main__":

@@ -102,6 +102,30 @@ def main():
                     i = 3 * ((100 + r) * frames.WIDTH + 88 + 8 * n + c)
                     frame[i:i + 3] = b"\xff\xff\xff"
     assert frames.find_word(bytes(frame), word, bg) is None
+
+    # wait_word: глифы предъявлены не первым кадром (композитор позже
+    # serial-echo) — ожидание находит их; без глифов честно None.
+    good = bytearray(bg * (frames.WIDTH * frames.HEIGHT))
+    for n, char in enumerate(word):
+        for r, byte in enumerate(frames.glyph_for(glyphs, char)):
+            for c in range(8):
+                if byte & (0x80 >> c):
+                    i = 3 * ((100 + r) * frames.WIDTH + 88 + 8 * n + c)
+                    good[i:i + 3] = b"\xff\xff\xff"
+    blank = bytes(bg * (frames.WIDTH * frames.HEIGHT))
+    shots = iter([blank, blank, bytes(good)])
+    now = [0.0]
+    frame, found, got_bg = frames.wait_word(
+        lambda: next(shots), word, lambda f: bg, timeout=5,
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock=lambda: now[0])
+    assert found == (88, 100) and got_bg == bg, (found, got_bg)
+    now[0] = 0.0
+    frame, found, _ = frames.wait_word(
+        lambda: blank, word, lambda f: bg, timeout=0.5,
+        sleep=lambda dt: now.__setitem__(0, now[0] + dt),
+        clock=lambda: now[0])
+    assert found is None
     print("wp1512 frames host test: ok")
 
 

@@ -106,6 +106,34 @@ def demo_error(text, n):
     return None
 
 
+def netd_blocked(text):
+    """netd в снимке ps именно block (ждёт IRQ), а не ready/running."""
+    return re.search(r"kernel\s+block[^\n]*netd", text) is not None
+
+
+def poll_netd_blocked(machine, timeout=20.0):
+    """WP7.5: netd ждёт пакета во сне, а не в цикле опроса.
+
+    Один снимок ps флачит: продление DHCP-аренды (T1 8 с) будит netd
+    ровно в момент снимка, и строка честно показывает ready при CPU% 0
+    (лог flake-merge-smp2: ready + три «dhcp: lease renewed» следом).
+    Критерий не ослабляется — та же строка kernel block ... netd, но
+    ищем её повторными снимками ps в пределах окна: спиннер в block
+    не попадёт никогда, спящий netd — между пробуждениями.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        machine.mark()
+        machine.type("ps\n")
+        if not machine.wait_for(ROOT_PROMPT_EXPECT, 10):
+            return False
+        if netd_blocked(machine.text()[machine.offset:]):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def cpuinfo_counters(text):
     """15.5 строка 17: счётчики из вывода cpuinfo (BSP interrupts + per-CPU).
 
@@ -1268,7 +1296,7 @@ def main():
         ("tcp client loss reorder", "tcpdemo client 10.0.2.100 8080\n",
          "tcpdemo: client ok sent 8192 received 4096", 40),
         # WP7.5: netd ждёт пакета во сне на прерывании, а не в цикле опроса.
-        ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 10),
+        ("netd waits without spinning", "ps\n", "re:kernel\\s+block[^\\n]*netd", 20),
         # WP7.4: RX/TX обслуживаются по прерыванию (netd спит до IRQ).
         ("e1000 irq delivery", "cpuinfo\n", "re:e1000 (msi|irq): .*[1-9][0-9]* interrupts", 10),
         # WP13.2.1: без -device qemu-xhci главная фаза честно без USB.
@@ -2206,10 +2234,15 @@ def main():
             if isinstance(expect, tuple):
                 expect, skip_expect = expect
             t0 = time.monotonic()
-            if keys is not None:
-                machine.mark()
-                machine.type(keys)
-            ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
+            if name == "netd waits without spinning":
+                # Повторные снимки ps: один снимок ловит пробуждение
+                # netd продлением DHCP (см. poll_netd_blocked).
+                ok = poll_netd_blocked(machine, timeout)
+            else:
+                if keys is not None:
+                    machine.mark()
+                    machine.type(keys)
+                ok = machine.wait_for(expect if skip_expect is None else alt_pattern(expect, skip_expect), timeout)
             if name.startswith("slot preview ") and ok:
                 shown = machine.wait_for(ROOT_PROMPT_EXPECT, 10)
                 exits = re.findall(r"^\[exit code (\d+)\]$", machine.text()[machine.offset:], re.M)
