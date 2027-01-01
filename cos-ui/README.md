@@ -78,6 +78,12 @@ cos-ui/
   tools/build.py        tokens.json -> css/tokens.css, спрайт -> HTML
   tools/check_contrast.py  проверка контраста WCAG 2.1
   tools/shot.py         скриншоты экранов через Playwright
+  dock.html             концепция «Мобиль», ред. 5 (halftone + пиксельные иконки + живое стекло): 8 экранов 1920×1080 и спецификация
+  DOCK.md               обоснование «Мобиля», рецепт стекла и отличия от «Орбиты-2»
+  css/dock.css          стили «Мобиля»: halftone-листы, пиксельные иконки, живое стекло, полка, окна, пульт, лаунчер
+  fonts/                Onest 400–800 и JetBrains Mono 400/600, woff2
+  tools/shot-dock.mjs   скриншоты «Мобиля» 1920×1080 (Node Playwright)
+  img/halftone-*.jpg    растровые обои 1920×1080: Графит, Бумага, Моно
 ```
 
 ```bash

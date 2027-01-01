@@ -30,7 +30,7 @@ def main() -> int:
 
     OUT.mkdir(exist_ok=True)
     files = [args.file] if args.file else ["screens.html", "screens-light.html", "concepts.html",
-                                          "components.html", "icons.html"]
+                                          "components.html", "icons.html", "dock.html"]
     with sync_playwright() as pw:
         browser = pw.chromium.launch(args=["--force-device-scale-factor=1"])
         for name in files:
