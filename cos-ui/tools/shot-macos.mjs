@@ -1,4 +1,4 @@
-// Скриншоты страницы «macOS-стиль»: каждый .screen — ровно 1920×1080, плюс вся страница.
+// Скриншоты страницы «macOS × QAH»: каждый .screen — ровно 1920×1080, плюс вся страница.
 // node tools/shot-macos.mjs
 import { chromium } from 'playwright';
 import path from 'node:path';

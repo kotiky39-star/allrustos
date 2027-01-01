@@ -9,9 +9,11 @@
 генерируются в CSS-переменные, иконки — в SVG. Любой размер переносится в код
 целым числом пикселей.
 
-Отдельная ветка дизайна — **«macOS-стиль»**: [`macos.html`](macos.html) и
-[`MACOS.md`](MACOS.md). Это параллельная задача со своей геометрией и активами;
-выбранная ниже «Орбита-2» остаётся выбором по умолчанию и не меняется.
+Отдельная ветка дизайна — **«macOS × QAH»**: [`macos.html`](macos.html) и
+[`MACOS.md`](MACOS.md). Каркас macOS с собственным характером QAH: кнопки окна
+как в Windows 11, знак Q с лучом, аврора-акцент, луч фокуса и пилюли запуска
+в Dock. Это параллельная задача со своей геометрией и активами; выбранная ниже
+«Орбита-2» остаётся выбором по умолчанию и не меняется.
 
 ---
 
@@ -88,12 +90,12 @@ cos-ui/
   fonts/                Onest 400–800 и JetBrains Mono 400/600, woff2
   tools/shot-dock.mjs   скриншоты «Мобиля» 1920×1080 (Node Playwright)
   img/halftone-*.jpg    растровые обои 1920×1080: Графит, Бумага, Моно
-  macos.html            концепция «macOS-стиль»: 7 экранов 1920×1080, галерея и спецификация
-  MACOS.md              обоснование «macOS-стиля», метрики, лицензии и границы совпадения с macOS
-  css/macos.css         стили «macOS-стиля»: меню-бар, Finder, Dock, Spotlight, Пункт управления, Launchpad, уведомления, блокировка
+  macos.html            концепция «macOS × QAH»: 7 экранов 1920×1080, галерея и спецификация
+  MACOS.md              обоснование «macOS × QAH», метрики, активы и границы отличий от macOS
+  css/macos.css         стили концепции: меню-бар, Finder, Dock, Spotlight, Пункт управления, Launchpad, уведомления, блокировка, кнопки окна
   macos-assets/         Inter Variable, оригинальные обои 1920×1080, спрайт из 39 иконок
-  tools/gen_macos.py    генератор macos.html
-  tools/shot-macos.mjs  скриншоты «macOS-стиля» 1920×1080 (Node Playwright)
+  tools/gen_macos.py    генератор macos.html: экраны, знак Q, кнопки окна
+  tools/shot-macos.mjs  скриншоты «macOS × QAH» 1920×1080 (Node Playwright)
 ```
 
 ```bash
@@ -101,7 +103,7 @@ python3 tools/build.py            # пересобрать CSS и спрайт
 python3 tools/check_contrast.py  # проверить контраст (правит tokens.json)
 python3 tools/shot.py             # снять экраны в shots/
 python3 tools/gen_macos.py        # пересобрать macos.html
-node tools/shot-macos.mjs         # снять 7 экранов macOS-стиля в shots/
+node tools/shot-macos.mjs         # снять 7 экранов «macOS × QAH» в shots/
 ```
 
 ---

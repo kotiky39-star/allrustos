@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-# Генератор страницы «macOS-стиль» для QAH/COS.
+# Генератор страницы «macOS × QAH» для QAH/COS.
 # Пишет cos-ui/macos.html: 7 экранов 1920×1080 + спецификация.
 import os, re, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICONS = open(os.path.join(ROOT, 'macos-assets', 'icons.svg'), encoding='utf-8').read()
 
-APPLE_PATH = "M318.7 268.7c-.2-36.7 16.4-64.4 50-84.8-18.8-26.9-47.2-41.7-84.7-44.6-35.5-2.7-74.3 20.7-88.5 20.7-15 0-49.4-19.7-76.4-19.7C63.3 141.2 4 184.8 4 273.5c0 26.2 4.8 53.3 14.4 81.2 12.8 36.7 59 126.7 107.2 125.2 25.2-.6 43-17.9 75.8-17.9 31.8 0 48.3 17.9 76.4 17.9 48.6-.7 90.4-82.5 102.6-119.3-65.2-30.7-61.7-90-61.7-91.9zm-56.6-164.2c27.3-32.4 24.8-61.9 24-72.5-24.1 1.4-52 16.4-67.9 34.9-17.5 19.8-27.8 44.3-25.6 71.9 26.1 2 49.9-11.4 69.5-34.3z"
-def apple_logo():
-    return f'<span class="mb-apple"><svg viewBox="0 0 384 512"><path d="{APPLE_PATH}"/></svg></span>'
+def qah_logo():
+    return ('<span class="mb-qah"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">'
+            '<circle cx="8.1" cy="8.7" r="5.2" stroke-width="2"/>'
+            '<path d="M10.9 11.5 L15.3 15.9" stroke-width="2.2"/>'
+            '<path class="ray" d="M15 1.6 L15.5 2.8 L16.7 3.3 L15.5 3.8 L15 5 L14.5 3.8 L13.3 3.3 L14.5 2.8 Z" stroke="none"/>'
+            '</svg></span>')
 
 GLYPHS = {
  'wifi': '<path d="M2.6 8.7 C5.4 6.1 8.6 4.8 12 4.8 C15.4 4.8 18.6 6.1 21.4 8.7"/><path d="M5.7 12 C7.5 10.3 9.6 9.4 12 9.4 C14.4 9.4 16.5 10.3 18.3 12"/><path d="M8.9 15.3 C9.8 14.4 10.8 14 12 14 C13.2 14 14.2 14.4 15.1 15.3"/><circle cx="12" cy="18.4" r="1.25" fill="currentColor" stroke="none"/>',
@@ -51,6 +54,9 @@ GLYPHS = {
  'arrow-right': '<path d="M5 12 H19 M13.4 6.4 L19 12 L13.4 17.6" stroke-width="2.2"/>',
  'lock': '<rect x="5" y="10.5" width="14" height="10" rx="2.8"/><path d="M8.2 10.5 V7.8 C8.2 5.6 9.9 4 12 4 C14.1 4 15.8 5.6 15.8 7.8 V10.5"/>',
  'chev-up': '<path d="M6 15 L12 9 L18 15" stroke-width="2.3"/>',
+ 'win-min': '<path d="M5.5 12 H18.5" stroke-width="1.8"/>',
+ 'win-max': '<rect x="6.2" y="6.2" width="11.6" height="11.6" rx="1.8" stroke-width="1.8"/>',
+ 'win-close': '<path d="M6.6 6.6 L17.4 17.4 M17.4 6.6 L6.6 17.4" stroke-width="1.8"/>',
 }
 
 def ui(name, cls='', stroke_width=None):
@@ -64,7 +70,7 @@ def screen_open(theme='light', extra=''):
     return f'<div class="screen screen--{theme} {extra}">'
 
 def menubar(active=None, date_text='пт, 1 янв. 18:44'):
-    left = apple_logo() + '<span class="mb-app">Finder</span>'
+    left = qah_logo() + '<span class="mb-app">Finder</span>'
     for it in ['Файл', 'Правка', 'Вид', 'Переход', 'Окно', 'Справка']:
         left += f'<span class="mb-item">{it}</span>'
     def pill(inner, key):
@@ -137,8 +143,8 @@ ICONVIEW_ITEMS = [
 ]
 
 def finder(theme='light', view='list', x=292, y=122, w=1336, h=712, title='Документы'):
+    side = ''
     dark = ' dark' if theme == 'dark' else ''
-    side = '<div class="lights"><span class="light r"></span><span class="light y"></span><span class="light g"></span></div>'
     side += '<div class="sb-section"><div class="sb-head">Избранное</div>'
     for gname, label in SB_FAV:
         sel = ' sel' if label == 'Документы' else ''
@@ -167,6 +173,12 @@ def finder(theme='light', view='list', x=292, y=122, w=1336, h=712, title='До�
         <span class="tb-btn">{ui('share')}</span>
         <span class="tb-btn">{ui('tag')}</span>
         <span class="tb-btn">{ui('more')}</span>
+      </div>
+      <span class="tb-sep"></span>
+      <div class="wc">
+        <span class="wc-btn" title="Свернуть">{ui('win-min')}</span>
+        <span class="wc-btn" title="Развернуть">{ui('win-max')}</span>
+        <span class="wc-btn wc-close" title="Закрыть">{ui('win-close')}</span>
       </div>
     </div>'''
 
@@ -230,7 +242,7 @@ def spotlight():
 def control_center():
     def orb(kind, name, gname):
         return f'<span class="orb orb--{kind}">{ui(gname)}</span>'
-    conn = orb('blue', 'wifi', 'wifi') + orb('blue', 'bt', 'bluetooth') + orb('blue', 'airdrop', 'airdrop') + orb('green', 'link', 'link')
+    conn = orb('aurora', 'wifi', 'wifi') + orb('aurora', 'bt', 'bluetooth') + orb('aurora', 'airdrop', 'airdrop') + orb('green', 'link', 'link')
     now = f'''<div class="cc-tile cc-now">
       <div class="cover"></div>
       <span class="cc-airplay">{ui('airplay')}</span>
@@ -342,19 +354,19 @@ def lock_screen():
 screens = []
 
 # 01 Рабочий стол
-screens.append(('Рабочий стол', 'Светлая тема, Finder в виде списка, Dock с набором системных приложений и две иконки на столе. Меню-бар и Dock — живое стекло над обоями.',
+screens.append(('Рабочий стол', 'Светлая тема, Finder в виде списка, Dock с системными приложениями и две иконки на столе. Кнопки окна — как в Windows 11, в меню-баре знак Q с лучом, на кромке окна — луч фокуса.',
     screen_open('light') + '<div class="wall wall--light"></div>' + desk_icons() + finder('light', 'list') + menubar() + dock() + '</div>'))
 
 # 02 Тёмная тема
-screens.append(('Тёмная тема', 'Тот же Finder в тёмном оформлении и в иконном виде: папки и документы крупнее, подписи белые, выбранный элемент — синий.',
+screens.append(('Тёмная тема', 'Тот же Finder в тёмном оформлении и в иконном виде: папки и документы крупнее, подписи белые, выбранная подпись — на бирюзовой плашке, в Dock — пилюли запуска.',
     screen_open('dark') + '<div class="wall wall--dark"></div>' + desk_icons() + finder('dark', 'icons') + menubar() + dock() + '</div>'))
 
 # 03 Spotlight
-screens.append(('Spotlight', 'Поиск по системе по центру экрана: запрос «Заметки», лучшее соответствие, недавние заметки и папка слева, крупная иконка и сведения справа.',
+screens.append(('Spotlight', 'Поиск по системе по центру экрана: запрос «Заметки», лучшее соответствие на аврора-градиенте, недавние заметки и папка слева, крупная иконка и сведения справа.',
     screen_open('light') + '<div class="wall wall--light wall--dim"></div>' + desk_icons() + finder('light', 'list') + '<div class="sp-shade"></div>' + spotlight() + menubar(active='search') + dock() + '</div>'))
 
 # 04 Пункт управления
-screens.append(('Пункт управления', 'Панель под меню-баром: Wi‑Fi, Bluetooth, AirDrop и режим модема, медиа-плитка, ползунки яркости и громкости, три нижние кнопки.',
+screens.append(('Пункт управления', 'Панель под меню-баром: бирюзовые кнопки Wi‑Fi, Bluetooth и AirDrop, режим модема, медиа-плитка, ползунки яркости и громкости, три нижние кнопки.',
     screen_open('light') + '<div class="wall wall--light"></div>' + finder('light', 'list', x=212, y=122, w=1260, h=712) + control_center() + menubar(active='cc') + dock() + '</div>'))
 
 # 05 Launchpad
@@ -385,12 +397,12 @@ spec_html = '''<section class="spec">
       <h3>Сетка и метрики</h3>
       <table>
         <tr><td>Экран</td><td><b>1920×1080</b>, 1 pt = 1 px</td></tr>
-        <tr><td>Меню-бар</td><td>28 px, текст 13 px, иконки 18 px</td></tr>
-        <tr><td>Окно Finder</td><td><b>1336×712</b>, радиус 12, тень 44/96</td></tr>
+        <tr><td>Меню-бар</td><td>28 px, текст 13 px, иконки 18 px, знак Q 18 px</td></tr>
+        <tr><td>Окно Finder</td><td><b>1336×712</b>, радиус 12, тень 44/96, луч фокуса 84×3 px</td></tr>
         <tr><td>Сайдбар и заголовок</td><td>206 px; панель инструментов 52 px; шапка списка 29 px; строка 30 px</td></tr>
-        <tr><td>Светофор</td><td>12 px, центры 20/40/60 px, отступ сверху 19 px</td></tr>
+        <tr><td>Кнопки окна</td><td>40×30 px, значки 10 px, радиус 6 px, справа 6 px — как в Windows 11</td></tr>
         <tr><td>Строка пути</td><td>30 px, подписи 11,5 px</td></tr>
-        <tr><td>Dock</td><td><b>74 px</b>, иконки 52 px, ячейка 54 px, зазор 5 px, радиус 20, низ 8 px</td></tr>
+        <tr><td>Dock</td><td><b>74 px</b>, иконки 52 px, ячейка 54 px, зазор 5 px, радиус 20, низ 8 px, пилюля запуска 16×2,5 px</td></tr>
         <tr><td>Spotlight</td><td><b>760×422</b>, шапка 66 px, результаты 408 px, превью 352 px, радиус 17</td></tr>
         <tr><td>Пункт управления</td><td><b>360 px</b>, плитка 156 px, ползунок 46 px, нижние 80 px, радиус 21</td></tr>
         <tr><td>Launchpad</td><td>7×4, ячейка 150×187, иконка <b>106 px</b>, подпись 13,5 px, поиск 248×30</td></tr>
@@ -401,11 +413,13 @@ spec_html = '''<section class="spec">
     <div class="spec-card">
       <h3>Цвет и материалы</h3>
       <div class="swatches">
-        <span class="sw" style="background:#0A7AFF"></span><span class="sw" style="background:#2B8BF8"></span><span class="sw" style="background:#0C6EE8"></span><span class="sw" style="background:#FF5F57"></span><span class="sw" style="background:#FEBC2E"></span><span class="sw" style="background:#28C840"></span><span class="sw" style="background:#1E1E20"></span><span class="sw" style="background:#F5F5F7"></span>
+        <span class="sw" style="background:#0A8278"></span><span class="sw" style="background:#0A8F82"></span><span class="sw" style="background:#07786F"></span><span class="sw" style="background:#22C7B4"></span><span class="sw" style="background:#48D7C5"></span><span class="sw" style="background:#1E1E20"></span><span class="sw" style="background:#F5F5F7"></span>
       </div>
       <table>
-        <tr><td>Акцент и выбор</td><td><b>#0A7AFF</b>; выбранная строка — градиент #2B8BF8 → #0C6EE8</td></tr>
-        <tr><td>Светофор</td><td>#FF5F57, #FEBC2E, #28C840 с кромкой 0,5 px</td></tr>
+        <tr><td>Акцент «Аврора»</td><td><b>#0A8278</b>; выбранная строка — градиент #0A8F82 → #07786F; в тёмной теме #48D7C5</td></tr>
+        <tr><td>Кнопки окна</td><td>глифы #3D3D42 / #D4D4DA; hover закрытия #C42B1C, остальных — rgba(0,0,0,.065)</td></tr>
+        <tr><td>Луч фокуса</td><td>84×3 px по центру верхней кромки: #1EC7B4 → #7BEFE0, свечение 12 px</td></tr>
+        <tr><td>Пилюли запуска</td><td>16×2,5 px в Dock: #22C7B4 → #0A9D8F; в тёмной теме #6CEBDA</td></tr>
         <tr><td>Текст</td><td>#1D1D1F; вторичный #6E6E73; третичный #86868B</td></tr>
         <tr><td>Окно, свет / тьма</td><td>#FFFFFF / #1E1E20; сайдбар — молочное стекло 78–80 % с blur 44</td></tr>
         <tr><td>Меню-бар</td><td>rgba(26,26,34,.16) + blur 24 saturate 1.8; текст с тенью 0 1 2</td></tr>
@@ -434,13 +448,13 @@ spec_html = '''<section class="spec">
     <div class="spec-card">
       <h3>Иконки и активы</h3>
       <table>
-        <tr><td>Набор</td><td>39 векторных символов: 28 приложений, папка, корзина, диск и 7 типов документов</td></tr>
+        <tr><td>Набор</td><td>39 векторных символов приложений и файлов + знак Q с лучом и три глифа кнопок окна</td></tr>
         <tr><td>Форма</td><td>суперэллипс <b>n = 5</b>, радиус 48 в поле 100×100 — сквиркл вместо простого roundrect</td></tr>
         <tr><td>Размеры</td><td>Dock 52 px, Launchpad 106 px, Finder 66 px, сайдбар 16 px, уведомления 38 px</td></tr>
         <tr><td>Свет и тень</td><td>верхний блик на градиенте + внутренняя кромка 1 px; внешняя тень 0 3 4 rgba(0,0,0,.30)</td></tr>
         <tr><td>Обои</td><td>Оригинальные генеративные листы 1920×1080, JPEG q94; не копии обоев Apple</td></tr>
         <tr><td>Шрифт</td><td>Inter Variable (SIL OFL), 344 КБ, лежит в <b>macos-assets/</b></td></tr>
-        <tr><td>Честно об Apple</td><td>Силуэт яблока в меню-баре — Font Awesome Free (CC BY 4.0); узнаваемые мотивы приложений нарисованы вектором для концепта; бинарные ресурсы macOS не используются</td></tr>
+        <tr><td>Честно об Apple</td><td>Знак Q, иконки и обои оригинальные; логотип Apple и бинарные ресурсы macOS не используются. Кнопки окна вдохновлены Windows 11 и нарисованы заново</td></tr>
       </table>
       <p class="spec-note"><b>Живое стекло.</b> Слои: обои → окно → меню-бар/Dock → Spotlight/панели → уведомления → экран блокировки. Каждый стеклянный слой имеет blur 24–56 px, saturate 1.45–1.9 и белую кромку 0,5 px; на слабом железе blur можно снизить до 16–20 px.</p>
     </div>
@@ -448,8 +462,9 @@ spec_html = '''<section class="spec">
   <div class="spec-card" style="margin-top:16px">
     <h3>Соответствие macOS и границы</h3>
     <table>
-      <tr><td>Совпадает</td><td>Структура меню-бара и Dock, светофор и заголовок Finder, сайдбар с тегами, списочный и иконный виды, строка пути, Spotlight с превью, Пункт управления из девяти модулей, Launchpad 7×4, Центр уведомлений с виджетами, экран блокировки с крупными часами.</td></tr>
-      <tr><td>Отличается</td><td>Шрифт в скриншотах — Inter вместо SF Pro; обои и графика иконок оригинальные, поэтому это не побитовая копия ресурсов Apple. На Mac с установленным SF Pro стек шрифтов подхватит его первым.</td></tr>
+      <tr><td>Каркас macOS</td><td>Структура меню-бара и Dock, заголовок Finder, сайдбар с тегами, списочный и иконный виды, строка пути, Spotlight с превью, Пункт управления из девяти модулей, Launchpad 7×4, Центр уведомлений с виджетами, экран блокировки с крупными часами.</td></tr>
+      <tr><td>Характер QAH</td><td>Вместо светофора — кнопки окна как в Windows 11; вместо яблока — знак Q с лучом; системный синий заменён на аврору #0A8278; на кромке активного окна — луч фокуса; в Dock — пилюли запуска; кнопки связи в Пункте управления бирюзовые.</td></tr>
+      <tr><td>Отличается от macOS</td><td>Шрифт Inter вместо SF Pro; обои, иконки и знак оригинальные. Это не побитовая копия ресурсов Apple; на Mac с установленным SF Pro стек шрифтов подхватит его первым.</td></tr>
       <tr><td>Что дальше</td><td>Mission Control, Stage Manager, диалоги сохранения и контекстные меню; тёмные варианты Spotlight, Пункта управления, Launchpad и Центра уведомлений; анимации открытия (масштаб от иконки, пружина 0,24 с).</td></tr>
     </table>
   </div>
@@ -459,7 +474,7 @@ html = f'''<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>macOS-стиль — концепция интерфейса QAH/COS</title>
+<title>macOS × QAH — концепция интерфейса QAH/COS</title>
 <meta name="viewport" content="width=1280">
 <link rel="stylesheet" href="css/macos.css">
 </head>
@@ -468,27 +483,27 @@ html = f'''<!doctype html>
 <div class="page">
   <header class="masthead">
     <div>
-      <div class="kicker">QAH · COS — концепция интерфейса · 01.01.2027</div>
-      <h1>macOS.</h1>
-      <p class="lead">Рабочий стол, который узнаётся с первого взгляда: <b>меню-бар, Finder, Dock, Spotlight, Пункт управления, Launchpad, Центр уведомлений и экран блокировки</b>. Семь экранов 1920×1080, собраны на живом стекле и векторных иконках.</p>
+      <div class="kicker">QAH · COS — концепция «macOS × QAH» · 01.01.2027</div>
+      <h1>macOS <span class="x">×</span> QAH</h1>
+      <p class="lead">macOS-каркас, но не копия: привычные <b>меню-бар, Finder, Dock, Spotlight, Пункт управления, Launchpad, Центр уведомлений и экран блокировки</b> — с характером QAH. Кнопки окна как в Windows 11, знак Q с лучом, аврора-акцент, луч фокуса и пилюли запуска в Dock. Семь экранов 1920×1080 на живом стекле и оригинальных иконках.</p>
     </div>
     <div class="meta">
       <div class="meta-row"><span>Экран</span><b>1920 × 1080</b></div>
       <div class="meta-row"><span>Экранов</span><b>7</b></div>
-      <div class="meta-row"><span>Ориентир</span><b>macOS Sonoma / Sequoia</b></div>
+      <div class="meta-row"><span>Ориентир</span><b>macOS + Windows 11</b></div>
       <div class="meta-row"><span>Стекло</span><b>blur 24–56 · saturate 1.8</b></div>
       <div class="meta-row"><span>Иконки</span><b>39 векторных символов</b></div>
-      <div class="meta-row"><span>Шрифт</span><b>SF-стек · Inter</b></div>
+      <div class="meta-row"><span>Шрифт</span><b>Inter Variable · OFL</b></div>
     </div>
   </header>
   <div class="cards">
-    <div class="card"><div class="n">01</div><h3>Один в один по структуре</h3><p>Высота меню-бара 28 px, окно Finder с сайдбаром 206 px и панелью 52 px, Dock 74 px с иконками 52 px. Пропорции взяты у macOS, а не «в духе».</p></div>
+    <div class="card"><div class="n">01</div><h3>Каркас macOS, характер QAH</h3><p>Меню-бар 28 px, Finder 1336×712, Dock 74 px — пропорции macOS. Но кнопки окна как в Windows 11, знак Q с лучом, аврора-акцент, луч фокуса и пилюли запуска — уже QAH.</p></div>
     <div class="card"><div class="n">02</div><h3>Настоящее стекло</h3><p>Меню-бар, Dock, панели и сайдбар размывают обои и окна: blur 24–56 px с насыщением 1.45–1.9, белой кромкой 0,5 px и мягкими многослойными тенями.</p></div>
-    <div class="card"><div class="n">03</div><h3>Свои иконки и обои</h3><p>39 символов нарисованы вектором в сквирклах n = 5: Finder, Safari, «Сообщения», «Фото», «Заметки» и другие. Обои оригинальные, яблоко — Font Awesome Free (CC BY 4.0).</p></div>
+    <div class="card"><div class="n">03</div><h3>Свои иконки, обои и знак</h3><p>39 символов нарисованы вектором в сквирклах n = 5: Finder, Safari, «Сообщения», «Фото», «Заметки» и другие. Обои и знак Q с лучом оригинальные; яблока Apple в кадре нет.</p></div>
   </div>
   {shots_html}
   {spec_html}
-  <footer class="foot"><span>QAH · COS — «macOS-стиль». Apple, macOS, Finder, Safari — товарные знаки Apple Inc. Яблоко — <a href="https://fontawesome.com/license/free" style="color:inherit">Font Awesome Free, CC BY 4.0</a>.</span><span>macos.html · css/macos.css · macos-assets/ · 1920×1080</span></footer>
+  <footer class="foot"><span>QAH · COS — «macOS × QAH». Иконки, обои и знак Q оригинальные; Apple, macOS, Finder, Safari — товарные знаки Apple Inc.</span><span>macos.html · css/macos.css · macos-assets/ · 1920×1080</span></footer>
 </div>
 </body>
 </html>
