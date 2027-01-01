@@ -1082,6 +1082,7 @@ def main():
         "kaslr shell measurement": {"fs"},
         "kaslr proc redacted": {"fs"},
         "kaslr proc slots": {"fs"},
+        "kaslr proc source": {"fs"},
         "volume read-only inventory root": {"fs"},
         "volume read-only inventory write refused": {"fs"},
         "volume read-only inventory remove refused": {"fs"},
@@ -1218,10 +1219,12 @@ def main():
         ("cpu smep+smap", None, "SMEP true SMAP true", 1),
         # WP10.5: канарейка поставлена до kernel_main; источник назван честно
         # (rdrand в TCG, на KVM-хосте без него допустим tsc-mix).
-        # WP10.3.2: перемещаемый образ ядра; загрузчик применил RELATIVE-
-        # релокации при slide=0, ядро сверило каждый слот с addend.
+        # WP10.3.2/10.3.4: перемещаемый образ ядра; загрузчик применил
+        # RELATIVE-релокации при случайном slide, ядро сверило каждый
+        # слот с addend+slide. Точный slide в журнал не печатается;
+        # без rdrand/rdseed допустима только громкая DISABLED-строка.
         ("kaslr relocations applied", None,
-         r"re:kaslr: relocations [1-9][0-9]* applied slide 0x0", 1),
+         r"re:kaslr: (enabled \((rdrand|rdseed)\), relocations [1-9][0-9]* applied, slots [1-9][0-9]* entropy [0-9]+ bits|DISABLED \(no rdrand/rdseed entropy\), relocations [1-9][0-9]* applied, fixed base|FORCED slide \(test build\), relocations [1-9][0-9]* applied, slots [1-9][0-9]* entropy [0-9]+ bits)", 1),
         ("stack protector canary", None,
          r"re:stack protector: strong \(canary: (rdrand|rdseed|tsc-mix), kernel\+modules\+userland\)", 1),
         # WP10.2: ASLR userland включён, источник назван честно.
@@ -1396,6 +1399,12 @@ def main():
         # в госте нет, гейт TLS честно закрыт.
         ("trust status gate refused", 'trust-status\n', 'trust: tls-gate=refused (nothing sent)', 15),
         ("trust status roots none", 'trust-status\n', 'trust: roots=none', 15),
+        # WP16.5.8a: энтропия закрыта (CSPRNG + getrandom, seed только
+        # RDSEED/RDRAND; в TCG +rdrand), но время недостоверно и корней
+        # нет — гейт выше остаётся refused.
+        ("trust status entropy os-csprng", 'trust-status\n', r're:trust: entropy=os-csprng source=(rdseed|rdrand) getrandom=present seeded=yes', 15),
+        ("trust status time rtc-unverified", 'trust-status\n', 'trust: time=rtc-unverified', 15),
+        ("getrandom entropy", 'randtest\n', 'RANDTEST: ALL OK', 15),
         ("assistant disabled by default", 'assistant status\n', 'assistant: disabled (opt-in required); nothing sent', 15),
         ("assistant ask refused without opt-in", 'assistant ask /askpreview/short.txt\n', 'assistant: refused assistant is off (opt-in required); nothing sent', 15),
         ("assistant selftest cancel timeout offline", 'assistant selftest\n', 'assistant selftest: opt-in, no-key, insecure, cancel, timeout, parse ok; offline only, live API not verified', 15),
@@ -1978,7 +1987,8 @@ def main():
         # WP9.2 основной путь: цели и замены из метаданных, обе записи lpfix.
         ("livepatch hotfix module", "insmod /lib/modules/lpfix.ko\n", "lpfix.ko: hotfix", 15),
         ("livepatch apply from module", "livepatch apply lpfix\n", "lp_demo_answer -> lpfix:lp_demo_answer_v2", 15),
-        ("livepatch via thunk", None, "lpfix:lp_demo_answer_v2 (thunk 0 at 0xffffffff8", 1),
+        # WP10.3.4: адрес thunk — в окне ядра при случайном slide, не link-base.
+        ("livepatch via thunk", None, r"re:lpfix:lp_demo_answer_v2 \(thunk 0 at 0xffffffff[89a-f][0-9a-f]{7}", 1),
         # WP9.1: цель вне демо-функции; теперь вторая запись метаданных lpfix.
         ("livepatch apply non-demo target", None, "mouse::sensitivity -> lpfix:lp_mouse_sensitivity_v2", 5),
         ("livepatch status", "livepatch status\n", "PATCHED -> lpfix:lp_demo_answer_v2", 10),
@@ -2090,7 +2100,7 @@ def main():
         # перехода нет, система продолжает работу. Негативы: мусор и
         # отсутствующий файл — отказ без утечки фреймов.
         ("kexec stage kernel ok", "kexec --stage /kernel.elf\n",
-         r"re:kexec: staged image phys 0x[0-9a-f]+-0x[0-9a-f]+, slide 0x0, bootinfo 0x[0-9a-f]+, memmap \d+ descriptors, tables \d+ page\(s\) pml4 0x[0-9a-f]+, trampoline 0x[0-9a-f]+, bitmap 0x[0-9a-f]+, rolled back, frames free (\d+) -> \1 \(stage only, no transition\)", 60),
+         r"re:kexec: staged image phys 0x[0-9a-f]+-0x[0-9a-f]+, slide 0x[0-9a-f]+, bootinfo 0x[0-9a-f]+, memmap \d+ descriptors, tables \d+ page\(s\) pml4 0x[0-9a-f]+, trampoline 0x[0-9a-f]+, bitmap 0x[0-9a-f]+, rolled back, frames free (\d+) -> \1 \(stage only, no transition\)", 60),
         ("kexec stage text refused", "kexec --stage /hello.txt\n",
          r"re:kexec: /hello\.txt: refused: bad ELF magic \(stage rolled back, frames free (\d+) -> \1\)", 15),
         ("kexec stage missing refused", "kexec --stage /no-such-kernel.elf\n",
@@ -2134,10 +2144,14 @@ def main():
          r"re:umount: /mnt unmounted \(synced, clean\)[\s\S]*no such file[\s\S]*Hello from FAT", 15),
         ("ktest mounts", "ktest mounts\n",
          "ktest: mounts OK (root+ram volumes, EBUSY umount, dev/proc bounds, fsck copy lost=3 cross=1 dir=2 reread ok)", 30),
-        # WP10.3.1: измерение KASLR без перемещения; база в /proc скрыта.
-        ("kaslr shell measurement", "kaslr\n", r"re:kaslr: base 0xffffffff80000000 slide 0x0 span \d+ slots \d+ entropy \d+ bits enabled: no", 10),
+        # WP10.3.4: случайный slide включён (в TCG +rdrand — enabled: yes;
+        # на хосте без rdrand/rdseed честно enabled: no source: none);
+        # база в окне верхних 2 ГиБ, slide кратен 64 КиБ (младшие 4 hex
+        # цифры — нули), база в /proc скрыта.
+        ("kaslr shell measurement", "kaslr\n", r"re:kaslr: base 0xffffffff[89a-f][0-9a-f]{7} slide (0x0|0x[0-9a-f]+0000) span \d+ slots \d+ entropy \d+ bits enabled: (yes|no) source: (rdrand|rdseed|none) forced: (yes|no)", 10),
         ("kaslr proc redacted", "cat /proc/kaslr\n", "slide: redacted", 10),
         ("kaslr proc slots", "cat /proc/kaslr\n", "entropy_bits:", 10),
+        ("kaslr proc source", "cat /proc/kaslr\n", r"re:enabled: (yes|no)[\s\S]*source: (rdrand|rdseed|none)", 10),
     ] + ([
         ("volume read-only inventory root", 'cat /proc/volumes\n', 'Layout: whole-disk; secondary=none-in-root-view', 10),
         ("volume read-only inventory write refused", 'write /PROC/VOLUMES never-write\n', 'write: /PROC/VOLUMES: operation not permitted', 10),
@@ -3481,8 +3495,9 @@ def main():
         ("dumpcat: checksum", None, "checksum OK", 5),
         ("dumpcat: panic time", None, r"re:crash time: [0-9 :-]{19} \(RTC\)", 5),
         ("dumpcat: matching kernel", None, r"re:build-id: [0-9a-f]{16} \(match\)", 5),
-        # WP10.3.3: заголовок дампа несёт slide загрузки краша.
-        ("dumpcat: kaslr slide", None, "kaslr slide: 0x0 (dump boot)", 5),
+        # WP10.3.3/10.3.4: заголовок дампа несёт slide загрузки краша
+        # (случайный, кратен 64 КиБ).
+        ("dumpcat: kaslr slide", None, r"re:kaslr slide: (0x0|0x[0-9a-f]+0000) \(dump boot\)", 5),
         ("dumpcat: halted CPUs recorded", None, f"other CPUs halted: {n - 1}/{n - 1}", 5),
         # 15.5 строка 11: секция диагностики v4 — стеки всех CPU (не
         # только упавшего), задачи и идентичность модуля. Модуль в этой

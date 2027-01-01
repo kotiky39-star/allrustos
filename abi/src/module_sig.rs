@@ -11,16 +11,22 @@
 //!
 //! Режимы: `warn` (по умолчанию — существующие неподписанные модули не
 //! ломаются, решение пишется в журнал) и `enforce` (неподписанный или
-//! битый модуль `insmod` отклоняет). Доверенные ключи и режим — файл
-//! конфигурации `/lib/modules/module-signing.conf` (парсер [`parse_config`]);
-//! боевой ключ — решение владельца, в репозитории его нет, тестовый ключ
-//! смоуков честно помечен TEST ONLY и живёт только в образе сборки.
+//! битый модуль `insmod` отклоняет). Пока боевой якорь не provisioned,
+//! доверенные ключи и режим берутся из `/lib/modules/module-signing.conf`
+//! (парсер [`parse_config`]), а тестовый ключ смоуков честно помечен
+//! TEST ONLY и живёт только в образе сборки. Provisioned публичный якорь
+//! встраивается в ядро из `kernel/module-trust-anchor.conf`
+//! ([`parse_anchor`]): тогда конфиг на диске не может ни добавить ключ,
+//! ни понизить режим. Приватный ключ в репозиторий и образ не попадает.
+//!
+//! Ротация — несколько active-ключей одновременно; отзыв — флаг
+//! `revoked`, после которого даже валидная подпись отклоняется. Срок
+//! действия не вводится: доверенного времени у ядра пока нет, а проверка
+//! по недоверенным часам была бы обходом, а не защитой.
 //!
 //! Честные ограничения: подпись доказывает происхождение и целостность
-//! файла, а не безопасность кода; отзыва ключей и срока действия нет
-//! (ротация = новый конфиг); конфиг на том же диске, что и модули, —
-//! защита от подмены требует доверенного хранилища (решение владельца,
-//! как корневое хранилище TLS 16.5.4).
+//! файла, а не безопасность кода; якорь защищает политику модулей только
+//! настолько, насколько доверен сам образ ядра/загрузчик.
 
 use crate::crypto::{ed25519_verify, sha256};
 
@@ -53,6 +59,9 @@ pub struct TrustedKey {
     /// Ключ помечен в конфиге как тестовый (TEST ONLY): показывается в
     /// `modsig keys`, чтобы тестовое доверие не выглядело боевым.
     pub test_only: bool,
+    /// Отозванный ключ остаётся в политике явно (а не просто удаляется),
+    /// чтобы журнал отличал компрометацию/отзыв от неизвестного ключа.
+    pub revoked: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,10 +84,14 @@ impl Config {
     pub fn find(&self, id: u32) -> Option<TrustedKey> {
         self.keys.iter().flatten().find(|k| k.id == id).copied()
     }
+
+    pub fn active_key_count(&self) -> usize {
+        self.keys.iter().flatten().filter(|k| !k.revoked).count()
+    }
 }
 
 /// Разбор `/lib/modules/module-signing.conf`: строки `mode warn|enforce` и
-/// `key <id> <hex64> [test-only]`, `#` — комментарий. Ошибка — строка-
+/// `key <id> <hex64> [test-only] [revoked]`, `#` — комментарий. Ошибка — строка-
 /// причина; вызывающий обязан не молчать (ядро при битом конфиге уходит
 /// в enforce без ключей: fail closed, а не тихое доверие).
 pub fn parse_config(data: &[u8]) -> Result<Config, &'static str> {
@@ -114,13 +127,15 @@ pub fn parse_config(data: &[u8]) -> Result<Config, &'static str> {
                     .ok_or("key id must be a nonzero u32")?;
                 let hex = parts.next().ok_or("key line needs a 64-hex public key")?;
                 let public_key = parse_hex32(hex).ok_or("public key must be 64 hex chars")?;
-                let test_only = match parts.next() {
-                    None => false,
-                    Some("test-only") => true,
-                    Some(_) => return Err("unknown key flag (only test-only)"),
-                };
-                if parts.next().is_some() {
-                    return Err("trailing data on key line");
+                let mut test_only = false;
+                let mut revoked = false;
+                for flag in parts.by_ref() {
+                    match flag {
+                        "test-only" if !test_only => test_only = true,
+                        "revoked" if !revoked => revoked = true,
+                        "test-only" | "revoked" => return Err("duplicate key flag"),
+                        _ => return Err("unknown key flag (only test-only/revoked)"),
+                    }
                 }
                 if config.find(id).is_some() {
                     return Err("duplicate key id");
@@ -130,12 +145,40 @@ pub fn parse_config(data: &[u8]) -> Result<Config, &'static str> {
                     .iter_mut()
                     .find(|k| k.is_none())
                     .ok_or("too many trusted keys (max 8)")?;
-                *slot = Some(TrustedKey { id, public_key, test_only });
+                *slot = Some(TrustedKey { id, public_key, test_only, revoked });
             }
             _ => return Err("unknown config directive"),
         }
     }
     Ok(config)
+}
+
+/// Разбор встроенного в ядро публичного якоря
+/// (`kernel/module-trust-anchor.conf`).
+///
+/// `Ok(None)` — якорь не provisioned: в файле только комментарии/пусто,
+/// ядро вправе использовать тестовый конфиг на диске. `Ok(Some(config))` —
+/// боевой якорь: режим обязан быть `enforce`, хотя бы один ключ active и
+/// не test-only, test-only ключей нет вообще. Отозванные ключи допустимы
+/// рядом с active: так компрометация старого ключа видна в политике, а не
+/// маскируется удалением. Любая другая непустая форма — ошибка, и ядро
+/// обязано уйти в enforce без ключей (fail closed), а не откатиться к
+/// конфигу на том же диске, что и модули.
+pub fn parse_anchor(data: &[u8]) -> Result<Option<Config>, &'static str> {
+    let config = parse_config(data)?;
+    if config.key_count() == 0 && config.mode == Mode::Warn {
+        return Ok(None);
+    }
+    if config.mode != Mode::Enforce {
+        return Err("trust anchor mode must be enforce");
+    }
+    if config.keys.iter().flatten().any(|k| k.test_only) {
+        return Err("trust anchor must not contain test-only keys");
+    }
+    if config.active_key_count() == 0 {
+        return Err("trust anchor needs at least one active key");
+    }
+    Ok(Some(config))
 }
 
 fn parse_hex32(hex: &str) -> Option<[u8; 32]> {
@@ -216,6 +259,9 @@ pub fn verify(data: &[u8], config: &Config) -> Verdict {
     let Some(key) = config.find(key_id) else {
         return Verdict::Invalid("signing key is not trusted");
     };
+    if key.revoked {
+        return Verdict::Invalid("signing key is revoked");
+    }
     let mut message = [0u8; DOMAIN.len() + 4 + 32];
     message[..DOMAIN.len()].copy_from_slice(DOMAIN);
     message[DOMAIN.len()..DOMAIN.len() + 4].copy_from_slice(&key_id.to_le_bytes());

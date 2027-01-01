@@ -2,7 +2,9 @@
 //! парсер конфига. Фикстура подписана tools/module_sign.py опубликованным
 //! TEST ONLY ключом 104 (seed в инструменте, боевого ключа в репозитории нет).
 
-use abi::module_sig::{Config, Decision, Mode, Verdict, decide, elf_part, parse_config, verify};
+use abi::module_sig::{
+    Config, Decision, Mode, Verdict, decide, elf_part, parse_anchor, parse_config, verify,
+};
 
 const ELF: &[u8] = b"\x7fELF fake module bytes for WP10.4 host test";
 // sign_module(ELF, TEST_SEED, 104) из tools/module_sign.py.
@@ -59,6 +61,42 @@ fn untrusted_key_is_invalid_not_unsigned() {
 }
 
 #[test]
+fn revoked_key_is_rejected_even_with_valid_signature() {
+    let cfg = parse_config(
+        b"mode enforce\nkey 104 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09 test-only revoked\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.active_key_count(), 0);
+    assert!(matches!(verify(&signed(), &cfg), Verdict::Invalid(why) if why.contains("revoked")));
+    assert_eq!(decide(cfg.mode, verify(&signed(), &cfg)), Decision::Deny);
+}
+
+#[test]
+fn anchor_requires_enforce_active_non_test_key() {
+    // Не provisioned: только комментарии.
+    assert!(parse_anchor(b"# public keys only\n").unwrap().is_none());
+    // Ротация: старый отозван, новый active.
+    let anchor = parse_anchor(
+        b"mode enforce\nkey 1 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff revoked\nkey 2 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09\n",
+    )
+    .unwrap()
+    .expect("provisioned anchor");
+    assert_eq!(anchor.mode, Mode::Enforce);
+    assert_eq!(anchor.active_key_count(), 1);
+    // Боевой якорь нельзя ослабить ни warn, ни test-only, ни отсутствием
+    // active-ключа.
+    for bad in [
+        &b"key 2 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09\n"[..],
+        b"mode warn\nkey 2 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09\n",
+        b"mode enforce\nkey 2 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09 test-only\n",
+        b"mode enforce\nkey 2 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09 revoked\n",
+        b"mode enforce\n",
+    ] {
+        assert!(parse_anchor(bad).is_err(), "accepted anchor: {:?}", String::from_utf8_lossy(bad));
+    }
+}
+
+#[test]
 fn policy_warn_allows_enforce_denies() {
     let valid = Verdict::Valid { key_id: 104, test_only: true };
     assert_eq!(decide(Mode::Warn, valid), Decision::Allow);
@@ -87,6 +125,7 @@ fn config_parser_rejects_garbage() {
         b"key 0 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09\n",
         b"key 104 xyz\n",
         b"key 104 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09 bogus\n",
+        b"key 104 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09 revoked revoked\n",
         b"trust everything\n",
         b"key 104 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09\nkey 104 f94166181cde345bfd57ba3712638b93f35fad1d49ad6568d294a635f1b00d09\n",
     ] {

@@ -579,42 +579,75 @@ use abi::module_sig::{self, Config as SigConfig, Decision as SigDecision, Mode a
 
 struct SigState {
     config: SigConfig,
-    /// Откуда взят конфиг (для `modsig`): путь, default или ошибка.
+    /// Откуда взят конфиг (для `modsig`): якорь, путь, default или ошибка.
     source: String,
+    /// Политика из встроенного публичного якоря: диск-конфиг игнорируется,
+    /// ручное понижение режима запрещено.
+    anchored: bool,
     seq: u64,
     journal: Vec<String>,
 }
 
 static SIG_STATE: SpinLock<Option<SigState>> = SpinLock::new("modsig", None);
 
-/// Ленивая загрузка конфига при первом insmod/modsig (VFS к этому моменту
-/// поднята). Нет файла — warn без ключей; битый конфиг — fail closed
+/// Публичный якорь, встроенный в образ ядра. Только публичные ключи;
+/// приватный ключ владельца в репозиторий и образ не попадает.
+const TRUST_ANCHOR: &[u8] = include_bytes!("../module-trust-anchor.conf");
+
+/// Ленивая загрузка политики при первом insmod/modsig (VFS к этому моменту
+/// поднята). Provisioned якорь имеет приоритет и полностью заменяет
+/// конфиг на диске; битый якорь — fail closed без отката к диску. Без
+/// якоря: нет файла — warn без ключей; битый конфиг — fail closed
 /// (enforce без ключей) с записью в журнал, а не тихое доверие.
 fn sig_ensure() {
     if SIG_STATE.lock().is_some() {
         return;
     }
-    let (config, source) = match vfs::read_all("/", module_sig::CONFIG_PATH) {
-        Ok(bytes) => match module_sig::parse_config(&bytes) {
-            Ok(config) => (config, String::from(module_sig::CONFIG_PATH)),
-            Err(why) => {
-                let mut config = SigConfig::default_warn();
-                config.mode = SigMode::Enforce;
-                (config, format!("{} (parse error: {}; fail closed)", module_sig::CONFIG_PATH, why))
-            }
-        },
-        Err(code) if code == errno::ENOENT => {
-            (SigConfig::default_warn(), String::from("default (no config file)"))
-        }
-        Err(code) => {
+    let (config, source, anchored) = match module_sig::parse_anchor(TRUST_ANCHOR) {
+        Ok(Some(config)) => (
+            config,
+            String::from("built-in trust anchor (kernel/module-trust-anchor.conf)"),
+            true,
+        ),
+        Err(why) => {
             let mut config = SigConfig::default_warn();
             config.mode = SigMode::Enforce;
-            (config, format!("config unreadable ({}); fail closed", errno::describe(code)))
+            (
+                config,
+                format!("built-in trust anchor (parse error: {}; fail closed)", why),
+                true,
+            )
         }
+        Ok(None) => match vfs::read_all("/", module_sig::CONFIG_PATH) {
+            Ok(bytes) => match module_sig::parse_config(&bytes) {
+                Ok(config) => (config, String::from(module_sig::CONFIG_PATH), false),
+                Err(why) => {
+                    let mut config = SigConfig::default_warn();
+                    config.mode = SigMode::Enforce;
+                    (
+                        config,
+                        format!("{} (parse error: {}; fail closed)", module_sig::CONFIG_PATH, why),
+                        false,
+                    )
+                }
+            },
+            Err(code) if code == errno::ENOENT => {
+                (SigConfig::default_warn(), String::from("default (no config file)"), false)
+            }
+            Err(code) => {
+                let mut config = SigConfig::default_warn();
+                config.mode = SigMode::Enforce;
+                (
+                    config,
+                    format!("config unreadable ({}); fail closed", errno::describe(code)),
+                    false,
+                )
+            }
+        },
     };
     let mut state = SIG_STATE.lock();
     if state.is_none() {
-        let mut st = SigState { config, source, seq: 0, journal: Vec::new() };
+        let mut st = SigState { config, source, anchored, seq: 0, journal: Vec::new() };
         let loaded = format!(
             "policy loaded: mode={} trusted_keys={} source={}",
             st.config.mode.name(), st.config.key_count(), st.source
@@ -678,16 +711,22 @@ pub fn sig_status() -> (SigMode, Vec<module_sig::TrustedKey>, String) {
     )
 }
 
-/// Ручное переключение режима из shell (root; журналируется). Снятие
-/// enforce вручную — честное ограничение PARTIAL: блокировка политики
-/// (lockdown) — решение владельца вместе с боевым ключом.
-pub fn sig_set_mode(mode: SigMode) {
+/// Ручное переключение режима из shell (root; журналируется). Пока якорь
+/// не provisioned, снятие enforce вручную возможно для тестового образа.
+/// С боевым якорем понижение запрещено: иначе root-shell или подменённый
+/// диск-конфиг сводили бы якорь на нет.
+pub fn sig_set_mode(mode: SigMode) -> bool {
     sig_ensure();
     let mut guard = SIG_STATE.lock();
     let state = guard.as_mut().expect("sig_ensure initialized state");
+    if state.anchored && mode != SigMode::Enforce {
+        sig_journal(state, String::from("mode downgrade refused (built-in trust anchor)"));
+        return false;
+    }
     let old = state.config.mode;
     state.config.mode = mode;
     sig_journal(state, format!("mode {} -> {} (shell, root)", old.name(), mode.name()));
+    true
 }
 
 /// Последние решения журнала подписей (кольцо на 32 записи).

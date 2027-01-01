@@ -118,7 +118,7 @@ pub fn check(cwd: &str, path: &str) -> Result<String, String> {
 /// форматирование — после замера свободных фреймов.
 #[derive(Clone, Copy)]
 struct StageReport {
-    /// WP10.3.3: slide по общему слот-плану (пока 0).
+    /// WP10.3.4: случайный slide staging по общему слот-плану.
     slide: u64,
     image_start: u64,
     image_end: u64,
@@ -260,7 +260,10 @@ fn stage_inner(
     input: &[EfiMemoryDescriptor],
     synthesized: &mut [EfiMemoryDescriptor],
 ) -> Result<StageReport, StageFailure> {
-    let report = kexec_check::check(data, budget).map_err(StageFailure::Check)?;
+    // WP10.3.4: staging выбирает случайный slide из случайности ядра,
+    // как загрузчик при обычной загрузке; --check базу не выбирает.
+    let report = kexec_check::check_with_entropy(data, budget, Some(crate::aslr::random_u64()))
+        .map_err(StageFailure::Check)?;
     let framebuffer_end = if boot.framebuffer.size == 0 {
         0
     } else {
@@ -337,9 +340,9 @@ fn stage_inner(
             return Err(StageFailure::Verify("kernel image"));
         }
     }
-    // WP10.3.2/10.3.3: релокации staging-образа при плановом slide
-    // (пока 0) — как load_kernel stub-а, база из того же слот-плана
-    // abi::kaslr::plan_load_base (случайный выбор — 10.3.4).
+    // WP10.3.2/10.3.4: релокации staging-образа при случайном slide —
+    // как load_kernel stub-а, база из того же слот-плана
+    // abi::kaslr::plan_load_base.
     // Проверка выше шла по байтам файла, поэтому применение после неё:
     // слоты в файле нулевые и после применения обязаны отличаться.
     // SAFETY: блок образа выделен guard-ом на image_pages, отображён в
@@ -393,8 +396,17 @@ fn stage_inner(
         rsdp_addr: boot.rsdp_addr,
         efi_system_table: boot.efi_system_table,
         loader_pml4: pml4,
-        // WP13.1: Live/RAM переживает kexec — барьер нельзя снять переходом.
-        flags: boot.flags,
+        // WP13.1: Live/RAM переживает kexec — барьер нельзя снять
+        // переходом. WP10.3.4: источник KASLR — случайность ядра
+        // этого staging (slide выбран выше), прежний источник загрузчика
+        // к новому образу не относится.
+        flags: (boot.flags
+            & !(abi::boot::BOOT_FLAG_KASLR_SOURCE_MASK | abi::boot::BOOT_FLAG_KASLR_FORCED))
+            | if report.relocations > 0 {
+                abi::kaslr::EntropySource::Kernel.flags_bits()
+            } else {
+                0
+            },
     };
     // SAFETY: страница BootInfo выделена guard-ом, отображена в HHDM,
     // размер BootInfo меньше страницы.

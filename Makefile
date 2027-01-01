@@ -60,7 +60,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview assistant ls grep getenv stdlibtest uidtest permtest texttest irqtest copytest qasm workspace-update qasld qar qcc mkimage native-build
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview assistant ls grep getenv stdlibtest uidtest randtest permtest texttest irqtest copytest qasm workspace-update qasld qar qcc mkimage native-build
 WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
 WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
 ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)
@@ -218,8 +218,13 @@ wp116-boot-elf-inputs:
 	mv build/wp116-boot-elf-pair/init.elf.tmp build/wp116-boot-elf-pair/init.elf
 	mv build/wp116-boot-elf-pair/statusd.elf.tmp build/wp116-boot-elf-pair/statusd.elf
 
+# WP10.3.5: QAH_KASLR_FORCED_SLIDE=0|max|tlb|<slot> собирает stub с
+# принудительным slide краёв плана (тестовая сборка; в штатном образе
+# переменная не задаётся). Cargo сам перестраивает stub при смене env
+# (option_env! в dep-info), цель stub phony — вызов cargo не пропускается.
 stub:
-	$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi $(if $(WP163_BOOT_ORIGIN),--features wp163-boot-origin)
+	$(if $(QAH_KASLR_FORCED_SLIDE),QAH_KASLR_FORCED_SLIDE=$(QAH_KASLR_FORCED_SLIDE)) \
+		$(CARGO) build -p uefi-stub --release --target x86_64-unknown-uefi $(if $(WP163_BOOT_ORIGIN),--features wp163-boot-origin)
 
 user:
 	$(CARGO) build -p userland --release --target x86_64-unknown-none --bins $(if $(WP87_EDGE_WIDE),--features wp87-edge-wide)
@@ -242,6 +247,7 @@ SEABIOS ?= $(firstword $(wildcard /usr/share/seabios/bios.bin /usr/share/qemu/bi
 legacy-stub:
 	@mkdir -p build
 	RUSTFLAGS="-C relocation-model=static -C link-arg=-Tlegacy-stub/link.ld" \
+		$(if $(QAH_KASLR_FORCED_SLIDE),QAH_KASLR_FORCED_SLIDE=$(QAH_KASLR_FORCED_SLIDE)) \
 		$(CARGO) build -p legacy-stub --release --target x86_64-unknown-none
 	$(OBJCOPY) -O binary $(LEGACY_STAGE2_ELF) build/stage2.bin
 	@python3 -c "import subprocess,sys; out=subprocess.run(['nm','$(LEGACY_STAGE2_ELF)'],capture_output=True,text=True).stdout; end=[int(l.split()[0],16) for l in out.splitlines() if l.endswith(' __bss_end')]; assert end and end[0] < 0x60000, f'stage2 image end {end} overlaps bounce buffer 0x60000'; print(f'stage2: build/stage2.bin, image end {end[0]:#x} (< 0x60000 bounce)')"
@@ -557,6 +563,7 @@ gdb:
 # WP4.3: хост-тесты abi (ELF, sysv_hash против таблицы rust-lld) и fat (mkfs.fat-образ).
 unit: $(SO_LIBS) $(PIE_ELFS)
 	python3 tools/module_sign.py selftest
+	python3 tools/key_provision.py selftest
 	python3 tools/release_sign.py --write disk/relcheck
 	$(CARGO) test -p abi -p fat --target $(HOST)
 	@mkdir -p build
@@ -702,6 +709,28 @@ ab-boot-test: build check-ovmf
 # `native: candidate booted`.
 wp169-candidate-check: build check-ovmf
 	python3 tools/wp169_candidate_check.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image $(IMG)
+
+.PHONY: kaslr-two-boot
+# WP10.3.4 приёмка KASLR: две загрузки одного образа — разные базы
+# ядра (третья при совпадении). Нужен собранный build/test.img
+# (make test его создаёт); на KVM: QEMU_EXTRA="-enable-kvm -cpu host".
+kaslr-two-boot: check-ovmf
+	python3 tools/kaslr_two_boot.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)"
+
+.PHONY: kaslr-edges
+# WP10.3.5 края KASLR: одна загрузка с ожиданием режима EXPECT
+# (forced-zero/forced-max/forced-tlb/disabled/random) + потребители под
+# slide и негативный смоук утечки базы. Forced-режимы требуют сборки
+# stub с тем же QAH_KASLR_FORCED_SLIDE, например:
+#   make kaslr-edges QAH_KASLR_FORCED_SLIDE=max EXPECT=forced-max
+# disabled: QEMU_EXTRA="-cpu qemu64,+smep,+smap,-rdrand,-rdseed".
+kaslr-edges: build check-ovmf
+	@test -n "$(EXPECT)" || { echo "usage: make kaslr-edges EXPECT=forced-max QAH_KASLR_FORCED_SLIDE=max"; exit 1; }
+	rm -f build/test.img
+	mkfs.fat -F $(FAT) -n COSDISK -C build/test.img $$(( $(IMG_SIZE_MB) * 1024 )) >/dev/null
+	$(MKIMAGE) put build/test.img build/root >/dev/null
+	$(MKIMAGE) put build/test.img tools/fixtures >/dev/null
+	python3 tools/kaslr_edges.py --qemu "$(QEMU)" --firmware "$(FIRMWARE)" --image build/test.img --mem $(MEM) --smp $(SMP) --extra "$(QEMU_EXTRA)" --expect $(EXPECT)
 
 test: build check-ovmf unit safety
 	@test -d build/root || { echo "build/root missing: run make build first"; exit 1; }

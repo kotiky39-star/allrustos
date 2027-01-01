@@ -175,6 +175,84 @@ pub fn mkdir(path: &str) -> i64 {
     syscall2(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64)
 }
 
+/// WP16.5.8a: случайные байты CSPRNG ядра (`SYS_GETRANDOM`).
+/// Буфер длиннее потолка одного вызова (`abi::sys::GETRANDOM_MAX`)
+/// режется на куски; возвращает число записанных байт (= длина
+/// буфера) или отрицательный errno (`-EAGAIN` — нет аппаратной
+/// энтропии или не удался reseed ядра, слабого fallback нет).
+/// При ошибке после частичной выдачи уже записанные куски остаются
+/// в буфере — вызывающий обязан считать весь буфер недействительным.
+pub fn getrandom(buf: &mut [u8]) -> i64 {
+    let total = buf.len();
+    for chunk in buf.chunks_mut(abi::sys::GETRANDOM_MAX as usize) {
+        let r = syscall3(SYS_GETRANDOM, chunk.as_mut_ptr() as u64, chunk.len() as u64, 0);
+        if r != chunk.len() as i64 {
+            return if r < 0 { r } else { -errno::EIO };
+        }
+    }
+    total as i64
+}
+
+/// WP16.5.8a: источник энтропии ОС для гейта доверия
+/// (`abi::trust::EntropySource`). Качество `OsCsprng` заявляется
+/// только после успешной пробы [`OsEntropy::probe`]: до пробы и
+/// после любого отказа `getrandom` качество — `None`, `fill`
+/// отказывает и зануляет буфер. Сам по себе источник TLS не
+/// открывает: корней и доверенного времени в госте по-прежнему
+/// нет, `assistant_tls` на живой режим не переключается.
+pub struct OsEntropy {
+    probed_ok: bool,
+}
+
+impl Default for OsEntropy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OsEntropy {
+    pub const fn new() -> Self {
+        Self { probed_ok: false }
+    }
+
+    /// Проба: 32 байта из ядра, не все одинаковые (залипший
+    /// генератор — отказ). Байты пробы затираются и не используются
+    /// как ключевой материал.
+    pub fn probe(&mut self) -> bool {
+        let mut scratch = [0u8; 32];
+        let ok = getrandom(&mut scratch) == 32
+            && !scratch.iter().all(|&b| b == scratch[0]);
+        abi::csprng::wipe(&mut scratch);
+        self.probed_ok = ok;
+        ok
+    }
+}
+
+impl abi::trust::EntropySource for OsEntropy {
+    fn quality(&self) -> abi::trust::EntropyQuality {
+        if self.probed_ok {
+            abi::trust::EntropyQuality::OsCsprng
+        } else {
+            abi::trust::EntropyQuality::None
+        }
+    }
+
+    fn fill(&mut self, buf: &mut [u8]) -> bool {
+        if !self.probed_ok {
+            abi::csprng::wipe(buf);
+            return false;
+        }
+        if getrandom(buf) != buf.len() as i64 {
+            // Источник отказал (например, reseed ядра): качество
+            // честно падает до None до новой успешной пробы.
+            self.probed_ok = false;
+            abi::csprng::wipe(buf);
+            return false;
+        }
+        true
+    }
+}
+
 /// Удаляет файл.
 pub fn unlink(path: &str) -> i64 {
     syscall2(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64)

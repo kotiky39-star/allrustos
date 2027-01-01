@@ -274,7 +274,7 @@ pub mod affinity {
     pub const SET: u64 = 1;
 }
 /// Количество системных вызовов.
-pub const SYSCALL_COUNT: u64 = 80;
+pub const SYSCALL_COUNT: u64 = 81;
 /// 15.5 строка 6: `setpgid(pid, pgid) -> 0` — группа процессов. `pid = 0` —
 /// вызывающий, `pgid = 0` — группа с номером pid цели. Цель — вызывающий
 /// или его потомок; `pgid` равен pid цели (новая группа) или существующей
@@ -317,6 +317,18 @@ pub const SYS_SO_STORE_IRELATIVE: u64 = 78;
 /// а изолированной копии проекта помощника нужны подкаталоги. Политика та
 /// же, что у open(O_CREAT)/unlink: псевдо-неймспейсы запрещает vfs::mkdir.
 pub const SYS_MKDIR: u64 = 79;
+/// WP16.5.8a: `getrandom(buf_ptr, len, flags) -> len | -errno` —
+/// случайные байты CSPRNG ядра (`abi::csprng`, seed только
+/// RDSEED/RDRAND, периодический reseed; см. `kernel/src/random.rs`).
+/// `len` 0..=[`GETRANDOM_MAX`]: 0 — успех без выдачи, больше
+/// максимума — `-EINVAL` без частичной записи (усечения нет:
+/// вызывающий режет сам, обёртка userland это делает). `flags`
+/// зарезервирован и обязан быть 0, иначе `-EINVAL`. Нет аппаратной
+/// энтропии или reseed не удался — `-EAGAIN`, слабого fallback
+/// (TSC/адреса) нет. Недоступный для записи буфер — `-EFAULT`.
+pub const SYS_GETRANDOM: u64 = 80;
+/// Потолок одного вызова `SYS_GETRANDOM`, байты.
+pub const GETRANDOM_MAX: u64 = 1024;
 
 pub mod create_new_file {
     use super::errno;

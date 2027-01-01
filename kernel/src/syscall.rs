@@ -304,6 +304,8 @@ pub fn dispatch(frame: &mut TrapFrame) {
         SYS_UNLINK => user_string(a1, a2).and_then(|p| vfs::unlink(&current_cwd(), &p)).map(|_| 0),
         // WP16.7: создание каталога из ring 3 (изолированная копия проекта).
         SYS_MKDIR => user_string(a1, a2).and_then(|p| vfs::mkdir(&current_cwd(), &p)).map(|_| 0),
+        // WP16.5.8a: энтропия CSPRNG ядра в userland.
+        SYS_GETRANDOM => sys_getrandom(a1, a2, a3),
         SYS_SEEK => sys_seek(a1, a2 as i64, a3),
         SYS_SET_TLS => sys_set_tls(a1),
         SYS_KILL => process::kill(a1 as Pid).map(|_| 0),
@@ -1984,6 +1986,27 @@ fn sys_thread_exit() -> SysResult {
 /// 0 — снять лимит. Меньше уже занятых страниц задать нельзя (`ENOMEM`).
 fn sys_set_mem_limit(pages: u64) -> SysResult {
     scheduler::set_mem_limit(pages as usize).map(|_| 0)
+}
+
+/// WP16.5.8a: `getrandom(buf_ptr, len, flags)` — случайные байты
+/// пула ядра (`crate::random`). Контракт — `abi::sys::SYS_GETRANDOM`:
+/// len > GETRANDOM_MAX или flags != 0 — `-EINVAL` без записи;
+/// буфер проверяется до выдачи энтропии (`-EFAULT`); нет аппаратной
+/// энтропии/не удался reseed — `-EAGAIN`. Промежуточный буфер ядра
+/// затирается после копии пользователю.
+fn sys_getrandom(buf_ptr: u64, len: u64, flags: u64) -> SysResult {
+    if flags != 0 || len > GETRANDOM_MAX {
+        return Err(errno::EINVAL);
+    }
+    if len == 0 {
+        return Ok(0);
+    }
+    check_user(buf_ptr, len, true)?;
+    let mut buf = [0u8; GETRANDOM_MAX as usize];
+    let result = crate::random::fill(&mut buf[..len as usize])
+        .and_then(|()| copy_to_user(buf_ptr, &buf[..len as usize]));
+    abi::csprng::wipe(&mut buf);
+    result.map(|()| len)
 }
 
 /// 15.5 строка 4 (WP5.8): `mem_info(out_ptr)` — три u64 LE:

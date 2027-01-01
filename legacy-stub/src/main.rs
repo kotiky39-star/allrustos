@@ -9,7 +9,8 @@
 //!    (LFN учитывается, маркер `\QAH-LIVE` даёт Live/RAM) в staging
 //!    `0x1000000`, переход в long mode с временной identity-картой 4 ГиБ;
 //! 2. long mode (Rust, `stage3_main`): тот же контракт, что у UEFI stub —
-//!    ELF PT_LOAD + RELATIVE-релокации (`abi::kaslr`, slide 0), таблицы
+//!    ELF PT_LOAD + RELATIVE-релокации (`abi::kaslr`, случайный slide
+//!    WP10.3.4), таблицы
 //!    identity+HHDM+ядро, BootInfo с картой E820, синтезированной в
 //!    EFI-дескрипторы, RSDP из EBDA/0xE0000, прыжок в `_start` ядра
 //!    (`rdi` = физический адрес BootInfo, флаг `BOOT_FLAG_LEGACY_BIOS`).
@@ -1457,7 +1458,7 @@ pub unsafe extern "C" fn stage3_main(info_ptr: *const LegacyInfo) -> ! {
         fatal("not enough usable RAM above 16 MiB for kernel.elf staging");
     }
 
-    // ELF ядра: тот же разбор и план базы, что у UEFI stub (slide 0).
+    // ELF ядра: тот же разбор и план базы, что у UEFI stub.
     // SAFETY: файл целиком загружен asm-частью в staging и проверен выше.
     let file = unsafe {
         core::slice::from_raw_parts(KERNEL_FILE_STAGING as *const u8, file_size as usize)
@@ -1481,7 +1482,29 @@ pub unsafe extern "C" fn stage3_main(info_ptr: *const LegacyInfo) -> ! {
     if entry < vmin || entry >= vmax {
         fatal("kernel entry point outside of loaded image");
     }
-    let Some(plan) = abi::kaslr::plan_load_base(vmin, vmax, entry, 0) else {
+    // WP10.3.5: принудительный slide — только build-time переменная
+    // сборки stub, как UEFI stub; битая спецификация — громкий отказ.
+    let (slide, kaslr_source, kaslr_forced) =
+        if let Some(spec) = option_env!("QAH_KASLR_FORCED_SLIDE") {
+            if elf.header().e_type != abi::elf::ET_DYN {
+                fatal("QAH_KASLR_FORCED_SLIDE set but kernel.elf is not relocatable ET_DYN");
+            }
+            let Some(slide) = abi::kaslr::forced_slide(spec, vmax - vmin) else {
+                fatal("QAH_KASLR_FORCED_SLIDE is not 0/max/tlb/slot index in plan");
+            };
+            (slide, abi::kaslr::EntropySource::None, true)
+        } else {
+            // WP10.3.4: случайный slide из энтропии CPU, как UEFI stub;
+            // без энтропии или у ET_EXEC slide 0 (ядро скажет в журнале).
+            let entropy = if elf.header().e_type == abi::elf::ET_DYN {
+                abi::kaslr::hardware_entropy()
+            } else {
+                None
+            };
+            let (slide, source) = abi::kaslr::slide_from_entropy(entropy, vmax - vmin);
+            (slide, source, false)
+        };
+    let Some(plan) = abi::kaslr::plan_load_base(vmin, vmax, entry, slide) else {
         fatal("kernel.elf is outside the KASLR load plan");
     };
     let kernel_size = align_up(vmax - vmin, PAGE_SIZE);
@@ -1641,7 +1664,10 @@ pub unsafe extern "C" fn stage3_main(info_ptr: *const LegacyInfo) -> ! {
     }
 
     let rsdp = find_rsdp();
-    let mut flags = BOOT_FLAG_LEGACY_BIOS;
+    let mut flags = BOOT_FLAG_LEGACY_BIOS | kaslr_source.flags_bits();
+    if kaslr_forced {
+        flags |= abi::boot::BOOT_FLAG_KASLR_FORCED;
+    }
     if info.flags & 1 != 0 {
         flags |= BOOT_FLAG_LIVE_RAM;
         serial_str("  live/ram: ON (\\QAH-LIVE marker) - kernel will not write to any disk\r\n");

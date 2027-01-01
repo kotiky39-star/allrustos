@@ -42,6 +42,7 @@ mod pins;
 mod pipe;
 mod process;
 mod environment;
+mod random;
 mod rtc;
 mod scheduler;
 mod serial;
@@ -316,11 +317,38 @@ extern "C" fn kernel_main(boot_info_phys: u64) -> ! {
         aslr::source_name()
     );
 
-    // WP10.3.2: перемещаемый образ ядра; релокации применил загрузчик,
-    // здесь каждый слот сверяется с addend + slide. Slide пока 0,
-    // случайная база — 10.3.4; точная база в журнал не печатается.
+    // WP10.3.2/10.3.4: перемещаемый образ ядра; релокации применил
+    // загрузчик при случайном slide, здесь каждый слот сверяется с
+    // addend + slide. Точный slide в журнал не печатается — только
+    // включённость, источник и число слотов; без энтропии строка
+    // громкая (log_warn), а не молчаливая деградация.
     match kaslr::verify_relocations() {
-        Ok(n) => log_ok!("kaslr: relocations {} applied slide {:#x}", n, kaslr::report().slide),
+        Ok(n) => {
+            let r = kaslr::report();
+            if r.forced {
+                // WP10.3.5: тестовая сборка stub с принудительным
+                // slide краёв плана; точный slide и здесь не печатаем.
+                log_warn!(
+                    "kaslr: FORCED slide (test build), relocations {} applied, slots {} entropy {} bits",
+                    n,
+                    r.slots,
+                    r.bits
+                );
+            } else if r.enabled() {
+                log_ok!(
+                    "kaslr: enabled ({}), relocations {} applied, slots {} entropy {} bits",
+                    r.source.name(),
+                    n,
+                    r.slots,
+                    r.bits
+                );
+            } else {
+                log_warn!(
+                    "kaslr: DISABLED (no rdrand/rdseed entropy), relocations {} applied, fixed base",
+                    n
+                );
+            }
+        }
         Err(e) => panic!("kaslr: {}", e),
     }
 

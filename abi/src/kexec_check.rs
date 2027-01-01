@@ -36,8 +36,10 @@ pub struct KexecReport {
     pub image_pages: u64,
     /// Фактическая точка входа по плану загрузки (`e_entry + slide`).
     pub entry: u64,
-    /// WP10.3.3: slide по общему слот-плану `abi::kaslr::plan_load_base`
-    /// (пока всегда 0, случайный выбор — 10.3.4, как в UEFI-stub).
+    /// WP10.3.3/10.3.4: slide по общему слот-плану
+    /// `abi::kaslr::plan_load_base`. У `check` (без энтропии) — 0:
+    /// проверка детерминирована и базу не выбирает; случайный slide
+    /// выбирает только staging (`check_with_entropy`).
     pub slide: u64,
     /// Фактическая база образа (`vmin + slide`) для staging-таблиц и
     /// `BootInfo.kernel_virt_base` нового ядра.
@@ -86,8 +88,21 @@ impl KexecError {
 }
 
 /// Проверяет образ ядра в памяти. `budget_bytes` — лимит и на размер
-/// файла, и на span образа (см. заголовок модуля).
+/// файла, и на span образа (см. заголовок модуля). Slide в отчёте — 0:
+/// это валидация, а не выбор базы.
 pub fn check(data: &[u8], budget_bytes: u64) -> Result<KexecReport, KexecError> {
+    check_with_entropy(data, budget_bytes, None)
+}
+
+/// WP10.3.4: та же проверка для kexec staging с выбором случайного
+/// slide из энтропии ядра — как загрузчик выбирает базу при обычной
+/// загрузке, иначе kexec откатывал бы KASLR на фиксированную базу.
+/// Неперемещаемый ET_EXEC slide не получает (релокаций у него нет).
+pub fn check_with_entropy(
+    data: &[u8],
+    budget_bytes: u64,
+    entropy: Option<u64>,
+) -> Result<KexecReport, KexecError> {
     if data.len() as u64 > budget_bytes {
         return Err(KexecError::TooLarge { needed: data.len() as u64, budget: budget_bytes });
     }
@@ -120,9 +135,16 @@ pub fn check(data: &[u8], budget_bytes: u64) -> Result<KexecReport, KexecError> 
     if entry < vmin || entry >= vmax {
         return Err(KexecError::EntryOutsideSpan { entry, vmin, vmax });
     }
-    // WP10.3.3: база выбирается тем же слот-планом, что в UEFI-stub;
-    // slide пока 0 (энтропия и случайный выбор — 10.3.4).
-    let plan = kaslr::plan_load_base(vmin, vmax, entry, 0)
+    // WP10.3.3/10.3.4: база выбирается тем же слот-планом, что в
+    // загрузчике; случайный slide — только для перемещаемого ET_DYN
+    // и только когда вызывающий дал энтропию (staging, не --check).
+    let slide = match entropy {
+        Some(rand) if elf.header().e_type == crate::elf::ET_DYN => {
+            kaslr::pick_slide(rand, vmax - vmin).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    let plan = kaslr::plan_load_base(vmin, vmax, entry, slide)
         .ok_or(KexecError::BadBase { vmin })?;
     let image_bytes = (vmax - vmin).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     if image_bytes > budget_bytes {

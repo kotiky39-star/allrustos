@@ -22,13 +22,15 @@ impl Role {
 
     fn exact(self) -> (usize, &'static str) {
         match self {
+            // WP16.5.8a: re-pin по факту сборки (userland::getrandom/
+            // OsEntropy изменили библиотеку userland).
             Self::Init => (
-                25776,
-                "521b1b8d774e7ac3cac6cfb39edf44cf3f207c50090488389314e98aa4272422",
+                25880,
+                "646f37a5ce5902520a59c43c72d4f6b07744404badabae2cefbe64b60f7c1d69",
             ),
             Self::Statusd => (
-                33824,
-                "14932ed16e54b0f117720e8c15faaef743c39f61ee823c0f5961b9be31459a24",
+                33928,
+                "7033e13fa2f4c7201a37922c9eda6d4bf0e35247a85b738ec0e35bf587aac71d",
             ),
         }
     }

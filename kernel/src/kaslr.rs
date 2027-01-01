@@ -2,13 +2,15 @@
 //!
 //! Фактическая база берётся из BootInfo (`kernel_virt_base`), slide —
 //! относительно link-time `KERNEL_VIRT_BASE`. С 10.3.2 образ
-//! перемещаемый (ET_DYN, RELATIVE-релокации применяет загрузчик), но
-//! slide пока всегда 0: случайный выбор базы — 10.3.4. С 10.3.3
-//! потребители slide-aware: kallsyms хранит offset от link-base и
-//! прибавляет фактическую базу отсюда, crashdump несёт slide, kexec
-//! и stub выбирают базу общим `abi::kaslr::plan_load_base`. Shell `kaslr`
-//! показывает оператору полные цифры; `/proc/kaslr` читает ring 3,
-//! поэтому там база скрыта (redacted).
+//! перемещаемый (ET_DYN, RELATIVE-релокации применяет загрузчик), с
+//! 10.3.3 потребители slide-aware (kallsyms хранит offset от link-base
+//! и прибавляет фактическую базу отсюда, crashdump несёт slide), с
+//! 10.3.4 slide случайный: загрузчик выбирает его из энтропии CPU,
+//! kexec staging — из случайности ядра, источник кодируется в битах
+//! `BootInfo.flags`. Без энтропии slide=0 и это честно видно здесь и
+//! в журнале. Shell `kaslr` показывает оператору полные цифры;
+//! `/proc/kaslr` читает ring 3, поэтому там база скрыта (redacted),
+//! а точный slide не печатается и в журнал загрузки.
 
 use abi::kaslr;
 
@@ -22,6 +24,19 @@ pub struct Report {
     pub span: u64,
     pub slots: u64,
     pub bits: u32,
+    /// WP10.3.4: источник энтропии slide из `BootInfo.flags`;
+    /// `None` — энтропии не было, slide=0, KASLR выключен.
+    pub source: kaslr::EntropySource,
+    /// WP10.3.5: slide задан принудительно build-time переменной
+    /// сборки stub (тестовая сборка краёв); в штатном образе всегда
+    /// `false`.
+    pub forced: bool,
+}
+
+impl Report {
+    pub fn enabled(&self) -> bool {
+        self.source != kaslr::EntropySource::None || self.forced
+    }
 }
 
 pub fn report() -> Report {
@@ -32,24 +47,37 @@ pub fn report() -> Report {
         span: info.kernel_size,
         slots: kaslr::slot_count(info.kernel_size),
         bits: kaslr::entropy_bits(info.kernel_size),
+        source: kaslr::EntropySource::from_flags(info.flags),
+        forced: info.flags & abi::boot::BOOT_FLAG_KASLR_FORCED != 0,
     }
 }
 
-/// Строка для shell: полные цифры оператору.
+/// Строка для shell: полные цифры оператору (консоль доверенная).
 pub fn shell_line() -> alloc::string::String {
     let r = report();
     alloc::format!(
-        "kaslr: base {:#x} slide {:#x} span {} slots {} entropy {} bits enabled: no (WP10.3.3 slide-aware consumers, slide 0)",
-        r.base, r.slide, r.span, r.slots, r.bits
+        "kaslr: base {:#x} slide {:#x} span {} slots {} entropy {} bits enabled: {} source: {} forced: {}",
+        r.base,
+        r.slide,
+        r.span,
+        r.slots,
+        r.bits,
+        if r.enabled() { "yes" } else { "no" },
+        r.source.name(),
+        if r.forced { "yes" } else { "no" }
     )
 }
 
-/// Содержимое /proc/kaslr: без точной базы (ring 3).
+/// Содержимое /proc/kaslr: без точной базы и slide (ring 3).
 pub fn proc_text() -> alloc::string::String {
     let r = report();
     alloc::format!(
-        "enabled: no\nslide: redacted\nslots: {}\nentropy_bits: {}\n",
-        r.slots, r.bits
+        "enabled: {}\nslide: redacted\nslots: {}\nentropy_bits: {}\nsource: {}\nforced: {}\n",
+        if r.enabled() { "yes" } else { "no" },
+        r.slots,
+        r.bits,
+        r.source.name(),
+        if r.forced { "yes" } else { "no" }
     )
 }
 

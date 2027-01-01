@@ -20,8 +20,11 @@ pub mod tls13;
 // WP16.5.7: HTTPS-клиент HTTP/1.1 поверх tls13 (Session только из handshake).
 pub mod https;
 // WP16.5.4: интерфейсы доверия (бандл корней, доверенное время, энтропия,
-// гейт перед TLS); боевых источников в ОС нет — решения Максима.
+// гейт перед TLS); боевых корней/времени в ОС нет — решения Максима.
 pub mod trust;
+// WP16.5.8a: ChaCha20-CSPRNG с fast key erasure поверх seed ядра
+// (RDSEED/RDRAND); энтропию сам не добывает, без seed отказывает.
+pub mod csprng;
 pub mod boot;
 // WP16.3: opt-in observation of the GPT volume EFI read kernel.elf from.
 pub mod boot_source;

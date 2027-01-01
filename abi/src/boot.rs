@@ -259,6 +259,30 @@ pub const BOOT_FLAG_LIVE_RAM: u64 = 1 << 0;
 /// (или нулевой, если LFB нет), `efi_system_table` равен 0.
 pub const BOOT_FLAG_LEGACY_BIOS: u64 = 1 << 1;
 
+/// WP10.3.4: источник энтропии KASLR-slide, биты 2–3 `flags`.
+/// 0 — энтропии не было, slide=0 (KASLR честно выключен, загрузчик
+/// печатает это в журнал); ненулевое значение — slide выбран случайно
+/// (сам slide может случайно оказаться 0, поэтому «включён» нельзя
+/// выводить из адреса базы). Раскладка BootInfo не меняется.
+pub const BOOT_FLAG_KASLR_SOURCE_SHIFT: u64 = 2;
+pub const BOOT_FLAG_KASLR_SOURCE_MASK: u64 = 0b11 << BOOT_FLAG_KASLR_SOURCE_SHIFT;
+/// Slide выбран из `rdrand` (DRBG CPU).
+pub const KASLR_SOURCE_RDRAND: u64 = 1;
+/// Slide выбран из `rdseed` (сырая энтропия CPU).
+pub const KASLR_SOURCE_RDSEED: u64 = 2;
+/// Slide выбран ядром при kexec staging из его источника случайности
+/// (`rdrand`, без него — слабый tsc-mix, как ASLR WP10.2).
+pub const KASLR_SOURCE_KERNEL: u64 = 3;
+
+/// WP10.3.5: slide задан принудительно build-time переменной
+/// `QAH_KASLR_FORCED_SLIDE` при сборке stub (тестовая сборка краёв
+/// слот-плана: 0 / max / tlb / индекс слота). В штатном образе бит
+/// никогда не ставится: файла/переменной на ESP для выбора базы нет,
+/// атакующий с доступом к ESP базу не выбирает. Ядро печатает об этом
+/// громкую строку журнала и показывает `forced: yes` в shell/`/proc`,
+/// чтобы тестовая сборка не выдавала себя за случайную.
+pub const BOOT_FLAG_KASLR_FORCED: u64 = 1 << 4;
+
 /// Ищет токен `qah.live=1` в UEFI LoadOptions (UTF-16LE, может быть
 /// без завершающего нуля; размер задаёт вызывающий). Токен должен быть
 /// отдельным словом: границы — начало/конец или пробел/таб/CR/LF/';'.

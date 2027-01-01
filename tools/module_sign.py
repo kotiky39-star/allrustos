@@ -8,10 +8,12 @@ Appends the signature trailer abi::module_sig verifies:
 Ed25519 signing is the pure-Python RFC 8032 code from release_sign.py
 (not constant-time): it must never hold a real module-signing key on a
 build host without thought. The --test-key seed is published TEST ONLY
-and exists so smokes can prove enforce mode; a production key is the
-project owner's decision and does not live in this repository. An owner
-key can be supplied offline via --seed-file (64 hex chars) at signing
-time; this tool never writes seeds anywhere.
+and exists so smokes can prove enforce mode. A production key is
+generated offline by the owner (tools/key_provision.py,
+docs/key-provisioning.md); only its public half enters the repository,
+as the built-in anchor kernel/module-trust-anchor.conf. The owner seed
+is supplied offline via --seed-file (64 hex chars) at signing time;
+this tool never writes seeds anywhere.
 """
 import argparse
 import hashlib

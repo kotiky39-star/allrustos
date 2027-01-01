@@ -67,9 +67,13 @@ fn valid_kernel_image() {
     assert_eq!(report.vmax, KERNEL_VIRT_BASE + 0x2000);
     assert_eq!(report.image_pages, 2);
     assert_eq!(report.entry, KERNEL_VIRT_BASE);
-    // WP10.3.3: общий слот-план, slide пока 0, база = vmin.
+    // WP10.3.3: общий слот-план, у --check slide 0, база = vmin.
     assert_eq!((report.slide, report.base), (0, KERNEL_VIRT_BASE));
     assert_eq!(report.build_id, None);
+    // WP10.3.4: неперемещаемый ET_EXEC энтропию staging не получает —
+    // релокаций у него нет, сдвинутая база сломала бы абсолютные адреса.
+    let staged = check_with_entropy(&data, BUDGET, Some(12345)).expect("valid kernel image");
+    assert_eq!((staged.slide, staged.base), (0, KERNEL_VIRT_BASE));
 }
 
 #[test]

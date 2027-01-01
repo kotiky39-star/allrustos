@@ -267,9 +267,23 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         "  kernel.elf     : {} bytes -> phys {:#x}, image {} bytes",
         file_size, kernel.phys_base, kernel.size
     );
-    // WP10.3.2: та же строка продублирована ядром в serial после проверки
-    // слотов (вывод stub виден только на GOP).
-    println!("  kaslr: relocations {} applied slide {:#x}", kernel.relocations, kernel.slide);
+    // WP10.3.2/10.3.4: та же строка продублирована ядром в serial после
+    // проверки слотов (вывод stub виден только на GOP). Точный slide
+    // не печатается — только включённость и источник энтропии; без
+    // энтропии деградация громкая, а не молчаливая.
+    if kernel.kaslr_source == abi::kaslr::EntropySource::None {
+        println!(
+            "  kaslr: DISABLED (no rdrand/rdseed entropy), relocations {} applied, fixed base",
+            kernel.relocations
+        );
+    } else {
+        println!(
+            "  kaslr: enabled ({}), relocations {} applied, slots {}",
+            kernel.kaslr_source.name(),
+            kernel.relocations,
+            abi::kaslr::slot_count(kernel.size)
+        );
+    }
 
     let rsdp = find_rsdp(st);
     println!("  ACPI RSDP      : {:#x}", rsdp);
@@ -355,7 +369,9 @@ fn boot(image: EfiHandle, st: *mut EfiSystemTable) -> Result<Infallible, BootErr
         rsdp_addr: rsdp,
         efi_system_table: st as u64,
         loader_pml4: tables.pml4(),
-        flags: if live_ram { abi::boot::BOOT_FLAG_LIVE_RAM } else { 0 },
+        flags: (if live_ram { abi::boot::BOOT_FLAG_LIVE_RAM } else { 0 })
+            | kernel.kaslr_source.flags_bits()
+            | if kernel.kaslr_forced { abi::boot::BOOT_FLAG_KASLR_FORCED } else { 0 },
     };
     #[cfg(not(feature = "wp163-boot-origin"))]
     // SAFETY: страница BootInfo выделена выше (4 КиБ >= size_of::<BootInfo>()),
@@ -549,8 +565,10 @@ struct LoadedKernel {
     virt_base: u64,
     size: u64,
     entry: u64,
-    /// WP10.3.3: slide по общему слот-плану (пока 0).
-    slide: u64,
+    /// WP10.3.4: источник энтропии slide (`None` — slide 0, KASLR выключен).
+    kaslr_source: abi::kaslr::EntropySource,
+    /// WP10.3.5: slide принудительный (build-time тестовая сборка).
+    kaslr_forced: bool,
     /// WP10.3.2: применённых RELATIVE-релокаций (0 у прежнего ET_EXEC).
     relocations: usize,
 }
@@ -561,9 +579,10 @@ struct LoadedKernel {
 /// копирования сегментов применяются RELATIVE-релокации при плановом
 /// slide (слоты в файле нулевые, поэтому применение обязательно и при
 /// нулевом slide). Прежний ET_EXEC принимается тем же путём без
-/// релокаций. WP10.3.3: база и вход — из общего с kexec слот-плана
-/// `abi::kaslr::plan_load_base`; slide пока 0 (энтропия и случайный
-/// выбор — 10.3.4).
+/// релокаций. WP10.3.3/10.3.4: база и вход — из общего с kexec
+/// слот-плана `abi::kaslr::plan_load_base`, slide случайный из
+/// аппаратной энтропии CPU; без энтропии или у неперемещаемого
+/// ET_EXEC slide 0 и источник `None` (журнал скажет об этом громко).
 fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, BootError> {
     let elf = ElfFile::parse_kernel(data).map_err(|e| {
         println!("  ELF error: {}", e.as_str());
@@ -577,8 +596,34 @@ fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, Bo
     if entry < vmin || entry >= vmax {
         return Err(fail("kernel entry point outside of loaded image", EFI_LOAD_ERROR));
     }
-    // Общий с kexec план базы; slide=0 до 10.3.4.
-    let plan = abi::kaslr::plan_load_base(vmin, vmax, entry, 0)
+    // WP10.3.5: принудительный slide краёв плана — только build-time
+    // переменная сборки stub, не файл/переменная на ESP. Битая
+    // спецификация — громкий отказ загрузки, не fallback к случайному.
+    let forced_spec = option_env!("QAH_KASLR_FORCED_SLIDE");
+    let (slide, kaslr_source, kaslr_forced) = if let Some(spec) = forced_spec {
+        if elf.header().e_type != abi::elf::ET_DYN {
+            return Err(fail(
+                "QAH_KASLR_FORCED_SLIDE set but kernel.elf is not relocatable ET_DYN",
+                EFI_LOAD_ERROR,
+            ));
+        }
+        let slide = abi::kaslr::forced_slide(spec, vmax - vmin).ok_or(fail(
+            "QAH_KASLR_FORCED_SLIDE is not 0/max/tlb/slot index in plan",
+            EFI_LOAD_ERROR,
+        ))?;
+        (slide, abi::kaslr::EntropySource::None, true)
+    } else {
+        // WP10.3.4: случайный slide из энтропии CPU, только для
+        // перемещаемого ET_DYN; ET_EXEC сдвигать нельзя (нет релокаций).
+        let entropy = if elf.header().e_type == abi::elf::ET_DYN {
+            abi::kaslr::hardware_entropy()
+        } else {
+            None
+        };
+        let (slide, source) = abi::kaslr::slide_from_entropy(entropy, vmax - vmin);
+        (slide, source, false)
+    };
+    let plan = abi::kaslr::plan_load_base(vmin, vmax, entry, slide)
         .ok_or(fail("kernel.elf is outside the KASLR load plan", EFI_LOAD_ERROR))?;
     let size = align_up(vmax - vmin, PAGE_SIZE);
     let mut phys: u64 = 0;
@@ -607,7 +652,7 @@ fn load_kernel(bs: *mut EfiBootServices, data: &[u8]) -> Result<LoadedKernel, Bo
         println!("  relocation error: {}", e.as_str());
         fail("kernel.elf relocations are not a valid RELATIVE table", EFI_LOAD_ERROR)
     })?;
-    Ok(LoadedKernel { phys_base: phys, virt_base: plan.base, size, entry: plan.entry, slide: plan.slide, relocations })
+    Ok(LoadedKernel { phys_base: phys, virt_base: plan.base, size, entry: plan.entry, kaslr_source, kaslr_forced, relocations })
 }
 
 /// Выбирает видеорежим GOP и возвращает параметры фреймбуфера.

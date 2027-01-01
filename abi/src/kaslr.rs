@@ -10,13 +10,28 @@
 //! релокаций — общий код UEFI-загрузчика и kexec staging: образ ядра
 //! самодостаточен (нет `DT_NEEDED`, конструкторов и символьных
 //! релокаций), слоты в файле нулевые, значение слота после применения —
-//! `addend + slide`. Slide пока всегда 0 (случайный выбор — 10.3.4),
-//! но весь путь исполняется при каждой загрузке.
+//! `addend + slide`; весь путь исполняется при каждой загрузке.
 //!
 //! 10.3.3: slide-aware потребители при slide=0 — общий план загрузки
 //! [`plan_load_base`] для stub и kexec (kallsyms хранит offset от
 //! link-base, crashdump несёт slide; см. kernel/src/kallsyms.rs и
 //! kernel/src/crashdump/format.rs).
+//!
+//! 10.3.4: случайный slide включён. Энтропию даёт CPU (`rdrand`, иначе
+//! `rdseed`; [`hardware_entropy`]) — общий код UEFI- и legacy-загрузчиков,
+//! kexec берёт случайность ядра. Без аппаратной энтропии slide=0 и
+//! загрузчик громко пишет об этом в журнал: молчаливой деградации нет,
+//! но машина без `rdrand`/`rdseed` всё равно загружается (политика по
+//! умолчанию, решение Максима 2026-12-31 — безопасный вариант выбирает
+//! исполнитель). Источник кодируется в битах `BootInfo.flags`
+//! (`KASLR_SOURCE_*`), точный slide в журнал не печатается.
+//!
+//! 10.3.5: hardening и края. Выбор слота — multiply-high (Lemire)
+//! вместо `rand % slots` (нет модульного смещения к младшим слотам);
+//! принудительный slide для краёв слот-плана задаётся только
+//! build-time переменной сборки stub (`QAH_KASLR_FORCED_SLIDE`,
+//! [`forced_slide`]), не файлом на ESP, и честно помечается битом
+//! `BOOT_FLAG_KASLR_FORCED`.
 
 use crate::boot::KERNEL_VIRT_BASE;
 use crate::elf::{
@@ -49,12 +64,201 @@ pub fn slot_count(span: u64) -> u64 {
 }
 
 /// Slide из 64-битного случайного числа; `None`, если образ вне плана.
+/// WP10.3.5: multiply-high (Lemire) вместо `rand % slots`: остаток от
+/// деления смещал распределение к младшим слотам, здесь каждый слот
+/// получает почти равный интервал 2^64/slots (отклонение < 1 значения
+/// на слот при slots << 2^64).
 pub fn pick_slide(rand: u64, span: u64) -> Option<u64> {
     let slots = slot_count(span);
     if slots == 0 {
         return None;
     }
-    Some((rand % slots) * SLIDE_ALIGN)
+    let slot = ((u128::from(rand) * u128::from(slots)) >> 64) as u64;
+    Some(slot * SLIDE_ALIGN)
+}
+
+/// WP10.3.5: принудительный slide тестовой сборки stub из build-time
+/// спецификации `QAH_KASLR_FORCED_SLIDE`: `0` — первый слот (link-base),
+/// `max` — последний слот плана, `tlb` — слот у бывшей тестовой
+/// страницы TLB (`0xFFFF_FFFF_C000_0000`, slide `0x4000_0000`), иначе
+/// десятичный или `0x`-индекс слота. `None` — спецификация битая или
+/// слот вне плана: stub обязан упасть громко, а не откатиться к
+/// случайному slide (иначе краевой прогон молча станет обычным).
+pub fn forced_slide(spec: &str, span: u64) -> Option<u64> {
+    let slots = slot_count(span);
+    if slots == 0 {
+        return None;
+    }
+    let slot = match spec {
+        "0" => 0,
+        "max" => slots - 1,
+        "tlb" => 0x4000_0000 / SLIDE_ALIGN,
+        _ => {
+            let (digits, radix) = match spec.strip_prefix("0x") {
+                Some(hex) => (hex, 16),
+                None => (spec, 10),
+            };
+            if digits.is_empty() {
+                return None;
+            }
+            u64::from_str_radix(digits, radix).ok()?
+        }
+    };
+    if slot >= slots {
+        return None;
+    }
+    Some(slot * SLIDE_ALIGN)
+}
+
+/// WP10.3.4: откуда взят slide. Коды совпадают с `KASLR_SOURCE_*`
+/// в битах `BootInfo.flags` (abi::boot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntropySource {
+    /// Энтропии нет: slide=0, KASLR выключен.
+    None,
+    Rdrand,
+    Rdseed,
+    /// Случайность ядра при kexec staging.
+    Kernel,
+}
+
+impl EntropySource {
+    pub fn code(self) -> u64 {
+        match self {
+            EntropySource::None => 0,
+            EntropySource::Rdrand => crate::boot::KASLR_SOURCE_RDRAND,
+            EntropySource::Rdseed => crate::boot::KASLR_SOURCE_RDSEED,
+            EntropySource::Kernel => crate::boot::KASLR_SOURCE_KERNEL,
+        }
+    }
+
+    pub fn from_flags(flags: u64) -> Self {
+        match (flags & crate::boot::BOOT_FLAG_KASLR_SOURCE_MASK)
+            >> crate::boot::BOOT_FLAG_KASLR_SOURCE_SHIFT
+        {
+            crate::boot::KASLR_SOURCE_RDRAND => EntropySource::Rdrand,
+            crate::boot::KASLR_SOURCE_RDSEED => EntropySource::Rdseed,
+            crate::boot::KASLR_SOURCE_KERNEL => EntropySource::Kernel,
+            _ => EntropySource::None,
+        }
+    }
+
+    /// Биты для `BootInfo.flags` (остальные флаги не трогает вызывающий).
+    pub fn flags_bits(self) -> u64 {
+        self.code() << crate::boot::BOOT_FLAG_KASLR_SOURCE_SHIFT
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EntropySource::None => "none",
+            EntropySource::Rdrand => "rdrand",
+            EntropySource::Rdseed => "rdseed",
+            EntropySource::Kernel => "kernel",
+        }
+    }
+}
+
+/// WP10.3.4: slide из энтропии загрузчика. `None` на входе (нет
+/// аппаратной энтропии) или образ вне слот-плана — slide 0 и источник
+/// `None`: вызывающий обязан напечатать это в журнал, а не молчать.
+pub fn slide_from_entropy(entropy: Option<(u64, EntropySource)>, span: u64) -> (u64, EntropySource) {
+    match entropy {
+        Some((rand, source)) => match pick_slide(rand, span) {
+            Some(slide) => (slide, source),
+            None => (0, EntropySource::None),
+        },
+        None => (0, EntropySource::None),
+    }
+}
+
+/// Один регистр CPUID (`reg`: 0=EAX, 1=EBX, 2=ECX, 3=EDX), как в ядре
+/// WP10.5: rbx сохраняется вручную (LLVM резервирует его), лист сверх
+/// максимального даёт 0, а не мусор.
+#[cfg(target_arch = "x86_64")]
+fn cpuid_reg(leaf: u32, reg: usize) -> u32 {
+    let run = |leaf: u32| -> [u32; 4] {
+        let eax: u32;
+        let ebx: u64;
+        let ecx: u32;
+        let edx: u32;
+        // SAFETY: CPUID доступна на любом x86_64, побочных эффектов нет;
+        // rbx сохраняется/восстанавливается внутри блока.
+        unsafe {
+            core::arch::asm!(
+                "mov {rbx_save}, rbx",
+                "cpuid",
+                "xchg {rbx_save}, rbx",
+                rbx_save = out(reg) ebx,
+                inout("eax") leaf => eax,
+                inout("ecx") 0u32 => ecx,
+                out("edx") edx,
+                options(nostack, preserves_flags),
+            );
+        }
+        [eax, ebx as u32, ecx, edx]
+    };
+    if leaf > run(0)[0] {
+        return 0;
+    }
+    run(leaf)[reg]
+}
+
+/// Одна попытка `rdrand`/`rdseed`: `None` при CF=0 (генератор занят).
+#[cfg(target_arch = "x86_64")]
+fn hw_random(rdseed: bool) -> Option<u64> {
+    let value: u64;
+    let ok: u8;
+    // SAFETY: вызывающий проверил бит CPUID соответствующей инструкции;
+    // инструкция пишет только регистр и флаги.
+    unsafe {
+        if rdseed {
+            core::arch::asm!(
+                "rdseed {value}",
+                "setc {ok}",
+                value = lateout(reg) value,
+                ok = lateout(reg_byte) ok,
+            );
+        } else {
+            core::arch::asm!(
+                "rdrand {value}",
+                "setc {ok}",
+                value = lateout(reg) value,
+                ok = lateout(reg_byte) ok,
+            );
+        }
+    }
+    (ok != 0).then_some(value)
+}
+
+/// WP10.3.4: аппаратная энтропия для slide: `rdrand` (DRBG, до 16
+/// попыток), иначе `rdseed` (до 16 попыток). `None` — CPU не умеет
+/// ни того ни другого или генератор не отдал значение: slide будет 0
+/// с громкой строкой в журнале загрузчика. Для slide достаточно DRBG;
+/// это не ключевой материал.
+#[cfg(target_arch = "x86_64")]
+pub fn hardware_entropy() -> Option<(u64, EntropySource)> {
+    // rdrand: CPUID.01H:ECX[30]; rdseed: CPUID.07H.0:EBX[18].
+    if cpuid_reg(1, 2) & (1 << 30) != 0 {
+        for _ in 0..16 {
+            if let Some(v) = hw_random(false) {
+                return Some((v, EntropySource::Rdrand));
+            }
+        }
+    }
+    if cpuid_reg(7, 1) & (1 << 18) != 0 {
+        for _ in 0..16 {
+            if let Some(v) = hw_random(true) {
+                return Some((v, EntropySource::Rdseed));
+            }
+        }
+    }
+    None
+}
+
+/// Не-x86_64 (хост-тесты abi на другой архитектуре): энтропии нет.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn hardware_entropy() -> Option<(u64, EntropySource)> {
+    None
 }
 
 /// База ядра при данном slide.
@@ -91,7 +295,16 @@ pub fn plan_load_base(vmin: u64, vmax: u64, entry: u64, slide: u64) -> Option<Lo
         return None;
     }
     let span = vmax - vmin;
-    if slide % SLIDE_ALIGN != 0 {
+    // WP10.3.5: образ шире окна верхних 2 ГиБ не помещается ни при
+    // каком slide, включая 0 (раньше это ловил только слот-план при
+    // ненулевом slide).
+    if span > (1u64 << 31) || slide % SLIDE_ALIGN != 0 {
+        return None;
+    }
+    // Конец образа при slide не выходит за окно: ровно 2^64 (верх
+    // адресного пространства при максимальном слоте) допустим, поэтому
+    // считаем в u128, а не checked_add по u64.
+    if u128::from(vmax - KERNEL_VIRT_BASE) + u128::from(slide) > (1u128 << 31) {
         return None;
     }
     if slide != 0 {
@@ -374,6 +587,70 @@ mod tests {
         // Ненулевой slide для образа не по link-base — отказ, slide=0 — ок.
         assert!(plan_load_base(vmin + 4096, vmax, entry + 4096, 0).is_some());
         assert_eq!(plan_load_base(vmin + 4096, vmax, entry + 4096, SLIDE_ALIGN), None);
+    }
+
+    #[test]
+    fn slide_from_entropy_and_flags() {
+        let span = 11 << 19;
+        // Нет энтропии — slide 0 и честный источник None.
+        assert_eq!(slide_from_entropy(None, span), (0, EntropySource::None));
+        // Энтропия есть — slide из слот-плана, источник сохранён.
+        let (slide, source) = slide_from_entropy(Some((12345, EntropySource::Rdrand)), span);
+        assert_eq!(source, EntropySource::Rdrand);
+        assert_eq!(slide, pick_slide(12345, span).unwrap());
+        assert!(plan_load_base(KERNEL_VIRT_BASE, KERNEL_VIRT_BASE + span, KERNEL_VIRT_BASE, slide).is_some());
+        // Образ вне плана — деградация в slide 0/None, а не случайная база.
+        assert_eq!(
+            slide_from_entropy(Some((7, EntropySource::Rdseed)), 0),
+            (0, EntropySource::None)
+        );
+        // Кодировка источника в BootInfo.flags обратима и не трогает чужие биты.
+        for source in [EntropySource::None, EntropySource::Rdrand, EntropySource::Rdseed, EntropySource::Kernel] {
+            let flags = 0b11 | source.flags_bits();
+            assert_eq!(EntropySource::from_flags(flags), source);
+            assert_eq!(flags & 0b11, 0b11);
+        }
+    }
+
+    #[test]
+    fn pick_slide_edges_and_no_modulo_bias_shape() {
+        let span = 11 << 19;
+        let slots = slot_count(span);
+        // Края диапазона энтропии дают крайние слоты, не выход за план.
+        assert_eq!(pick_slide(0, span), Some(0));
+        assert_eq!(pick_slide(u64::MAX, span), Some((slots - 1) * SLIDE_ALIGN));
+        // Монотонность по rand и попадание в план на плотной выборке.
+        let mut prev = 0;
+        for i in 0..=1024u64 {
+            let rand = i * (u64::MAX / 1024);
+            let slide = pick_slide(rand, span).unwrap();
+            assert!(slide >= prev && slide % SLIDE_ALIGN == 0);
+            assert!(plan_load_base(KERNEL_VIRT_BASE, KERNEL_VIRT_BASE + span, KERNEL_VIRT_BASE, slide).is_some());
+            prev = slide;
+        }
+    }
+
+    #[test]
+    fn forced_slide_edges() {
+        let span = 11 << 19;
+        let slots = slot_count(span);
+        assert_eq!(forced_slide("0", span), Some(0));
+        assert_eq!(forced_slide("max", span), Some((slots - 1) * SLIDE_ALIGN));
+        assert_eq!(forced_slide("tlb", span), Some(0x4000_0000));
+        assert_eq!(forced_slide("1", span), Some(SLIDE_ALIGN));
+        assert_eq!(forced_slide("0x10", span), Some(16 * SLIDE_ALIGN));
+        // Битые спецификации и слоты вне плана — отказ, не fallback.
+        for bad in ["", "junk", "-1", "0x", "1.5", " max"] {
+            assert_eq!(forced_slide(bad, span), None, "spec {bad:?}");
+        }
+        let too_far = slots.to_string();
+        assert_eq!(forced_slide(&too_far, span), None);
+        assert_eq!(forced_slide("max", 0), None);
+        // Каждый принудительный край допустим планом загрузки.
+        for spec in ["0", "max", "tlb"] {
+            let slide = forced_slide(spec, span).unwrap();
+            assert!(plan_load_base(KERNEL_VIRT_BASE, KERNEL_VIRT_BASE + span, KERNEL_VIRT_BASE, slide).is_some());
+        }
     }
 
     #[test]

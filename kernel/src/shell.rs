@@ -1053,28 +1053,39 @@ impl Shell {
         }
     }
 
-    /// WP16.5.4: состояние доверия TLS без секретов. Боевых источников
-    /// в госте нет: бандла корней нет (источник — решение Максима),
-    /// RTC недостоверен, userland-энтропии нет (RDRAND/RDSEED ядра —
-    /// только канарейка/ASLR, virtio-rng и getrandom отсутствуют),
-    /// поэтому гейт честно закрыт и ничего не отправляется.
+    /// WP16.5.4 + 16.5.8a: состояние доверия TLS без секретов.
+    /// Энтропия закрыта срезом 16.5.8a (CSPRNG ядра + getrandom,
+    /// seed только RDSEED/RDRAND), но бандла корней нет и RTC
+    /// недостоверен, поэтому гейт честно закрыт и ничего не
+    /// отправляется: корни/время не имитируются.
     fn cmd_trust_status(&mut self) {
+        let entropy = crate::random::status();
         let status = abi::trust::TrustStatus::assess(
             None,
             &abi::trust::NoTrustedClock,
-            abi::trust::EntropyQuality::None,
+            entropy.quality(),
             &abi::trust::TimePolicy::default(),
         );
         outln!(self, "trust: roots=none configured={} count={} (WP16.5.4 source pending)", status.roots_configured, status.root_count);
         let t = rtc::now();
         outln!(self, "trust: time=rtc-unverified {:04}-{:02}-{:02} {:02}:{:02}:{:02} (not trusted for TLS)", t.year, t.month, t.day, t.hour, t.minute, t.second);
-        outln!(
-            self,
-            "trust: entropy=userland-none kernel-canary={} rdrand={} rdseed={} virtio-rng=absent getrandom=absent",
-            crate::stack_protector::source_name(),
-            if crate::stack_protector::has_rdrand() { "yes" } else { "no" },
-            if crate::stack_protector::has_rdseed() { "yes" } else { "no" },
-        );
+        if entropy.seeded {
+            outln!(
+                self,
+                "trust: entropy=os-csprng source={} getrandom=present seeded=yes reseeds={} rdrand={} rdseed={} virtio-rng=absent",
+                entropy.source.label(),
+                entropy.reseeds,
+                if crate::stack_protector::has_rdrand() { "yes" } else { "no" },
+                if crate::stack_protector::has_rdseed() { "yes" } else { "no" },
+            );
+        } else {
+            outln!(
+                self,
+                "trust: entropy=none source=none getrandom=present seeded=no rdrand={} rdseed={} virtio-rng=absent (no hardware entropy; getrandom refuses EAGAIN)",
+                if crate::stack_protector::has_rdrand() { "yes" } else { "no" },
+                if crate::stack_protector::has_rdseed() { "yes" } else { "no" },
+            );
+        }
         outln!(self, "trust: tls-gate={} (nothing sent)", if status.gate_open { "open" } else { "refused" });
     }
 
@@ -1871,8 +1882,9 @@ impl Shell {
                 }
                 for key in keys {
                     let fp: String = key.public_key[..8].iter().map(|b| format!("{:02x}", b)).collect();
-                    outln!(self, "modsig key {} {}...{}", key.id, fp,
-                        if key.test_only { " TEST ONLY" } else { "" });
+                    outln!(self, "modsig key {} {}...{}{}", key.id, fp,
+                        if key.test_only { " TEST ONLY" } else { "" },
+                        if key.revoked { " REVOKED" } else { "" });
                 }
             }
             ["journal"] => {
@@ -1896,7 +1908,9 @@ impl Shell {
                         return;
                     }
                 };
-                crate::lkm::sig_set_mode(mode);
+                if !crate::lkm::sig_set_mode(mode) {
+                    errln!("modsig: mode downgrade refused (built-in trust anchor)");
+                }
             }
             _ => errln!("usage: modsig [status|keys|journal|mode warn|enforce]"),
         }

@@ -23,6 +23,7 @@
 //! | `kstack-slots` | memory/kstack.rs | spawn/reap | лист |
 //! | `kernel-map` | memory/paging.rs | любой | под `frames` |
 //! | `mouse` | mouse.rs | IRQ12 + inputd | IRQ-критичный |
+//! | `random` | random.rs | syscall/shell | лист; WP16.5.8a пул CSPRNG, сбор seed ограниченными повторами RDSEED/RDRAND под замком |
 //! | `rtc` | rtc.rs | задача | под `vfs` (timestamp) |
 //! | `scheduler` | scheduler.rs | таймер + задача | берёт `heap` (snapshot/clone) |
 //! | `serial` | serial.rs | задача + IRQ1 | под `console` |

@@ -43,8 +43,8 @@ const SOURCE_RDRAND: u32 = 1;
 const SOURCE_RDSEED: u32 = 2;
 const SOURCE_TSC_MIX: u32 = 3;
 
-/// WP16.5.4 диагностика: CPU умеет RDRAND (CPUID.1:ECX[30]). Наличие
-/// инструкции не означает готового TLS-CSPRNG: пула/getrandom нет.
+/// WP16.5.4 диагностика: CPU умеет RDRAND (CPUID.1:ECX[30]).
+/// WP16.5.8a: та же проверка — источник seed пула `random`.
 pub(crate) fn has_rdrand() -> bool {
     cpuid_reg(1, 2) & (1 << 30) != 0
 }
@@ -127,8 +127,9 @@ pub(crate) fn rdrand() -> Option<u64> {
 }
 
 /// Одна попытка `rdseed`: `None`, если энтропии пока нет (CF=0).
+/// WP16.5.8a: также источник seed пула `random` (предпочтительный).
 #[inline(always)]
-fn rdseed() -> Option<u64> {
+pub(crate) fn rdseed() -> Option<u64> {
     let value: u64;
     let ok: u8;
     // SAFETY: вызывается только после проверки CPUID.7.0:EBX[18] в init;
