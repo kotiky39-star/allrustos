@@ -60,6 +60,7 @@ const near = (v, target, tol) => Math.abs(v - target) <= tol;
 
 await page.goto(url + '#desk');
 await page.evaluate(() => document.fonts.ready);
+await page.evaluate(() => window.qah.player.setIdleDelay(600000));
 await settle();
 
 const desk = await snap();
@@ -115,11 +116,18 @@ await settle();
 const esc = await snap();
 check('Esc сворачивает сцену', esc.state === 'desk' && esc.ribbon.opacity === 1 && esc.stage.opacity === 0,
   `${esc.state}, лента ${esc.ribbon.opacity}, сцена ${esc.stage.opacity}`);
+await page.keyboard.press('?');
+await settle();
 await page.keyboard.press('5');
 await settle();
 const hotkey = await snap();
-check('клавиша 5 открывает сцену тем же переходом', hotkey.state === 'stage' && hotkey.transport.opacity === 1 && hotkey.ribbon.opacity === 0,
+check('панель ? и клавиша 5 открывают сцену тем же переходом', hotkey.state === 'stage' && hotkey.transport.opacity === 1 && hotkey.ribbon.opacity === 0,
   `${hotkey.state}, транспорт ${hotkey.transport.opacity}, лента ${hotkey.ribbon.opacity}, ${hotkey.ribbon.w}×${hotkey.ribbon.h}`);
+await page.keyboard.press('Escape');
+await settle();
+const afterDemoEsc = await snap();
+check('Esc сначала закрывает панель сценариев, оставляя сцену', afterDemoEsc.state === 'stage' && !(await page.evaluate(() => window.qah.demoOpen)),
+  `${afterDemoEsc.state}, панель ${await page.evaluate(() => window.qah.demoOpen)}`);
 await page.keyboard.press('Escape');
 await settle();
 

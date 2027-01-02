@@ -67,7 +67,7 @@ for name, date, size, typ, mod, icon, sel in files:
     )
 file_rows = ''.join(file_rows)
 
-app = f'''<section class="app" aria-label="Окно Файлы">
+app = f'''<section class="app" aria-label="Окно Файлы" tabindex="-1">
   <div class="app__bg"></div><div class="app__beam"></div>
   <header class="app__head">
     <div class="head-left">
@@ -83,14 +83,14 @@ app = f'''<section class="app" aria-label="Окно Файлы">
       <div class="morph">
         <div class="morph__neck"></div>
         {menu_drop}
-        <button class="morph__trigger" data-toggle="menu" aria-label="Действия" title="Действия">
+        <button type="button" class="morph__trigger" id="qah-menu-trigger" data-toggle="menu" aria-expanded="false" aria-label="Действия" data-tip="Действия с папкой">
           {ui('u-more', 'ic-more')}{ui('u-x', 'ic-close')}
         </button>
       </div>
       <div class="wc">
-        <button class="wc-btn" title="Свернуть">{ui('u-minus')}</button>
-        <button class="wc-btn" title="Развернуть">{ui('u-window')}</button>
-        <button class="wc-btn wc-btn--close js-desk" title="Закрыть">{ui('u-x')}</button>
+        <button type="button" class="wc-btn" data-tip="Свернуть окно" aria-label="Свернуть окно">{ui('u-minus')}</button>
+        <button type="button" class="wc-btn" data-tip="Развернуть окно" aria-label="Развернуть окно">{ui('u-window')}</button>
+        <button type="button" class="wc-btn wc-btn--close js-desk" data-tip="Закрыть · Esc" aria-label="Закрыть окно">{ui('u-x')}</button>
       </div>
     </div>
   </header>
@@ -142,51 +142,42 @@ peek = f'''<aside class="peek" aria-label="Полка и день">
 </aside>'''
 
 ribbon = f'''<nav class="ribbon" aria-label="Поток — панель задач">
-  <button class="rb-launch" title="Пуск" data-toggle="spaces">{px('px-launcher')}</button>
+  <button type="button" class="rb-launch" data-toggle="spaces" aria-expanded="false" aria-label="Пуск — все потоки" data-tip="Пуск · все потоки">{px('px-launcher')}</button>
   <div class="rb-apps">
-    <button class="rb-app is-on" title="Файлы">{px('px-folder')}<i class="rb-run"></i></button>
-    <button class="rb-app" title="Заметки">{px('px-note')}<i class="rb-run"></i></button>
-    <button class="rb-app" title="Холст">{px('px-brush')}</button>
-    <button class="rb-app" title="Музыка">{px('px-speaker')}<i class="rb-run"></i></button>
-    <button class="rb-app" title="Консоль">{px('px-terminal')}</button>
-    <button class="rb-app" title="Настройки">{px('px-gear')}</button>
+    <button type="button" class="rb-app rb-app--files is-on" data-state="desk" aria-label="Файлы — открыть стол" data-tip="Файлы">{px('px-folder')}<i class="rb-run"></i></button>
+    <button type="button" class="rb-app rb-app--notes" data-flow="work" aria-label="Заметки — поток «Смета 2027»" data-tip="Заметки · план на неделю">{px('px-note')}<i class="rb-run"></i></button>
+    <button type="button" class="rb-app rb-app--canvas" data-flow="quiet" aria-label="Холст — поток «Тихий шум»" data-tip="Холст · афиша «Тихий шум»">{px('px-brush')}</button>
+    <button type="button" class="rb-app rb-app--music" data-state="stage" aria-label="Музыка — открыть сцену" data-tip="Музыка · сцена">{px('px-speaker')}<i class="rb-run"></i></button>
+    <button type="button" class="rb-app rb-app--console" data-toggle="cmd" aria-expanded="false" aria-label="Команды — поиск" data-tip="Команды · ⌘K">{px('px-terminal')}</button>
+    <button type="button" class="rb-app rb-app--settings" data-toggle="curtain" aria-expanded="false" aria-label="Настройки — шторка" data-tip="Настройки · пульт">{px('px-gear')}</button>
   </div>
   <span class="rb-sep"></span>
-  <button class="rb-task" data-toggle="spaces" title="Все окна и потоки">{px('px-file')}<span>Документы</span>{ui('u-chev-down')}</button>
+  <button type="button" class="rb-task" data-toggle="spaces" aria-expanded="false" aria-label="Все окна и потоки" data-tip="Поток «Смета 2027» · все окна">{px('px-file')}<span data-flow-label>Смета 2027</span>{ui('u-chev-down')}</button>
   <span class="rb-sep"></span>
   <div class="rb-media">
-    <span class="rb-cover"></span>
-    <div class="rb-media__txt"><b>Тёплый шум</b><span>Kepler · 1:42</span></div>
-    <button class="rb-play" data-toggle="stage" title="Открыть сцену">{ui('u-play')}</button>
+    <span class="rb-cover"><span class="rb-playing" aria-hidden="true"><i></i><i></i><i></i></span></span>
+    <div class="rb-media__txt"><b data-rb-title>Тёплый шум</b><span data-rb-sub>Kepler · 1:42</span></div>
+    <button type="button" class="rb-play" data-toggle="stage" aria-expanded="false" aria-label="Открыть сцену" data-tip="Открыть сцену · Space">{ui('u-play')}</button>
   </div>
-  <button class="rb-ai" data-toggle="chat" title="Диалог QAH">{ui('u-spark')}</button>
+  <button type="button" class="rb-ai" data-toggle="chat" aria-expanded="false" aria-label="Диалог QAH" data-tip="Диалог QAH">{ui('u-spark')}</button>
   <span class="rb-sep"></span>
-  <div class="rb-time"><b>18:44</b><span>сб, 2 янв.</span></div>
+  <button type="button" class="rb-time" data-toggle="curtain" aria-expanded="false" aria-label="Шторка — пульт и уведомления" data-tip="Шторка · пульт и уведомления"><b data-clock>18:44</b><span data-date>сб, 2 янв.</span></button>
 </nav>'''
 
-cmd = f'''<section class="cmd" role="dialog" aria-label="Поиск и команды">
+cmd = f'''<section class="cmd" role="dialog" aria-label="Поиск и команды" tabindex="-1">
   <div class="cmd__head">
     <span class="cmd__q">{px('px-q')}</span>{ui('u-search')}
-    <div class="cmd__query">смета<span class="cmd__caret"></span></div>
+    <input class="cmd__query" id="qah-cmd-input" type="text" value="смета" placeholder="Файлы, действия, приложения…" autocomplete="off" spellcheck="false" aria-label="Поиск и команды" aria-controls="qah-cmd-results">
     <span class="cmd__esc"><span class="kbd">esc</span>закрыть</span>
   </div>
   <div class="cmd__body">
-    <div class="cmd__left">
-      <div class="cmd__label">Лучшее</div>
-      <button class="cmd-row is-sel"><span class="cmd-row__ic">{px('px-file')}</span><span class="cmd-row__txt"><b>Смета 2027.numbers</b><span>Таблица · Документы · изменена в 17:55</span></span><span class="cmd-row__key">↵</span></button>
-      <div class="cmd__label">Действия</div>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line">{ui('u-arrow-ur')}</span><span class="cmd-row__txt"><b>Открыть в Числах</b></span><span class="cmd-row__key">⌘↵</span></button>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line">{ui('u-share')}</span><span class="cmd-row__txt"><b>Поделиться с командой</b></span></button>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line">{ui('u-bookmark')}</span><span class="cmd-row__txt"><b>Добавить в полку и открыть</b></span></button>
-      <div class="cmd__label">Приложение</div>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line">{px('px-gauge')}</span><span class="cmd-row__txt"><b>Числа — открыть папку «Документы»</b></span><span class="cmd-row__key">⌘1</span></button>
-    </div>
-    <aside class="cmd__preview">
+    <div class="cmd__left" id="qah-cmd-results" role="listbox" aria-label="Результаты поиска"></div>
+    <aside class="cmd__preview" id="qah-cmd-preview" aria-label="Предпросмотр">
       <div class="cmd-prev__card">
         <div class="cmd-prev__sheet">{sheet(8, 3)}</div>
-        <div class="cmd-prev__meta"><b>Смета 2027.numbers</b><span>248 КБ · 1 янв. 2027, 17:55</span></div>
+        <div class="cmd-prev__meta"><b id="qah-cmd-meta-title">Смета 2027.numbers</b><span id="qah-cmd-meta-sub">248 КБ · 1 янв. 2027, 17:55</span></div>
       </div>
-      <div class="cmd-prev__rows">
+      <div class="cmd-prev__rows" id="qah-cmd-rows">
         <div class="cmd-prev__row">{ui('u-folder')}Документы</div>
         <div class="cmd-prev__row">{ui('u-bookmark')}Лежит в полке со 2 января</div>
         <div class="cmd-prev__row">{ui('u-clock')}Открывали 4 раза за неделю</div>
@@ -198,7 +189,7 @@ cmd = f'''<section class="cmd" role="dialog" aria-label="Поиск и кома�
     <span><span class="kbd">↵</span> открыть</span>
     <span><span class="kbd">esc</span> закрыть</span>
     <span class="sp"></span>
-    <span>Индекс перестроен 2 минуты назад</span>
+    <span id="qah-cmd-status" aria-live="polite">Индекс перестроен 2 минуты назад</span>
   </div>
 </section>'''
 
@@ -220,11 +211,11 @@ notif_html = ''.join(
     for ic, mod, title, time, text in notifs
 )
 
-curtain = f'''<section class="curtain" role="dialog" aria-label="Шторка">
+curtain = f'''<section class="curtain" role="dialog" aria-label="Шторка" tabindex="-1">
   <div class="curtain__grab"></div>
   <div class="curtain__head">
     <span class="q">{px('px-q')}</span><b>Шторка</b><span>пульт, полка и уведомления в одном листе</span>
-    <button class="curtain__close js-desk">Свернуть <span class="kbd">esc</span>{ui('u-chev-down')}</button>
+    <button type="button" class="curtain__close js-desk" data-tip="Свернуть · Esc">Свернуть <span class="kbd">esc</span>{ui('u-chev-down')}</button>
   </div>
   <div class="curtain__body">
     <div class="ccol">
@@ -284,36 +275,48 @@ tracks = [
     ('Тихий канал', 'Kepler', '5:12', ''),
 ]
 tr_html = ''
-for i, (title, artist, dur, on) in enumerate(tracks, 1):
+for i, (title, artist, dur, on) in enumerate(tracks):
     tr_html += (
-        f'<button class="st-track{" is-on" if on else ""}"><span class="st-track__n">{i:02d}</span>'
+        f'<button type="button" class="st-track{" is-on" if on else ""}" data-track="{i}"'
+        + (' aria-current="true"' if on else '')
+        + f' aria-label="Включить трек «{title}» — {artist}">'
+        f'<span class="st-track__n">{i + 1:02d}</span>'
         f'<span class="st-track__cover"></span><span class="st-track__txt"><b>{title}</b><span>{artist}</span></span>'
         + ('<span class="st-eq"><i></i><i></i><i></i><i></i></span>' if on else f'<span class="st-track__dur">{dur}</span>')
         + '</button>'
     )
 
-stageview = f'''<section class="stageview" aria-label="Сцена">
+stageview = f'''<section class="stageview" aria-label="Сцена" tabindex="-1">
   <div class="st-top">
     <div class="st-brand"><span class="q">{px('px-q')}</span>QAH · Сцена</div>
-    <button class="st-exit js-desk">Свернуть сцену <span class="kbd">esc</span>{ui('u-chev-down')}</button>
+    <button type="button" class="st-exit js-desk" data-tip="Свернуть · Esc">Свернуть сцену <span class="kbd">esc</span>{ui('u-chev-down')}</button>
   </div>
-  <div class="st-clock"><span>суббота, 2 января</span><b>18:44</b></div>
+  <div class="st-clock"><span data-date-long>суббота, 2 января</span><b data-clock>18:44</b></div>
   <aside class="st-queue" aria-label="Очередь воспроизведения">
     <div class="st-label"><i></i>Очередь · вечер</div>
     {tr_html}
   </aside>
-  <div class="st-now"><b>Тёплый шум</b><span>Kepler · альбом «Тихий канал»</span></div>
+  <div class="st-now" aria-live="polite"><b data-now-title>Тёплый шум</b><span data-now-sub>Kepler · альбом «Тихий канал»</span></div>
   <div class="st-transport">
-    <div class="st-tp__now"><span class="st-tp__cover"></span><div><b>Тёплый шум</b><span>Kepler</span></div></div>
+    <div class="st-tp__now"><span class="st-tp__cover"></span><div><b data-tp-title>Тёплый шум</b><span data-tp-artist>Kepler</span></div></div>
     <div class="st-tp__mid">
       <div class="st-tp__btns">
-        <button class="st-tp__btn" title="Предыдущий">{ui('u-prev')}</button>
-        <button class="st-tp__play" title="Пауза">{ui('u-pause')}</button>
-        <button class="st-tp__btn" title="Следующий">{ui('u-next')}</button>
+        <button type="button" class="st-tp__btn" data-player="prev" data-tip="Предыдущий · ←" aria-label="Предыдущий трек">{ui('u-prev')}</button>
+        <button type="button" class="st-tp__play" id="qah-play" data-player="toggle" data-tip="Пауза · Space" aria-label="Пауза">{ui('u-pause')}</button>
+        <button type="button" class="st-tp__btn" data-player="next" data-tip="Следующий · →" aria-label="Следующий трек">{ui('u-next')}</button>
       </div>
-      <div class="st-tp__progress"><span>1:42</span><span class="st-tp__bar"><i></i></span><span>4:08</span></div>
+      <div class="st-tp__progress">
+        <span data-elapsed>1:42</span>
+        <input class="st-tp__range" id="qah-progress" type="range" min="0" max="248" step="1" value="102" aria-label="Позиция воспроизведения">
+        <span data-duration>4:08</span>
+      </div>
     </div>
-    <div class="st-tp__right">{ui('u-volume')}<span class="st-tp__vol"><i></i></span>{ui('u-eq')}{ui('u-list')}</div>
+    <div class="st-tp__right">
+      <button type="button" class="st-tp__iconbtn" id="qah-mute" data-tip="Выключить звук · M" aria-label="Выключить звук">{ui('u-volume')}</button>
+      <input class="st-tp__vol" id="qah-volume" type="range" min="0" max="100" step="1" value="68" aria-label="Громкость">
+      <span class="st-tp__eq" aria-hidden="true">{ui('u-eq')}</span>
+      <button type="button" class="st-tp__iconbtn" id="qah-queue-toggle" data-tip="Очередь · Q" aria-label="Скрыть или показать очередь">{ui('u-list')}</button>
+    </div>
   </div>
 </section>'''
 
@@ -364,57 +367,67 @@ mock_chat = '''<div class="mock mock--chat">
 </div>'''
 
 
-def wincard(kind, icon, title, sub, mock, extra='', active=False):
-    return f'''<button class="wincard wincard--{kind}{" is-active" if active else ""} {extra}" data-state="desk">
-      <div class="wincard__prev">{mock}</div>
+mock_numbers = f'''<div class="mock mock--numbers">
+  <div class="mock__bar"><span class="mock__q">Q</span><b>Числа · Смета 2027</b><i></i></div>
+  <div class="mock__sheet">{sheet(5, 2)}</div>
+</div>'''
+
+
+def wincard(kind, icon, title, sub, mock=None, extra='', active=False, flow='work'):
+    prev = f'<div class="wincard__prev">{mock}</div>' if mock else ''
+    return f'''<button type="button" class="wincard wincard--{kind}{" is-active" if active else ""} {extra}" data-state="desk" data-flow-card="{flow}">
+      {prev}
       <div class="wincard__foot">{px(icon)}<b>{title}</b><span>{sub}</span></div>
     </button>'''
 
 
-spaces = f'''<section class="spaces" aria-label="Потоки">
+spaces = f'''<section class="spaces" aria-label="Потоки" tabindex="-1">
   <div class="spaces__head">
-    <div><h2>Потоки</h2><p>Три пространства · шесть окон · одно нажатие, чтобы вернуться</p></div>
-    <div class="spaces__hint">{ui('u-layers')}Перетащите окно в другой поток</div>
+    <div><h2>Потоки</h2><p>Три потока · девять окон · собраны по задачам, а не по приложениям</p></div>
+    <div class="spaces__hint">{ui('u-layers')}Потяните вбок или нажмите <span class="kbd">[</span> <span class="kbd">]</span></div>
   </div>
   <div class="spaces__grid">
-    <div class="space is-current">
-      <div class="space__head"><span class="space__num">01</span><span class="space__name">Работа</span><span class="space__count">2 окна</span><button class="space__open">Открыть {ui('u-arrow-ur')}</button></div>
+    <div class="space is-current" data-flow="work" aria-current="true">
+      <div class="space__head"><span class="space__num">01</span><span class="space__name">Смета 2027</span><span class="space__count">3 окна</span><button type="button" class="space__open" data-flow-open="work">Открыть {ui('u-arrow-ur')}</button></div>
       <div class="space__body">
-        {wincard('lg', 'px-folder', 'Файлы — Документы', 'сейчас', mock_files, active=True)}
-        {wincard('sm', 'px-note', 'Заметки — План на неделю', '5 мин', mock_notes)}
-        <button class="space__new">{ui('u-plus')}Новое окно в «Работе»</button>
+        {wincard('lg', 'px-folder', 'Файлы — Смета 2027.numbers', 'сейчас', mock_files, active=True, flow='work')}
+        {wincard('sm', 'px-note', 'Заметки — правки к смете', '5 мин', mock_notes, flow='work')}
+        {wincard('mini', 'px-gauge', 'Числа — Лист 1', 'итог 486 000 ₽', flow='work')}
+        <button type="button" class="space__new" data-new="work">{ui('u-plus')}Новое окно в «Смете 2027»</button>
       </div>
     </div>
-    <div class="space">
-      <div class="space__head"><span class="space__num">02</span><span class="space__name">Творчество</span><span class="space__count">2 окна</span><button class="space__open">Открыть {ui('u-arrow-ur')}</button></div>
+    <div class="space" data-flow="quiet">
+      <div class="space__head"><span class="space__num">02</span><span class="space__name">Тихий шум</span><span class="space__count">3 окна</span><button type="button" class="space__open" data-flow-open="quiet">Открыть {ui('u-arrow-ur')}</button></div>
       <div class="space__body">
-        {wincard('lg', 'px-brush', 'Холст — Афиша «Тихий шум»', '12 мин', mock_canvas)}
-        {wincard('sm', 'px-speaker', 'Музыка — Тёплый шум', 'играет', mock_music)}
-        <button class="space__new">{ui('u-plus')}Новое окно в «Творчестве»</button>
+        {wincard('lg', 'px-brush', 'Холст — Афиша «Тихий шум»', '12 мин', mock_canvas, flow='quiet')}
+        {wincard('sm', 'px-speaker', 'Музыка — Тёплый шум', 'играет', mock_music, flow='quiet')}
+        {wincard('mini', 'px-note', 'Диалог QAH — тексты для афиши', '1 мин', flow='quiet')}
+        <button type="button" class="space__new" data-new="quiet">{ui('u-plus')}Новое окно в «Тихом шуме»</button>
       </div>
     </div>
-    <div class="space">
-      <div class="space__head"><span class="space__num">03</span><span class="space__name">Ночь</span><span class="space__count">2 окна</span><button class="space__open">Открыть {ui('u-arrow-ur')}</button></div>
+    <div class="space" data-flow="night">
+      <div class="space__head"><span class="space__num">03</span><span class="space__name">Ночь</span><span class="space__count">3 окна</span><button type="button" class="space__open" data-flow-open="night">Открыть {ui('u-arrow-ur')}</button></div>
       <div class="space__body">
-        {wincard('lg', 'px-speaker', 'Сцена — Тёплый шум', 'сейчас', mock_stage)}
-        {wincard('sm', 'px-q', 'Диалог QAH — Смета 2027', '1 мин', mock_chat)}
-        <button class="space__new">{ui('u-plus')}Новое окно в «Ночи»</button>
+        {wincard('lg', 'px-speaker', 'Сцена — Тёплый шум', 'сейчас', mock_stage, flow='night')}
+        {wincard('sm', 'px-q', 'Диалог QAH — Смета 2027', '1 мин', mock_chat, flow='night')}
+        {wincard('mini', 'px-file', 'Файлы — Документы', 'фон', flow='night')}
+        <button type="button" class="space__new" data-new="night">{ui('u-plus')}Новое окно в «Ночи»</button>
       </div>
     </div>
   </div>
 </section>'''
 
-chat = f'''<section class="chat" role="dialog" aria-label="Диалог QAH">
+chat = f'''<section class="chat" role="dialog" aria-label="Диалог QAH" tabindex="-1">
   <span class="chat__neck"></span>
   <header class="chat__head">
     <span class="chat__avatar">{px('px-q')}</span>
     <div class="chat__head-txt"><b>Диалог</b><span><i></i>видит 3 файла · работает локально</span></div>
     <div class="chat__win">
-      <button title="Свернуть">{ui('u-minus')}</button>
-      <button class="js-desk" title="Закрыть">{ui('u-x')}</button>
+      <button type="button" data-tip="Свернуть" aria-label="Свернуть диалог">{ui('u-minus')}</button>
+      <button type="button" class="js-desk" data-tip="Закрыть · Esc" aria-label="Закрыть диалог">{ui('u-x')}</button>
     </div>
   </header>
-  <div class="chat__msgs">
+  <div class="chat__msgs" id="qah-chat-msgs">
     <div class="msg-user">Собери короткую сводку по «Смете 2027» и приложи файл.<div class="msg-meta">18:43</div></div>
     <div class="msg-ai">
       <span class="msg-ai__av">{px('px-q')}</span>
@@ -423,12 +436,12 @@ chat = f'''<section class="chat" role="dialog" aria-label="Диалог QAH">
         <div class="attach">
           <span class="attach__ic">{px('px-file')}</span>
           <span class="attach__txt"><b>Смета 2027.numbers</b><span>248 КБ · Таблица · Документы</span></span>
-          <button class="attach__btn">Открыть {ui('u-arrow-ur')}</button>
+          <button type="button" class="attach__btn" data-state="desk">Открыть {ui('u-arrow-ur')}</button>
         </div>
         <div class="chips">
-          <button class="qchip">{ui('u-refresh')}Пересчитать итог</button>
-          <button class="qchip">{ui('u-share')}Отправить Ане</button>
-          <button class="qchip">{ui('u-plus')}Сделать копию</button>
+          <button type="button" class="qchip" data-prompt="Пересчитай итог по смете">{ui('u-refresh')}Пересчитать итог</button>
+          <button type="button" class="qchip" data-prompt="Отправь смету Ане">{ui('u-share')}Отправить Ане</button>
+          <button type="button" class="qchip" data-prompt="Сделай копию сметы">{ui('u-plus')}Сделать копию</button>
         </div>
       </div>
     </div>
@@ -438,26 +451,28 @@ chat = f'''<section class="chat" role="dialog" aria-label="Диалог QAH">
       <div class="msg-ai__body"><div class="msg-ai__bubble">Готово. Напоминание — сегодня в 19:00, файл закреплён в полке.</div></div>
     </div>
   </div>
-  <div class="chat__input">
-    <span>Спросить QAH…</span>
-    <button class="ibtn" title="Прикрепить">{ui('u-paperclip')}</button>
-    <button class="ibtn" title="Голос">{ui('u-mic')}</button>
-    <button class="chat__send" title="Отправить">{ui('u-send')}</button>
-  </div>
+  <form class="chat__input" id="qah-chat-form">
+    <input class="chat__input-field" id="qah-chat-input" type="text" placeholder="Спросить QAH…" autocomplete="off" aria-label="Сообщение QAH">
+    <button type="button" class="ibtn" data-chat-action="attach" data-tip="Прикрепить файл" aria-label="Прикрепить файл">{ui('u-paperclip')}</button>
+    <button type="button" class="ibtn" data-chat-action="voice" data-tip="Голосовой ввод" aria-label="Голосовой ввод">{ui('u-mic')}</button>
+    <button type="submit" class="chat__send" data-tip="Отправить · Enter" aria-label="Отправить сообщение">{ui('u-send')}</button>
+  </form>
   <div class="chat__foot"><b>QAH 0.4</b> · отвечает на этом устройстве · ↵ отправить</div>
 </section>'''
 
-nav = '''<nav class="demo-nav" aria-label="Сценарии">
-  <div class="demo-nav__cap">Поток</div>
-  <button data-state="desk" class="on"><i>01</i>Стол</button>
-  <button data-state="menu"><i>02</i>Капля</button>
-  <button data-state="cmd"><i>03</i>Команды</button>
-  <button data-state="curtain"><i>04</i>Шторка</button>
-  <button data-state="stage"><i>05</i>Сцена</button>
-  <button data-state="spaces"><i>06</i>Потоки</button>
-  <button data-state="chat"><i>07</i>Диалог</button>
-  <div class="demo-nav__hint">Кликайте по капсуле, «⋯», ленте и играйте. Esc возвращает стол.</div>
-</nav>'''
+nav = '''<button type="button" class="demo-help" id="qah-demo-help" aria-label="Сценарии прототипа" aria-expanded="false" aria-controls="qah-demo-nav" data-tip="Сценарии прототипа · ?">?</button>
+<nav class="demo-nav" id="qah-demo-nav" aria-label="Сценарии" aria-hidden="true" inert>
+  <div class="demo-nav__cap">Сценарии · 1–7</div>
+  <button type="button" data-state="desk" class="on"><i>01</i>Стол</button>
+  <button type="button" data-state="menu"><i>02</i>Капля</button>
+  <button type="button" data-state="cmd"><i>03</i>Команды</button>
+  <button type="button" data-state="curtain"><i>04</i>Шторка</button>
+  <button type="button" data-state="stage"><i>05</i>Сцена</button>
+  <button type="button" data-state="spaces"><i>06</i>Потоки</button>
+  <button type="button" data-state="chat"><i>07</i>Диалог</button>
+  <div class="demo-nav__hint">Кликайте по ленте, «⋯», часам и искре. Esc закрывает верхний слой, ? скрывает панель.<br>Пробел — пауза, ← → — перемотка в сцене, [ ] — потоки.</div>
+</nav>
+<div class="toast" id="qah-toast" role="status" aria-live="polite"></div>'''
 
 html = f'''<!doctype html>
 <html lang="ru">

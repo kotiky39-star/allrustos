@@ -20,7 +20,7 @@
   <span class="cap__sep"></span>
   <div class="cap__status" title="Сеть и питание"><svg class="ui" aria-hidden="true"><use href="#u-wifi"/></svg><svg class="ui" aria-hidden="true"><use href="#u-battery"/></svg><b>87%</b></div>
 </header>
-  <section class="app" aria-label="Окно Файлы">
+  <section class="app" aria-label="Окно Файлы" tabindex="-1">
   <div class="app__bg"></div><div class="app__beam"></div>
   <header class="app__head">
     <div class="head-left">
@@ -43,14 +43,14 @@
   <button class="menu-item" role="menuitem"><span class="menu-item__ic"><svg class="ui" aria-hidden="true"><use href="#u-bookmark"/></svg></span><span class="menu-item__txt"><b>Закрепить в полке</b><span>Будет под рукой на столе</span></span></button>
   <div class="menu-drop__foot"><i></i>кнопка перетекла в меню — без отдельного окна</div>
 </div>
-        <button class="morph__trigger" data-toggle="menu" aria-label="Действия" title="Действия">
+        <button type="button" class="morph__trigger" id="qah-menu-trigger" data-toggle="menu" aria-expanded="false" aria-label="Действия" data-tip="Действия с папкой">
           <svg class="ui ic-more" aria-hidden="true"><use href="#u-more"/></svg><svg class="ui ic-close" aria-hidden="true"><use href="#u-x"/></svg>
         </button>
       </div>
       <div class="wc">
-        <button class="wc-btn" title="Свернуть"><svg class="ui" aria-hidden="true"><use href="#u-minus"/></svg></button>
-        <button class="wc-btn" title="Развернуть"><svg class="ui" aria-hidden="true"><use href="#u-window"/></svg></button>
-        <button class="wc-btn wc-btn--close js-desk" title="Закрыть"><svg class="ui" aria-hidden="true"><use href="#u-x"/></svg></button>
+        <button type="button" class="wc-btn" data-tip="Свернуть окно" aria-label="Свернуть окно"><svg class="ui" aria-hidden="true"><use href="#u-minus"/></svg></button>
+        <button type="button" class="wc-btn" data-tip="Развернуть окно" aria-label="Развернуть окно"><svg class="ui" aria-hidden="true"><use href="#u-window"/></svg></button>
+        <button type="button" class="wc-btn wc-btn--close js-desk" data-tip="Закрыть · Esc" aria-label="Закрыть окно"><svg class="ui" aria-hidden="true"><use href="#u-x"/></svg></button>
       </div>
     </div>
   </header>
@@ -100,51 +100,42 @@
   </div>
 </aside>
   <nav class="ribbon" aria-label="Поток — панель задач">
-  <button class="rb-launch" title="Пуск" data-toggle="spaces"><svg class="px" aria-hidden="true"><use href="#px-launcher"/></svg></button>
+  <button type="button" class="rb-launch" data-toggle="spaces" aria-expanded="false" aria-label="Пуск — все потоки" data-tip="Пуск · все потоки"><svg class="px" aria-hidden="true"><use href="#px-launcher"/></svg></button>
   <div class="rb-apps">
-    <button class="rb-app is-on" title="Файлы"><svg class="px" aria-hidden="true"><use href="#px-folder"/></svg><i class="rb-run"></i></button>
-    <button class="rb-app" title="Заметки"><svg class="px" aria-hidden="true"><use href="#px-note"/></svg><i class="rb-run"></i></button>
-    <button class="rb-app" title="Холст"><svg class="px" aria-hidden="true"><use href="#px-brush"/></svg></button>
-    <button class="rb-app" title="Музыка"><svg class="px" aria-hidden="true"><use href="#px-speaker"/></svg><i class="rb-run"></i></button>
-    <button class="rb-app" title="Консоль"><svg class="px" aria-hidden="true"><use href="#px-terminal"/></svg></button>
-    <button class="rb-app" title="Настройки"><svg class="px" aria-hidden="true"><use href="#px-gear"/></svg></button>
+    <button type="button" class="rb-app rb-app--files is-on" data-state="desk" aria-label="Файлы — открыть стол" data-tip="Файлы"><svg class="px" aria-hidden="true"><use href="#px-folder"/></svg><i class="rb-run"></i></button>
+    <button type="button" class="rb-app rb-app--notes" data-flow="work" aria-label="Заметки — поток «Смета 2027»" data-tip="Заметки · план на неделю"><svg class="px" aria-hidden="true"><use href="#px-note"/></svg><i class="rb-run"></i></button>
+    <button type="button" class="rb-app rb-app--canvas" data-flow="quiet" aria-label="Холст — поток «Тихий шум»" data-tip="Холст · афиша «Тихий шум»"><svg class="px" aria-hidden="true"><use href="#px-brush"/></svg></button>
+    <button type="button" class="rb-app rb-app--music" data-state="stage" aria-label="Музыка — открыть сцену" data-tip="Музыка · сцена"><svg class="px" aria-hidden="true"><use href="#px-speaker"/></svg><i class="rb-run"></i></button>
+    <button type="button" class="rb-app rb-app--console" data-toggle="cmd" aria-expanded="false" aria-label="Команды — поиск" data-tip="Команды · ⌘K"><svg class="px" aria-hidden="true"><use href="#px-terminal"/></svg></button>
+    <button type="button" class="rb-app rb-app--settings" data-toggle="curtain" aria-expanded="false" aria-label="Настройки — шторка" data-tip="Настройки · пульт"><svg class="px" aria-hidden="true"><use href="#px-gear"/></svg></button>
   </div>
   <span class="rb-sep"></span>
-  <button class="rb-task" data-toggle="spaces" title="Все окна и потоки"><svg class="px" aria-hidden="true"><use href="#px-file"/></svg><span>Документы</span><svg class="ui" aria-hidden="true"><use href="#u-chev-down"/></svg></button>
+  <button type="button" class="rb-task" data-toggle="spaces" aria-expanded="false" aria-label="Все окна и потоки" data-tip="Поток «Смета 2027» · все окна"><svg class="px" aria-hidden="true"><use href="#px-file"/></svg><span data-flow-label>Смета 2027</span><svg class="ui" aria-hidden="true"><use href="#u-chev-down"/></svg></button>
   <span class="rb-sep"></span>
   <div class="rb-media">
-    <span class="rb-cover"></span>
-    <div class="rb-media__txt"><b>Тёплый шум</b><span>Kepler · 1:42</span></div>
-    <button class="rb-play" data-toggle="stage" title="Открыть сцену"><svg class="ui" aria-hidden="true"><use href="#u-play"/></svg></button>
+    <span class="rb-cover"><span class="rb-playing" aria-hidden="true"><i></i><i></i><i></i></span></span>
+    <div class="rb-media__txt"><b data-rb-title>Тёплый шум</b><span data-rb-sub>Kepler · 1:42</span></div>
+    <button type="button" class="rb-play" data-toggle="stage" aria-expanded="false" aria-label="Открыть сцену" data-tip="Открыть сцену · Space"><svg class="ui" aria-hidden="true"><use href="#u-play"/></svg></button>
   </div>
-  <button class="rb-ai" data-toggle="chat" title="Диалог QAH"><svg class="ui" aria-hidden="true"><use href="#u-spark"/></svg></button>
+  <button type="button" class="rb-ai" data-toggle="chat" aria-expanded="false" aria-label="Диалог QAH" data-tip="Диалог QAH"><svg class="ui" aria-hidden="true"><use href="#u-spark"/></svg></button>
   <span class="rb-sep"></span>
-  <div class="rb-time"><b>18:44</b><span>сб, 2 янв.</span></div>
+  <button type="button" class="rb-time" data-toggle="curtain" aria-expanded="false" aria-label="Шторка — пульт и уведомления" data-tip="Шторка · пульт и уведомления"><b data-clock>18:44</b><span data-date>сб, 2 янв.</span></button>
 </nav>
   <div class="scrim js-desk"></div>
-  <section class="cmd" role="dialog" aria-label="Поиск и команды">
+  <section class="cmd" role="dialog" aria-label="Поиск и команды" tabindex="-1">
   <div class="cmd__head">
     <span class="cmd__q"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span><svg class="ui" aria-hidden="true"><use href="#u-search"/></svg>
-    <div class="cmd__query">смета<span class="cmd__caret"></span></div>
+    <input class="cmd__query" id="qah-cmd-input" type="text" value="смета" placeholder="Файлы, действия, приложения…" autocomplete="off" spellcheck="false" aria-label="Поиск и команды" aria-controls="qah-cmd-results">
     <span class="cmd__esc"><span class="kbd">esc</span>закрыть</span>
   </div>
   <div class="cmd__body">
-    <div class="cmd__left">
-      <div class="cmd__label">Лучшее</div>
-      <button class="cmd-row is-sel"><span class="cmd-row__ic"><svg class="px" aria-hidden="true"><use href="#px-file"/></svg></span><span class="cmd-row__txt"><b>Смета 2027.numbers</b><span>Таблица · Документы · изменена в 17:55</span></span><span class="cmd-row__key">↵</span></button>
-      <div class="cmd__label">Действия</div>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line"><svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></span><span class="cmd-row__txt"><b>Открыть в Числах</b></span><span class="cmd-row__key">⌘↵</span></button>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line"><svg class="ui" aria-hidden="true"><use href="#u-share"/></svg></span><span class="cmd-row__txt"><b>Поделиться с командой</b></span></button>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line"><svg class="ui" aria-hidden="true"><use href="#u-bookmark"/></svg></span><span class="cmd-row__txt"><b>Добавить в полку и открыть</b></span></button>
-      <div class="cmd__label">Приложение</div>
-      <button class="cmd-row cmd-row--action"><span class="cmd-row__ic cmd-row__ic--line"><svg class="px" aria-hidden="true"><use href="#px-gauge"/></svg></span><span class="cmd-row__txt"><b>Числа — открыть папку «Документы»</b></span><span class="cmd-row__key">⌘1</span></button>
-    </div>
-    <aside class="cmd__preview">
+    <div class="cmd__left" id="qah-cmd-results" role="listbox" aria-label="Результаты поиска"></div>
+    <aside class="cmd__preview" id="qah-cmd-preview" aria-label="Предпросмотр">
       <div class="cmd-prev__card">
         <div class="cmd-prev__sheet"><div class="sheet"><div class="sheet__bar"><i></i><i></i><i></i><b>Смета 2027</b><em>Лист 1</em></div><div class="sheet__table"><div class="sheet__tr sheet__tr--h"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div><div class="sheet__tr sheet__tr--on"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div><div class="sheet__tr"><span></span><span></span><span></span><span></span></div></div></div></div>
-        <div class="cmd-prev__meta"><b>Смета 2027.numbers</b><span>248 КБ · 1 янв. 2027, 17:55</span></div>
+        <div class="cmd-prev__meta"><b id="qah-cmd-meta-title">Смета 2027.numbers</b><span id="qah-cmd-meta-sub">248 КБ · 1 янв. 2027, 17:55</span></div>
       </div>
-      <div class="cmd-prev__rows">
+      <div class="cmd-prev__rows" id="qah-cmd-rows">
         <div class="cmd-prev__row"><svg class="ui" aria-hidden="true"><use href="#u-folder"/></svg>Документы</div>
         <div class="cmd-prev__row"><svg class="ui" aria-hidden="true"><use href="#u-bookmark"/></svg>Лежит в полке со 2 января</div>
         <div class="cmd-prev__row"><svg class="ui" aria-hidden="true"><use href="#u-clock"/></svg>Открывали 4 раза за неделю</div>
@@ -156,14 +147,14 @@
     <span><span class="kbd">↵</span> открыть</span>
     <span><span class="kbd">esc</span> закрыть</span>
     <span class="sp"></span>
-    <span>Индекс перестроен 2 минуты назад</span>
+    <span id="qah-cmd-status" aria-live="polite">Индекс перестроен 2 минуты назад</span>
   </div>
 </section>
-  <section class="curtain" role="dialog" aria-label="Шторка">
+  <section class="curtain" role="dialog" aria-label="Шторка" tabindex="-1">
   <div class="curtain__grab"></div>
   <div class="curtain__head">
     <span class="q"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span><b>Шторка</b><span>пульт, полка и уведомления в одном листе</span>
-    <button class="curtain__close js-desk">Свернуть <span class="kbd">esc</span><svg class="ui" aria-hidden="true"><use href="#u-chev-down"/></svg></button>
+    <button type="button" class="curtain__close js-desk" data-tip="Свернуть · Esc">Свернуть <span class="kbd">esc</span><svg class="ui" aria-hidden="true"><use href="#u-chev-down"/></svg></button>
   </div>
   <div class="curtain__body">
     <div class="ccol">
@@ -214,16 +205,16 @@
     </div>
   </div>
 </section>
-  <section class="spaces" aria-label="Потоки">
+  <section class="spaces" aria-label="Потоки" tabindex="-1">
   <div class="spaces__head">
-    <div><h2>Потоки</h2><p>Три пространства · шесть окон · одно нажатие, чтобы вернуться</p></div>
-    <div class="spaces__hint"><svg class="ui" aria-hidden="true"><use href="#u-layers"/></svg>Перетащите окно в другой поток</div>
+    <div><h2>Потоки</h2><p>Три потока · девять окон · собраны по задачам, а не по приложениям</p></div>
+    <div class="spaces__hint"><svg class="ui" aria-hidden="true"><use href="#u-layers"/></svg>Потяните вбок или нажмите <span class="kbd">[</span> <span class="kbd">]</span></div>
   </div>
   <div class="spaces__grid">
-    <div class="space is-current">
-      <div class="space__head"><span class="space__num">01</span><span class="space__name">Работа</span><span class="space__count">2 окна</span><button class="space__open">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button></div>
+    <div class="space is-current" data-flow="work" aria-current="true">
+      <div class="space__head"><span class="space__num">01</span><span class="space__name">Смета 2027</span><span class="space__count">3 окна</span><button type="button" class="space__open" data-flow-open="work">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button></div>
       <div class="space__body">
-        <button class="wincard wincard--lg is-active " data-state="desk">
+        <button type="button" class="wincard wincard--lg is-active " data-state="desk" data-flow-card="work">
       <div class="wincard__prev"><div class="mock mock--files">
   <div class="mock__bar"><span class="mock__q">Q</span><b>Файлы · Документы</b><i></i></div>
   <div class="mock__body">
@@ -240,9 +231,9 @@
     <div class="mock__insp"><span class="mcover"></span><i></i><i></i><i></i></div>
   </div>
 </div></div>
-      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-folder"/></svg><b>Файлы — Документы</b><span>сейчас</span></div>
+      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-folder"/></svg><b>Файлы — Смета 2027.numbers</b><span>сейчас</span></div>
     </button>
-        <button class="wincard wincard--sm " data-state="desk">
+        <button type="button" class="wincard wincard--sm " data-state="desk" data-flow-card="work">
       <div class="wincard__prev"><div class="mock mock--notes">
   <h4>План на неделю</h4>
   <div class="ln"></div><div class="ln" style="width:82%"></div>
@@ -251,21 +242,25 @@
   <div class="li"><i></i><b style="width:72%"></b></div>
   <div class="ln" style="width:46%;margin-top:8px"></div>
 </div></div>
-      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-note"/></svg><b>Заметки — План на неделю</b><span>5 мин</span></div>
+      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-note"/></svg><b>Заметки — правки к смете</b><span>5 мин</span></div>
     </button>
-        <button class="space__new"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Новое окно в «Работе»</button>
+        <button type="button" class="wincard wincard--mini " data-state="desk" data-flow-card="work">
+      
+      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-gauge"/></svg><b>Числа — Лист 1</b><span>итог 486 000 ₽</span></div>
+    </button>
+        <button type="button" class="space__new" data-new="work"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Новое окно в «Смете 2027»</button>
       </div>
     </div>
-    <div class="space">
-      <div class="space__head"><span class="space__num">02</span><span class="space__name">Творчество</span><span class="space__count">2 окна</span><button class="space__open">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button></div>
+    <div class="space" data-flow="quiet">
+      <div class="space__head"><span class="space__num">02</span><span class="space__name">Тихий шум</span><span class="space__count">3 окна</span><button type="button" class="space__open" data-flow-open="quiet">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button></div>
       <div class="space__body">
-        <button class="wincard wincard--lg " data-state="desk">
+        <button type="button" class="wincard wincard--lg " data-state="desk" data-flow-card="quiet">
       <div class="wincard__prev"><div class="mock mock--canvas">
   <div class="poster"><small>Афиша · весна 2027</small><b>Тихий<br>шум</b><span>Kepler · живой звук · 14 марта</span></div>
 </div></div>
       <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-brush"/></svg><b>Холст — Афиша «Тихий шум»</b><span>12 мин</span></div>
     </button>
-        <button class="wincard wincard--sm " data-state="desk">
+        <button type="button" class="wincard wincard--sm " data-state="desk" data-flow-card="quiet">
       <div class="wincard__prev"><div class="mock mock--music">
   <span class="mcover"></span>
   <div class="mtxt"><small>Сейчас играет</small><b>Тёплый шум</b><span>Kepler · 1:42 / 4:08</span>
@@ -274,17 +269,21 @@
 </div></div>
       <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-speaker"/></svg><b>Музыка — Тёплый шум</b><span>играет</span></div>
     </button>
-        <button class="space__new"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Новое окно в «Творчестве»</button>
+        <button type="button" class="wincard wincard--mini " data-state="desk" data-flow-card="quiet">
+      
+      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-note"/></svg><b>Диалог QAH — тексты для афиши</b><span>1 мин</span></div>
+    </button>
+        <button type="button" class="space__new" data-new="quiet"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Новое окно в «Тихом шуме»</button>
       </div>
     </div>
-    <div class="space">
-      <div class="space__head"><span class="space__num">03</span><span class="space__name">Ночь</span><span class="space__count">2 окна</span><button class="space__open">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button></div>
+    <div class="space" data-flow="night">
+      <div class="space__head"><span class="space__num">03</span><span class="space__name">Ночь</span><span class="space__count">3 окна</span><button type="button" class="space__open" data-flow-open="night">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button></div>
       <div class="space__body">
-        <button class="wincard wincard--lg " data-state="desk">
+        <button type="button" class="wincard wincard--lg " data-state="desk" data-flow-card="night">
       <div class="wincard__prev"><div class="mock mock--stage"><span>Суббота, 2 января</span><b>18:44</b><div class="bar"><i></i><i></i><i></i></div></div></div>
       <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-speaker"/></svg><b>Сцена — Тёплый шум</b><span>сейчас</span></div>
     </button>
-        <button class="wincard wincard--sm " data-state="desk">
+        <button type="button" class="wincard wincard--sm " data-state="desk" data-flow-card="night">
       <div class="wincard__prev"><div class="mock mock--chat">
   <div class="bubble me">Собери сводку по смете и приложи файл</div>
   <div class="bubble ai">В смете 12 строк, итог — 486 000 ₽. Файл в полке.</div>
@@ -293,22 +292,26 @@
 </div></div>
       <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg><b>Диалог QAH — Смета 2027</b><span>1 мин</span></div>
     </button>
-        <button class="space__new"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Новое окно в «Ночи»</button>
+        <button type="button" class="wincard wincard--mini " data-state="desk" data-flow-card="night">
+      
+      <div class="wincard__foot"><svg class="px" aria-hidden="true"><use href="#px-file"/></svg><b>Файлы — Документы</b><span>фон</span></div>
+    </button>
+        <button type="button" class="space__new" data-new="night"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Новое окно в «Ночи»</button>
       </div>
     </div>
   </div>
 </section>
-  <section class="chat" role="dialog" aria-label="Диалог QAH">
+  <section class="chat" role="dialog" aria-label="Диалог QAH" tabindex="-1">
   <span class="chat__neck"></span>
   <header class="chat__head">
     <span class="chat__avatar"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span>
     <div class="chat__head-txt"><b>Диалог</b><span><i></i>видит 3 файла · работает локально</span></div>
     <div class="chat__win">
-      <button title="Свернуть"><svg class="ui" aria-hidden="true"><use href="#u-minus"/></svg></button>
-      <button class="js-desk" title="Закрыть"><svg class="ui" aria-hidden="true"><use href="#u-x"/></svg></button>
+      <button type="button" data-tip="Свернуть" aria-label="Свернуть диалог"><svg class="ui" aria-hidden="true"><use href="#u-minus"/></svg></button>
+      <button type="button" class="js-desk" data-tip="Закрыть · Esc" aria-label="Закрыть диалог"><svg class="ui" aria-hidden="true"><use href="#u-x"/></svg></button>
     </div>
   </header>
-  <div class="chat__msgs">
+  <div class="chat__msgs" id="qah-chat-msgs">
     <div class="msg-user">Собери короткую сводку по «Смете 2027» и приложи файл.<div class="msg-meta">18:43</div></div>
     <div class="msg-ai">
       <span class="msg-ai__av"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span>
@@ -317,12 +320,12 @@
         <div class="attach">
           <span class="attach__ic"><svg class="px" aria-hidden="true"><use href="#px-file"/></svg></span>
           <span class="attach__txt"><b>Смета 2027.numbers</b><span>248 КБ · Таблица · Документы</span></span>
-          <button class="attach__btn">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button>
+          <button type="button" class="attach__btn" data-state="desk">Открыть <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></button>
         </div>
         <div class="chips">
-          <button class="qchip"><svg class="ui" aria-hidden="true"><use href="#u-refresh"/></svg>Пересчитать итог</button>
-          <button class="qchip"><svg class="ui" aria-hidden="true"><use href="#u-share"/></svg>Отправить Ане</button>
-          <button class="qchip"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Сделать копию</button>
+          <button type="button" class="qchip" data-prompt="Пересчитай итог по смете"><svg class="ui" aria-hidden="true"><use href="#u-refresh"/></svg>Пересчитать итог</button>
+          <button type="button" class="qchip" data-prompt="Отправь смету Ане"><svg class="ui" aria-hidden="true"><use href="#u-share"/></svg>Отправить Ане</button>
+          <button type="button" class="qchip" data-prompt="Сделай копию сметы"><svg class="ui" aria-hidden="true"><use href="#u-plus"/></svg>Сделать копию</button>
         </div>
       </div>
     </div>
@@ -332,50 +335,61 @@
       <div class="msg-ai__body"><div class="msg-ai__bubble">Готово. Напоминание — сегодня в 19:00, файл закреплён в полке.</div></div>
     </div>
   </div>
-  <div class="chat__input">
-    <span>Спросить QAH…</span>
-    <button class="ibtn" title="Прикрепить"><svg class="ui" aria-hidden="true"><use href="#u-paperclip"/></svg></button>
-    <button class="ibtn" title="Голос"><svg class="ui" aria-hidden="true"><use href="#u-mic"/></svg></button>
-    <button class="chat__send" title="Отправить"><svg class="ui" aria-hidden="true"><use href="#u-send"/></svg></button>
-  </div>
+  <form class="chat__input" id="qah-chat-form">
+    <input class="chat__input-field" id="qah-chat-input" type="text" placeholder="Спросить QAH…" autocomplete="off" aria-label="Сообщение QAH">
+    <button type="button" class="ibtn" data-chat-action="attach" data-tip="Прикрепить файл" aria-label="Прикрепить файл"><svg class="ui" aria-hidden="true"><use href="#u-paperclip"/></svg></button>
+    <button type="button" class="ibtn" data-chat-action="voice" data-tip="Голосовой ввод" aria-label="Голосовой ввод"><svg class="ui" aria-hidden="true"><use href="#u-mic"/></svg></button>
+    <button type="submit" class="chat__send" data-tip="Отправить · Enter" aria-label="Отправить сообщение"><svg class="ui" aria-hidden="true"><use href="#u-send"/></svg></button>
+  </form>
   <div class="chat__foot"><b>QAH 0.4</b> · отвечает на этом устройстве · ↵ отправить</div>
 </section>
-  <section class="stageview" aria-label="Сцена">
+  <section class="stageview" aria-label="Сцена" tabindex="-1">
   <div class="st-top">
     <div class="st-brand"><span class="q"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span>QAH · Сцена</div>
-    <button class="st-exit js-desk">Свернуть сцену <span class="kbd">esc</span><svg class="ui" aria-hidden="true"><use href="#u-chev-down"/></svg></button>
+    <button type="button" class="st-exit js-desk" data-tip="Свернуть · Esc">Свернуть сцену <span class="kbd">esc</span><svg class="ui" aria-hidden="true"><use href="#u-chev-down"/></svg></button>
   </div>
-  <div class="st-clock"><span>суббота, 2 января</span><b>18:44</b></div>
+  <div class="st-clock"><span data-date-long>суббота, 2 января</span><b data-clock>18:44</b></div>
   <aside class="st-queue" aria-label="Очередь воспроизведения">
     <div class="st-label"><i></i>Очередь · вечер</div>
-    <button class="st-track"><span class="st-track__n">01</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Северный свет</b><span>Мираж</span></span><span class="st-track__dur">3:24</span></button><button class="st-track"><span class="st-track__n">02</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Стеклянный дождь</b><span>Orfei</span></span><span class="st-track__dur">4:02</span></button><button class="st-track is-on"><span class="st-track__n">03</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Тёплый шум</b><span>Kepler</span></span><span class="st-eq"><i></i><i></i><i></i><i></i></span></button><button class="st-track"><span class="st-track__n">04</span><span class="st-track__cover"></span><span class="st-track__txt"><b>После полуночи</b><span>Nuar</span></span><span class="st-track__dur">3:46</span></button><button class="st-track"><span class="st-track__n">05</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Тихий канал</b><span>Kepler</span></span><span class="st-track__dur">5:12</span></button>
+    <button type="button" class="st-track" data-track="0" aria-label="Включить трек «Северный свет» — Мираж"><span class="st-track__n">01</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Северный свет</b><span>Мираж</span></span><span class="st-track__dur">3:24</span></button><button type="button" class="st-track" data-track="1" aria-label="Включить трек «Стеклянный дождь» — Orfei"><span class="st-track__n">02</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Стеклянный дождь</b><span>Orfei</span></span><span class="st-track__dur">4:02</span></button><button type="button" class="st-track is-on" data-track="2" aria-current="true" aria-label="Включить трек «Тёплый шум» — Kepler"><span class="st-track__n">03</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Тёплый шум</b><span>Kepler</span></span><span class="st-eq"><i></i><i></i><i></i><i></i></span></button><button type="button" class="st-track" data-track="3" aria-label="Включить трек «После полуночи» — Nuar"><span class="st-track__n">04</span><span class="st-track__cover"></span><span class="st-track__txt"><b>После полуночи</b><span>Nuar</span></span><span class="st-track__dur">3:46</span></button><button type="button" class="st-track" data-track="4" aria-label="Включить трек «Тихий канал» — Kepler"><span class="st-track__n">05</span><span class="st-track__cover"></span><span class="st-track__txt"><b>Тихий канал</b><span>Kepler</span></span><span class="st-track__dur">5:12</span></button>
   </aside>
-  <div class="st-now"><b>Тёплый шум</b><span>Kepler · альбом «Тихий канал»</span></div>
+  <div class="st-now" aria-live="polite"><b data-now-title>Тёплый шум</b><span data-now-sub>Kepler · альбом «Тихий канал»</span></div>
   <div class="st-transport">
-    <div class="st-tp__now"><span class="st-tp__cover"></span><div><b>Тёплый шум</b><span>Kepler</span></div></div>
+    <div class="st-tp__now"><span class="st-tp__cover"></span><div><b data-tp-title>Тёплый шум</b><span data-tp-artist>Kepler</span></div></div>
     <div class="st-tp__mid">
       <div class="st-tp__btns">
-        <button class="st-tp__btn" title="Предыдущий"><svg class="ui" aria-hidden="true"><use href="#u-prev"/></svg></button>
-        <button class="st-tp__play" title="Пауза"><svg class="ui" aria-hidden="true"><use href="#u-pause"/></svg></button>
-        <button class="st-tp__btn" title="Следующий"><svg class="ui" aria-hidden="true"><use href="#u-next"/></svg></button>
+        <button type="button" class="st-tp__btn" data-player="prev" data-tip="Предыдущий · ←" aria-label="Предыдущий трек"><svg class="ui" aria-hidden="true"><use href="#u-prev"/></svg></button>
+        <button type="button" class="st-tp__play" id="qah-play" data-player="toggle" data-tip="Пауза · Space" aria-label="Пауза"><svg class="ui" aria-hidden="true"><use href="#u-pause"/></svg></button>
+        <button type="button" class="st-tp__btn" data-player="next" data-tip="Следующий · →" aria-label="Следующий трек"><svg class="ui" aria-hidden="true"><use href="#u-next"/></svg></button>
       </div>
-      <div class="st-tp__progress"><span>1:42</span><span class="st-tp__bar"><i></i></span><span>4:08</span></div>
+      <div class="st-tp__progress">
+        <span data-elapsed>1:42</span>
+        <input class="st-tp__range" id="qah-progress" type="range" min="0" max="248" step="1" value="102" aria-label="Позиция воспроизведения">
+        <span data-duration>4:08</span>
+      </div>
     </div>
-    <div class="st-tp__right"><svg class="ui" aria-hidden="true"><use href="#u-volume"/></svg><span class="st-tp__vol"><i></i></span><svg class="ui" aria-hidden="true"><use href="#u-eq"/></svg><svg class="ui" aria-hidden="true"><use href="#u-list"/></svg></div>
+    <div class="st-tp__right">
+      <button type="button" class="st-tp__iconbtn" id="qah-mute" data-tip="Выключить звук · M" aria-label="Выключить звук"><svg class="ui" aria-hidden="true"><use href="#u-volume"/></svg></button>
+      <input class="st-tp__vol" id="qah-volume" type="range" min="0" max="100" step="1" value="68" aria-label="Громкость">
+      <span class="st-tp__eq" aria-hidden="true"><svg class="ui" aria-hidden="true"><use href="#u-eq"/></svg></span>
+      <button type="button" class="st-tp__iconbtn" id="qah-queue-toggle" data-tip="Очередь · Q" aria-label="Скрыть или показать очередь"><svg class="ui" aria-hidden="true"><use href="#u-list"/></svg></button>
+    </div>
   </div>
 </section>
 </div></div>
-<nav class="demo-nav" aria-label="Сценарии">
-  <div class="demo-nav__cap">Поток</div>
-  <button data-state="desk" class="on"><i>01</i>Стол</button>
-  <button data-state="menu"><i>02</i>Капля</button>
-  <button data-state="cmd"><i>03</i>Команды</button>
-  <button data-state="curtain"><i>04</i>Шторка</button>
-  <button data-state="stage"><i>05</i>Сцена</button>
-  <button data-state="spaces"><i>06</i>Потоки</button>
-  <button data-state="chat"><i>07</i>Диалог</button>
-  <div class="demo-nav__hint">Кликайте по капсуле, «⋯», ленте и играйте. Esc возвращает стол.</div>
+<button type="button" class="demo-help" id="qah-demo-help" aria-label="Сценарии прототипа" aria-expanded="false" aria-controls="qah-demo-nav" data-tip="Сценарии прототипа · ?">?</button>
+<nav class="demo-nav" id="qah-demo-nav" aria-label="Сценарии" aria-hidden="true" inert>
+  <div class="demo-nav__cap">Сценарии · 1–7</div>
+  <button type="button" data-state="desk" class="on"><i>01</i>Стол</button>
+  <button type="button" data-state="menu"><i>02</i>Капля</button>
+  <button type="button" data-state="cmd"><i>03</i>Команды</button>
+  <button type="button" data-state="curtain"><i>04</i>Шторка</button>
+  <button type="button" data-state="stage"><i>05</i>Сцена</button>
+  <button type="button" data-state="spaces"><i>06</i>Потоки</button>
+  <button type="button" data-state="chat"><i>07</i>Диалог</button>
+  <div class="demo-nav__hint">Кликайте по ленте, «⋯», часам и искре. Esc закрывает верхний слой, ? скрывает панель.<br>Пробел — пауза, ← → — перемотка в сцене, [ ] — потоки.</div>
 </nav>
+<div class="toast" id="qah-toast" role="status" aria-live="polite"></div>
 <script src="js/qah.js"></script>
 </body>
 </html>
