@@ -54,7 +54,8 @@ pub fn refresh() {
     for e in entries {
         // WP10.6.3: dotfiles на рабочем столе не показываются (база
         // владельцев /.qah-perm — служебный файл; в ls он виден честно).
-        if e.name.starts_with('.') { continue; }
+        // WP10.6.4: системный /tmp — тоже не значок рабочего стола.
+        if e.name.starts_with('.') || e.name.eq_ignore_ascii_case("tmp") { continue; }
         if v.len() >= MAX_ICONS { break; }
         let low = e.name.to_ascii_lowercase();
         let kind = if e.is_dir() { 1 } else if low.ends_with(".elf") { 2 } else if low.ends_with(".txt") { 3 } else { 0 };

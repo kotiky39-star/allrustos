@@ -3,7 +3,7 @@
 use abi::sys::errno;
 use fat::{CREATE_NEW_FILE_MAX_BYTES, CREATE_NEW_FILE_MAX_PATH_BYTES, CreateNewFileError};
 
-use super::{errno_of, mounts, with_volume};
+use super::{errno_of, mounts, perm, with_volume};
 
 /// Ошибка помощника VFS. Снимок состояния FAT сохраняется отдельно от errno.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,17 +63,59 @@ pub(super) fn project_fat_error(cause: CreateNewFileError) -> KernelCreateNewErr
 
 /// Путь и данные должны принадлежать ядру; не передавать ссылки на сырую
 /// память ring 3 и не вызывать с удерживаемым SCHED или spinlock. Здесь нет
-/// копирования из пользователя, ABI или проверки прав будущего вызывающего.
+/// копирования из пользователя или ABI; права вызывающего проверяются
+/// здесь же (WP10.6.4), как в open(O_CREAT).
 /// Путь канонический, абсолютный, вне `/dev` и `/proc`. Неоднозначные записи
 /// на самом FAT можно обнаружить только под тем же заимствованием тома.
 /// Успех означает логически принятые байты, не барьер и не транзакцию.
 pub(crate) fn create_new_kernel_file(path: &str, data: &[u8]) -> Result<usize, KernelCreateNewError> {
     check_request(path, data).map_err(KernelCreateNewError::Rejected)?;
+    // WP10.6.4: тот же гейт, что open(O_CREAT): база владельцев и
+    // дамп не-root недоступны, создание — запись на родителе, на
+    // корневом томе пишется запись владельца (откат при неудаче).
+    let non_root = crate::scheduler::current_uid().is_some_and(|uid| uid != 0);
+    if non_root && (perm::is_db_path(path) || path.eq_ignore_ascii_case("/crash.dmp")) {
+        return Err(KernelCreateNewError::Rejected(errno::EPERM));
+    }
+    if perm::is_db_path(path) {
+        perm::invalidate();
+    }
     // Путь под точкой монтирования создаётся на том томе, а не в тени корня.
+    // Внутренний Err — отказ проверки/записи владельца, внешний i64 —
+    // недоступность тома.
     let result = match mounts::route(path) {
-        Some((id, inner)) => mounts::with_mount(id, |fs| Ok(fs.create_and_write_new_file(&inner, data))),
-        None => with_volume(|fs| Ok(fs.create_and_write_new_file(path, data))),
+        Some((id, inner)) => mounts::with_mount(id, |fs| {
+            Ok(match perm::check_mount_default(
+                true,
+                abi::permdb::ACCESS_WRITE | abi::permdb::ACCESS_EXEC,
+            ) {
+                Ok(()) => fs
+                    .create_and_write_new_file(&inner, data)
+                    .map_err(project_fat_error),
+                Err(e) => Err(KernelCreateNewError::Rejected(e)),
+            })
+        }),
+        None => with_volume(|fs| {
+            Ok(match perm::check_ancestors(fs, path)
+                .and_then(|()| perm::check_parent_write(fs, path))
+            {
+                Ok(()) => {
+                    let created = fs.create_and_write_new_file(path, data);
+                    match created {
+                        Ok(n) => match perm::record_create(fs, path, false) {
+                            Ok(()) => Ok(n),
+                            Err(e) => {
+                                let _ = fs.remove(path);
+                                Err(KernelCreateNewError::Rejected(e))
+                            }
+                        },
+                        Err(e) => Err(project_fat_error(e)),
+                    }
+                }
+                Err(e) => Err(KernelCreateNewError::Rejected(e)),
+            })
+        }),
     }
     .map_err(KernelCreateNewError::VolumeUnavailable)?;
-    result.map_err(project_fat_error)
+    result
 }

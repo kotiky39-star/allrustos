@@ -37,6 +37,42 @@ pub const MAX_DB_BYTES: usize = 1 << 20;
 pub const DEFAULT_FILE_MODE: u16 = 0o644;
 /// Mode нового каталога по умолчанию.
 pub const DEFAULT_DIR_MODE: u16 = 0o755;
+/// Mode системного `/tmp`: sticky + запись всем (WP10.6.4).
+pub const TMP_DIR_MODE: u16 = 0o1777;
+
+/// Биты запрашиваемого доступа для [`permits`].
+pub const ACCESS_READ: u16 = 0o4;
+pub const ACCESS_WRITE: u16 = 0o2;
+pub const ACCESS_EXEC: u16 = 0o1;
+
+/// WP10.6.4: чистая проверка доступа POSIX по записи владельца.
+/// Класс выбирается строго: владелец, иначе группа (по gid), иначе
+/// прочие — владелец не получает права группы/прочих вдобавок. Root
+/// обходит чтение и запись; исполнение root разрешено только при
+/// хотя бы одном бите x (семантика Linux), хотя ядро до WP10.6.5
+/// бит исполнения при запуске не проверяет (chmod ещё нет).
+pub fn permits(record: PermRecord, uid: u32, gid: u32, want: u16) -> bool {
+    if uid == 0 {
+        return want & ACCESS_EXEC == 0 || record.mode & 0o111 != 0;
+    }
+    let class = if uid == record.uid {
+        record.mode >> 6
+    } else if gid == record.gid {
+        record.mode >> 3
+    } else {
+        record.mode
+    } & 0o7;
+    class & want == want
+}
+
+/// WP10.6.4: sticky-каталог — удалить запись каталога может только
+/// владелец файла, владелец каталога или root. `file` — эффективная
+/// запись удаляемого объекта (для файла без записи вызывающий даёт
+/// политику по умолчанию, владелец там root). Каталог без sticky
+/// ограничений не добавляет: решает запись+исполнение на каталоге.
+pub fn sticky_delete_allowed(dir: PermRecord, file: PermRecord, uid: u32) -> bool {
+    dir.mode & 0o1000 == 0 || uid == 0 || uid == file.uid || uid == dir.uid
+}
 
 const HEADER: &[u8] = b"QAH-PERM-DB 1\n";
 
@@ -498,6 +534,57 @@ mod tests {
         let n = encode_footer(&mut footer, &raw.clone(), 2).unwrap();
         raw.extend_from_slice(&footer[..n]);
         assert_eq!(validate(&raw).err(), Some(PermDbError::Count));
+    }
+
+    #[test]
+    fn access_classes_owner_group_other_root() {
+        let file = rec(1000, 1000, 0o644);
+        // Владелец: rw, без x.
+        assert!(permits(file, 1000, 1000, ACCESS_READ | ACCESS_WRITE));
+        assert!(!permits(file, 1000, 1000, ACCESS_EXEC));
+        // Группа и прочие: только чтение.
+        assert!(permits(file, 1001, 1000, ACCESS_READ));
+        assert!(!permits(file, 1001, 1000, ACCESS_WRITE));
+        assert!(permits(file, 1001, 1001, ACCESS_READ));
+        assert!(!permits(file, 1001, 1001, ACCESS_WRITE));
+        // 0600: чужому закрыто полностью, группе тоже.
+        let secret = rec(1000, 1000, 0o600);
+        assert!(permits(secret, 1000, 9999, ACCESS_READ | ACCESS_WRITE));
+        assert!(!permits(secret, 1001, 1000, ACCESS_READ));
+        assert!(!permits(secret, 1001, 1001, ACCESS_READ));
+        // 0664: группа пишет по gid, прочие — нет.
+        let group = rec(1000, 1000, 0o664);
+        assert!(permits(group, 1001, 1000, ACCESS_WRITE));
+        assert!(!permits(group, 1002, 1002, ACCESS_WRITE));
+        // Владелец не добирает права прочих: 0404 владельцу без записи.
+        let odd = rec(1000, 1000, 0o404);
+        assert!(!permits(odd, 1000, 1000, ACCESS_WRITE));
+        assert!(permits(odd, 1001, 1001, ACCESS_READ));
+        // Root: чтение/запись всегда, исполнение — только с битом x.
+        assert!(permits(secret, 0, 0, ACCESS_READ | ACCESS_WRITE));
+        assert!(!permits(secret, 0, 0, ACCESS_EXEC));
+        assert!(permits(rec(1000, 1000, 0o100), 0, 0, ACCESS_EXEC));
+        // Каталог 0755: прочие r+x без w; /tmp 1777: всем rwx.
+        assert!(permits(rec(0, 0, 0o755), 1000, 1000, ACCESS_READ | ACCESS_EXEC));
+        assert!(!permits(rec(0, 0, 0o755), 1000, 1000, ACCESS_WRITE));
+        assert!(permits(rec(0, 0, TMP_DIR_MODE), 1000, 1000, 0o7));
+    }
+
+    #[test]
+    fn sticky_delete_rules() {
+        let tmp = rec(0, 0, TMP_DIR_MODE);
+        let mine = rec(1000, 1000, 0o644);
+        let foreign = rec(1001, 1001, 0o644);
+        assert!(sticky_delete_allowed(tmp, mine, 1000));
+        assert!(!sticky_delete_allowed(tmp, mine, 1001));
+        assert!(sticky_delete_allowed(tmp, foreign, 0));
+        // Владелец каталога удаляет чужой файл даже при sticky.
+        let own_dir = rec(1000, 1000, 0o1755);
+        assert!(sticky_delete_allowed(own_dir, foreign, 1000));
+        assert!(!sticky_delete_allowed(own_dir, foreign, 1002));
+        // Без sticky ограничений нет (решает запись на каталоге).
+        let plain = rec(1000, 1000, 0o755);
+        assert!(sticky_delete_allowed(plain, foreign, 1002));
     }
 
     #[test]

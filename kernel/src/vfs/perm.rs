@@ -1,4 +1,6 @@
-//! WP10.6.3: персистентное хранение владельца (uid/gid) и mode поверх FAT.
+//! WP10.6.3: хранение владельца/mode поверх FAT; WP10.6.4: проверки
+//! доступа в VFS по этим записям (сценарий — карточка WP10.6 в
+//! ROADMAP, зафиксирован до кода).
 //!
 //! Решение объёма (Максим 2026-12-31: «Карточки должны быть все DONE
 //! без ограничений», вариант выбирает исполнитель): не своя ФС, а
@@ -9,8 +11,7 @@
 //! файлов, созданных вне ядра (образ сборки): для них записи нет, и
 //! владелец не выдумывается.
 //!
-//! Семантика среза (проверки доступа — WP10.6.4, chmod/chown/stat —
-//! WP10.6.5, здесь только хранение):
+//! Семантика хранения (chmod/chown/stat — WP10.6.5):
 //! * создание файла/каталога на корневом томе пишет запись владельца
 //!   создающего процесса (uid/gid; ранняя загрузка без задачи — root)
 //!   и mode по умолчанию 0644/0755; существующая запись того же пути
@@ -50,6 +51,9 @@ use crate::sync::Mutex;
 /// Файл базы на корневом томе. Имя с точкой — LFN, в `ls /` виден
 /// честно; скрывать его от root незачем, не-root закрыт гейтом VFS.
 pub const DB_PATH: &str = "/.qah-perm";
+
+/// Системный каталог временных файлов (WP10.6.4): root 01777.
+pub const TMP_PATH: &str = "/tmp";
 
 enum State {
     Ready(Vec<(String, PermRecord)>),
@@ -134,10 +138,16 @@ pub fn record_create<D: BlockDevice>(fs: &mut FatFs<D>, abs: &str, is_dir: bool)
     }
     ensure_loaded(fs)?;
     let (uid, gid) = crate::scheduler::current_creds().unwrap_or((0, 0));
-    let record = PermRecord {
-        uid,
-        gid,
-        mode: if is_dir { permdb::DEFAULT_DIR_MODE } else { permdb::DEFAULT_FILE_MODE },
+    // WP10.6.4: системный /tmp всегда root 01777, кто бы его ни создал
+    // (создать в корне может только root: родитель 0755).
+    let record = if is_dir && permdb::path_eq_fold(abs, TMP_PATH) {
+        PermRecord { uid: 0, gid: 0, mode: permdb::TMP_DIR_MODE }
+    } else {
+        PermRecord {
+            uid,
+            gid,
+            mode: if is_dir { permdb::DEFAULT_DIR_MODE } else { permdb::DEFAULT_FILE_MODE },
+        }
     };
     let mut guard = STATE.lock();
     let Some(State::Ready(entries)) = guard.as_mut() else {
@@ -227,4 +237,135 @@ pub fn status<D: BlockDevice>(fs: &mut FatFs<D>) -> Result<Result<usize, ()>, i6
 /// больше не истина, следующая операция перечитает базу с диска.
 pub fn invalidate() {
     *STATE.lock() = None;
+}
+
+// ─── WP10.6.4: проверки доступа ─────────────────────────────────────
+//
+// Сценарий зафиксирован в карточке WP10.6 ROADMAP до кода. Root и
+// ранняя загрузка без задачи (`current_creds() == None`, доверенный
+// контекст ядра) проверки обходят — системные пути (shell, GUI,
+// загрузчик) не платят за них и не ломаются. Не-root: класс
+// владельца/группы/прочих по записи базы; файла без записи касается
+// политика по умолчанию (root 0644/0755, `/tmp` — root 01777),
+// владелец при этом в хранении не выдумывается (`permstat` —
+// `no record`). Битая база — fail-closed `EIO`: записи не
+// применяются, доступ не выдаётся по выдуманной политике.
+
+/// Креды вызывающего; `None` (ранняя загрузка) — root.
+fn creds() -> (u32, u32) {
+    crate::scheduler::current_creds().unwrap_or((0, 0))
+}
+
+/// Политика файла без записи базы (образ сборки, доп. тома).
+pub fn default_record(abs: &str, is_dir: bool) -> PermRecord {
+    if is_dir && permdb::path_eq_fold(abs, TMP_PATH) {
+        PermRecord { uid: 0, gid: 0, mode: permdb::TMP_DIR_MODE }
+    } else {
+        PermRecord {
+            uid: 0,
+            gid: 0,
+            mode: if is_dir { permdb::DEFAULT_DIR_MODE } else { permdb::DEFAULT_FILE_MODE },
+        }
+    }
+}
+
+/// Эффективная запись пути корневого тома: запись базы или политика
+/// по умолчанию. Битая база — `EIO` (вызывающий не-root; root сюда
+/// не доходит, он отсекается раньше).
+fn effective<D: BlockDevice>(fs: &mut FatFs<D>, abs: &str, is_dir: bool) -> Result<PermRecord, i64> {
+    match lookup(fs, abs)? {
+        Lookup::Record(r) => Ok(r),
+        Lookup::NoRecord => Ok(default_record(abs, is_dir)),
+        Lookup::Corrupt => Err(errno::EIO),
+    }
+}
+
+/// Проверка `want` (биты `abi::permdb::ACCESS_*`) на объекте
+/// корневого тома. Отказ — `EACCES`, битая база — `EIO`.
+pub fn check<D: BlockDevice>(fs: &mut FatFs<D>, abs: &str, is_dir: bool, want: u16) -> Result<(), i64> {
+    let (uid, gid) = creds();
+    if uid == 0 {
+        return Ok(());
+    }
+    let record = effective(fs, abs, is_dir)?;
+    if permdb::permits(record, uid, gid, want) {
+        Ok(())
+    } else {
+        Err(errno::EACCES)
+    }
+}
+
+/// Проверка по политике без записи на дополнительном томе: записей
+/// у него нет, владелец не выдумывается, системный `/tmp` корня
+/// сюда не относится — обычный root 0644/0755.
+pub fn check_mount_default(is_dir: bool, want: u16) -> Result<(), i64> {
+    let (uid, gid) = creds();
+    let record = PermRecord {
+        uid: 0,
+        gid: 0,
+        mode: if is_dir { permdb::DEFAULT_DIR_MODE } else { permdb::DEFAULT_FILE_MODE },
+    };
+    if uid == 0 || permdb::permits(record, uid, gid, want) {
+        Ok(())
+    } else {
+        Err(errno::EACCES)
+    }
+}
+
+/// Родительский каталог абсолютного пути (`/a/b` → `/a`, `/a` → `/`).
+pub fn parent_of(abs: &str) -> &str {
+    match abs.rfind('/') {
+        Some(0) | None => "/",
+        Some(i) => &abs[..i],
+    }
+}
+
+/// Проход предков: исполнение на каждом существующем каталоге выше
+/// объекта (сам объект проверяет вызывающий по своей операции).
+/// Отсутствующий предок не маскирует ошибку: основная операция
+/// честно вернёт ENOENT/ENOTDIR от FAT.
+pub fn check_ancestors<D: BlockDevice>(fs: &mut FatFs<D>, abs: &str) -> Result<(), i64> {
+    let (uid, _) = creds();
+    if uid == 0 || abs == "/" {
+        return Ok(());
+    }
+    let mut end = abs.len();
+    while let Some(i) = abs[..end].rfind('/') {
+        let dir = if i == 0 { "/" } else { &abs[..i] };
+        if let Ok(entry) = fs.lookup(dir) {
+            if entry.is_dir() {
+                check(fs, dir, true, permdb::ACCESS_EXEC)?;
+            }
+        }
+        if i == 0 {
+            break;
+        }
+        end = i;
+    }
+    Ok(())
+}
+
+/// Создание/удаление записи каталога: запись+исполнение на
+/// родительском каталоге корневого тома.
+pub fn check_parent_write<D: BlockDevice>(fs: &mut FatFs<D>, abs: &str) -> Result<(), i64> {
+    check(fs, parent_of(abs), true, permdb::ACCESS_WRITE | permdb::ACCESS_EXEC)
+}
+
+/// Удаление объекта корневого тома: родительский каталог (запись+
+/// исполнение) и, при sticky на нём, владелец файла/каталога/root.
+/// `is_dir` — тип удаляемого объекта (для политики без записи).
+pub fn check_unlink<D: BlockDevice>(fs: &mut FatFs<D>, abs: &str, is_dir: bool) -> Result<(), i64> {
+    let (uid, _) = creds();
+    if uid == 0 {
+        return Ok(());
+    }
+    check_parent_write(fs, abs)?;
+    let dir = effective(fs, parent_of(abs), true)?;
+    if dir.mode & 0o1000 != 0 {
+        let file = effective(fs, abs, is_dir)?;
+        if !permdb::sticky_delete_allowed(dir, file, uid) {
+            return Err(errno::EACCES);
+        }
+    }
+    Ok(())
 }

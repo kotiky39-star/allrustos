@@ -1062,8 +1062,34 @@ fn open_on<D: BlockDevice>(
     crash_dump: bool,
 ) -> Result<(OpenFile, Option<Arc<mapped::FileObject>>), i64> {
     let mut entry = match fs.lookup(abs) {
-        Ok(e) => e,
+        Ok(e) => {
+            // WP10.6.4: доступ по accmode (O_TRUNC при записи покрыт
+            // битом записи; O_RDONLY|O_TRUNC усечения не делает).
+            // Каталог отсекается ниже EISDIR, как раньше.
+            if !e.is_dir() {
+                let want = match flags & O_ACCMODE {
+                    O_RDONLY => abi::permdb::ACCESS_READ,
+                    O_WRONLY => abi::permdb::ACCESS_WRITE,
+                    _ => abi::permdb::ACCESS_READ | abi::permdb::ACCESS_WRITE,
+                };
+                if mount.is_none() {
+                    perm::check(fs, abs, false, want)?;
+                } else {
+                    perm::check_mount_default(false, want)?;
+                }
+            }
+            e
+        }
         Err(FatError::NotFound) if flags & O_CREAT != 0 => {
+            // WP10.6.4: создание — запись+исполнение на родителе.
+            if mount.is_none() {
+                perm::check_parent_write(fs, abs)?;
+            } else {
+                perm::check_mount_default(
+                    true,
+                    abi::permdb::ACCESS_WRITE | abi::permdb::ACCESS_EXEC,
+                )?;
+            }
             let created = fs.create(abs, false).map_err(errno_of)?;
             // WP10.6.3: запись владельца создателя; не удалось записать
             // (битая база/нет места) — создание откатывается целиком,
@@ -1152,6 +1178,7 @@ pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
     let crash_dump = abs.eq_ignore_ascii_case("/crash.dmp");
     let result = with_volume(|fs| {
         mapped::reap_orphans(fs);
+        perm::check_ancestors(fs, &abs)?;
         open_on(fs, &abs, flags, None, crash_dump)
     });
     match result {
@@ -1328,7 +1355,10 @@ pub fn stat(cwd: &str, path: &str) -> Result<DirEntry, i64> {
             Ok(entry)
         });
     }
-    with_volume(|fs| fs.lookup(&abs).map_err(errno_of))
+    with_volume(|fs| {
+        perm::check_ancestors(fs, &abs)?;
+        fs.lookup(&abs).map_err(errno_of)
+    })
 }
 
 /// Содержимое каталога.
@@ -1363,14 +1393,17 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
             if !dir.is_dir() {
                 return Err(errno::ENOTDIR);
             }
+            perm::check_mount_default(true, abi::permdb::ACCESS_READ)?;
             fs.read_dir(&dir).map_err(errno_of)
         });
     }
     with_volume(|fs| {
+        perm::check_ancestors(fs, &abs)?;
         let dir = fs.lookup(&abs).map_err(errno_of)?;
         if !dir.is_dir() {
             return Err(errno::ENOTDIR);
         }
+        perm::check(fs, &abs, true, abi::permdb::ACCESS_READ)?;
         let mut entries = fs.read_dir(&dir).map_err(errno_of)?;
         if abs == "/" {
             entries.push(pseudo_entry("dev", true, 0));
@@ -1395,7 +1428,13 @@ pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
         return Err(errno::EBUSY);
     }
     if let Some((id, inner)) = mounts::route(&abs) {
-        return mounts::with_mount(id, |fs| fs.remove(&inner).map_err(errno_of));
+        return mounts::with_mount(id, |fs| {
+            perm::check_mount_default(
+                true,
+                abi::permdb::ACCESS_WRITE | abi::permdb::ACCESS_EXEC,
+            )?;
+            fs.remove(&inner).map_err(errno_of)
+        });
     }
     if perm::is_db_path(&abs) {
         // Root сбрасывает базу (в т.ч. битую): файл удаляется, кэш
@@ -1406,7 +1445,11 @@ pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
     }
     with_volume(|fs| {
         mapped::reap_orphans(fs);
+        perm::check_ancestors(fs, &abs)?;
         let entry = fs.lookup(&abs).map_err(errno_of)?;
+        // WP10.6.4: родительский каталог и sticky — до снятия записи:
+        // отказавший unlink ничего не меняет.
+        perm::check_unlink(fs, &abs, entry.is_dir())?;
         // WP10.6.3: запись снимается до удаления файла; битая база —
         // EIO и файл на месте (висячую запись не оставляем).
         perm::record_remove(fs, &abs)?;
@@ -1435,9 +1478,17 @@ pub fn mkdir(cwd: &str, path: &str) -> Result<(), i64> {
         return Err(errno::EEXIST);
     }
     if let Some((id, inner)) = mounts::route(&abs) {
-        return mounts::with_mount(id, |fs| fs.create(&inner, true).map(|_| ()).map_err(errno_of));
+        return mounts::with_mount(id, |fs| {
+            perm::check_mount_default(
+                true,
+                abi::permdb::ACCESS_WRITE | abi::permdb::ACCESS_EXEC,
+            )?;
+            fs.create(&inner, true).map(|_| ()).map_err(errno_of)
+        });
     }
     with_volume(|fs| {
+        perm::check_ancestors(fs, &abs)?;
+        perm::check_parent_write(fs, &abs)?;
         fs.create(&abs, true).map_err(errno_of)?;
         if let Err(e) = perm::record_create(fs, &abs, true) {
             let _ = fs.remove(&abs);
@@ -1479,6 +1530,10 @@ pub fn perm_stat(cwd: &str, path: Option<&str>) -> Result<String, i64> {
 /// Читает файл целиком (загрузчик ELF, `cat`).
 pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
     let abs = resolve(cwd, path);
+    // WP10.6.4: cat/загрузчик не обходят гейты базы и дампа.
+    if crash_dump_denied(&abs) || perm_db_denied(&abs) {
+        return Err(errno::EPERM);
+    }
     if let Some(p) = pseudo_of(&abs) {
         return match p {
             // /dev/null пуст; бесконечные источники (/dev/zero, /dev/full,
@@ -1502,11 +1557,14 @@ pub fn read_all(cwd: &str, path: &str) -> Result<Vec<u8>, i64> {
             if entry.is_dir() {
                 return Err(errno::EISDIR);
             }
+            perm::check_mount_default(false, abi::permdb::ACCESS_READ)?;
             fs.read_all(&entry).map_err(errno_of)
         });
     }
     with_volume(|fs| {
         mapped::reap_orphans(fs);
+        perm::check_ancestors(fs, &abs)?;
+        perm::check(fs, &abs, false, abi::permdb::ACCESS_READ)?;
         let entry = fs.lookup(&abs).map_err(errno_of)?;
         if entry.is_dir() {
             return Err(errno::EISDIR);

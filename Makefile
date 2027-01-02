@@ -503,7 +503,7 @@ $(IMG): build/.volume-inventory-mode build/.wp94-heap-mode build/.wp163-mode $(K
 	@command -v mkfs.fat >/dev/null || { echo "mkfs.fat not found: install dosfstools"; exit 1; }
 	@mkdir -p build
 	rm -rf build/root
-	mkdir -p build/root/EFI/BOOT build/root/bin build/root/lib/modules
+	mkdir -p build/root/EFI/BOOT build/root/bin build/root/lib/modules build/root/tmp
 	cp $(STUB_EFI) build/root/EFI/BOOT/BOOTX64.EFI
 	cp $(KERNEL_ELF) build/kernel.elf
 	python3 tools/kallsyms.py $(LLVM_BIN)/llvm-nm build/kernel.elf
