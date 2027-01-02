@@ -491,7 +491,7 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 /* ── bottom ribbon ─────────────────────────────────────── */
 .ribbon {
   position: absolute; bottom: 18px; left: 50%; transform: translateX(-50%);
-  height: 60px; padding: 0 9px;
+  width: 793.5px; height: 60px; padding: 0 9px;
   display: flex; align-items: center; gap: 5px;
   border-radius: 22px;
   background: rgba(249, 250, 246, .66);
@@ -499,10 +499,47 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   border: 1px solid rgba(255, 255, 255, .80);
   box-shadow: 0 20px 52px rgba(7, 38, 33, .24), 0 4px 12px rgba(7, 38, 33, .08), inset 0 1px 0 rgba(255, 255, 255, .92), inset 0 -1px 0 rgba(20, 60, 52, .05);
   z-index: 100;
-  transition: opacity .3s ease, transform .45s cubic-bezier(.22, 1.15, .3, 1);
+  transition:
+    opacity .24s ease,
+    transform .46s cubic-bezier(.2, .9, .2, 1),
+    width .5s cubic-bezier(.2, .9, .2, 1),
+    height .5s cubic-bezier(.2, .9, .2, 1),
+    bottom .5s cubic-bezier(.2, .9, .2, 1),
+    border-radius .5s cubic-bezier(.2, .9, .2, 1),
+    background .34s ease,
+    border-color .34s ease,
+    box-shadow .34s ease;
   white-space: nowrap;
+  will-change: transform, width, height, bottom;
 }
-.state-stage .ribbon { opacity: 0; transform: translateX(-50%) translateY(24px) scale(.95); pointer-events: none; }
+/* Тёмная плёнка внутри капсулы: гасит содержимое ленты, пока оболочка
+   перетекает в транспорт-капсулу сцены. */
+.ribbon::after {
+  content: ""; position: absolute; inset: 0; border-radius: inherit;
+  background: #0a1516;
+  opacity: 0; pointer-events: none;
+  transition: opacity .2s ease .14s;
+}
+.state-stage .ribbon {
+  width: 940px; height: 74px; bottom: 26px; border-radius: 25px;
+  background: rgba(11, 22, 23, 0);
+  backdrop-filter: blur(38px) saturate(1.5);
+  border-color: rgba(255, 255, 255, .16);
+  box-shadow: 0 26px 64px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .14);
+  transform: translateX(-50%) translateY(0) scale(1);
+  opacity: 0; pointer-events: none;
+  transition:
+    opacity .24s ease .24s,
+    transform .46s cubic-bezier(.2, .9, .2, 1),
+    width .5s cubic-bezier(.2, .9, .2, 1),
+    height .5s cubic-bezier(.2, .9, .2, 1),
+    bottom .5s cubic-bezier(.2, .9, .2, 1),
+    border-radius .5s cubic-bezier(.2, .9, .2, 1),
+    background .34s ease,
+    border-color .34s ease,
+    box-shadow .34s ease;
+}
+.state-stage .ribbon::after { opacity: 1; transition: opacity .1s ease; }
 .state-spaces .ribbon { background: rgba(249, 250, 246, .74); }
 .rb-launch {
   width: 42px; height: 42px; border-radius: 14px; flex: none;
@@ -803,11 +840,11 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 
 /* ── stage (ambient media) ─────────────────────────────── */
 .stageview {
-  position: absolute; inset: 0; z-index: 200;
+  position: absolute; inset: 0; z-index: 90;
   background: url('../qah-assets/stage.jpg') center / cover no-repeat;
   color: #f2f9f6; overflow: hidden;
-  opacity: 0; pointer-events: none; transform: scale(1.025);
-  transition: opacity .6s ease, transform .9s cubic-bezier(.2, .8, .2, 1);
+  opacity: 0; pointer-events: none; transform: scale(1.035);
+  transition: opacity .46s ease, transform .82s cubic-bezier(.2, .8, .2, 1);
 }
 .state-stage .stageview { opacity: 1; pointer-events: auto; transform: none; }
 .stageview::before {
@@ -821,7 +858,8 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='.35'/%3E%3C/svg%3E");
   opacity: .10; pointer-events: none; mix-blend-mode: soft-light;
 }
-.st-top { position: absolute; top: 26px; left: 32px; right: 32px; display: flex; align-items: center; justify-content: space-between; z-index: 4; }
+.st-top { position: absolute; top: 26px; left: 32px; right: 32px; display: flex; align-items: center; justify-content: space-between; z-index: 4; opacity: 0; transform: translateY(-10px); transition: opacity .36s ease .04s, transform .46s cubic-bezier(.2, .8, .2, 1) .04s; }
+.state-stage .st-top { opacity: 1; transform: none; }
 .st-brand { display: flex; align-items: center; gap: 10px; font-size: 11.5px; font-weight: 620; letter-spacing: .12em; text-transform: uppercase; color: rgba(240, 251, 247, .74); }
 .st-brand .q { width: 32px; height: 32px; border-radius: 11px; display: grid; place-items: center; background: rgba(255, 255, 255, .10); border: 1px solid rgba(255, 255, 255, .16); backdrop-filter: blur(20px); color: #8cf1e2; }
 .st-brand .q .px { width: 18px; height: 18px; }
@@ -829,10 +867,12 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .st-exit:hover { background: rgba(255, 255, 255, .17); transform: translateY(-1px); }
 .st-exit .ui { width: 14px; height: 14px; }
 .st-exit .kbd { background: rgba(255, 255, 255, .13); border-color: rgba(255, 255, 255, .14); color: rgba(240, 251, 247, .7); box-shadow: none; }
-.st-clock { position: absolute; top: 62px; left: 0; right: 0; text-align: center; z-index: 3; }
+.st-clock { position: absolute; top: 62px; left: 0; right: 0; text-align: center; z-index: 3; opacity: 0; transform: translateY(-12px) scale(.98); transform-origin: 50% 0; transition: opacity .38s ease .02s, transform .5s cubic-bezier(.2, .8, .2, 1) .02s; }
+.state-stage .st-clock { opacity: 1; transform: none; }
 .st-clock span { display: block; font-size: 13.5px; font-weight: 520; letter-spacing: .06em; color: rgba(239, 250, 246, .66); text-transform: uppercase; margin-bottom: 2px; }
 .st-clock b { display: block; font-size: 154px; line-height: .96; font-weight: 640; letter-spacing: -.055em; color: rgba(247, 252, 250, .96); text-shadow: 0 24px 70px rgba(0, 0, 0, .34); font-variant-numeric: tabular-nums; }
-.st-queue { position: absolute; left: 64px; top: 304px; width: 356px; z-index: 4; }
+.st-queue { position: absolute; left: 64px; top: 304px; width: 356px; z-index: 4; opacity: 0; transform: translateX(-18px); transition: opacity .36s ease .09s, transform .46s cubic-bezier(.2, .8, .2, 1) .09s; }
+.state-stage .st-queue { opacity: 1; transform: none; }
 .st-label { display: flex; align-items: center; gap: 8px; font-size: 10.5px; font-weight: 650; letter-spacing: .14em; text-transform: uppercase; color: rgba(235, 249, 245, .58); margin: 0 4px 10px; }
 .st-label i { width: 5px; height: 5px; border-radius: 50%; background: #7aeddd; box-shadow: 0 0 8px rgba(122, 237, 221, .7); }
 .st-track { width: 100%; display: flex; align-items: center; gap: 10px; height: 62px; padding: 0 10px 0 9px; border-radius: 17px; border: 1px solid transparent; text-align: left; transition: background .2s, border-color .2s, transform .2s; }
@@ -854,7 +894,8 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 .st-eq i:nth-child(2) { height: 100%; }
 .st-eq i:nth-child(3) { height: 72%; }
 .st-eq i:nth-child(4) { height: 42%; }
-.st-now { position: absolute; left: 50%; bottom: 128px; transform: translateX(-50%); text-align: center; z-index: 4; }
+.st-now { position: absolute; left: 50%; bottom: 128px; transform: translateX(-50%) translateY(12px); text-align: center; z-index: 4; opacity: 0; transition: opacity .36s ease .13s, transform .46s cubic-bezier(.2, .8, .2, 1) .13s; }
+.state-stage .st-now { opacity: 1; transform: translateX(-50%); }
 .st-now b { display: block; font-size: 30px; font-weight: 640; letter-spacing: -.025em; color: rgba(247, 253, 250, .96); text-shadow: 0 10px 30px rgba(0, 0, 0, .3); }
 .st-now span { display: block; font-size: 12.5px; font-weight: 500; color: rgba(235, 249, 245, .58); margin-top: 4px; }
 .st-transport {
@@ -867,7 +908,10 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
   border: 1px solid rgba(255, 255, 255, .16);
   box-shadow: 0 26px 64px rgba(0, 0, 0, .42), inset 0 1px 0 rgba(255, 255, 255, .14);
   z-index: 5;
+  opacity: 0;
+  transition: opacity .14s ease;
 }
+.state-stage .st-transport { opacity: 1; transition: opacity .22s ease .14s; }
 .st-tp__now { display: flex; align-items: center; gap: 10px; width: 204px; flex: none; }
 .st-tp__cover { width: 44px; height: 44px; border-radius: 12px; background: url('../qah-assets/cover.jpg') center / cover; flex: none; box-shadow: 0 4px 12px rgba(0, 0, 0, .3); }
 .st-tp__now b { display: block; font-size: 12.5px; font-weight: 630; color: rgba(246, 252, 250, .95); }

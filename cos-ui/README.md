@@ -110,6 +110,7 @@ cos-ui/
   tools/gen_qah_gallery.py  генератор qah-gallery.html
   tools/gen_qah_wall.py генератор обоев и обложки
   tools/shot-qah.mjs    съёмка семи сцен «Потока» 1920×1080 и отчёт о переполнениях
+  tools/check-qah-transition.mjs  проверка морфа «лента → сцена → лента» и клавиатуры
   macos.html            предыдущая итерация «macOS × QAH»: 7 экранов 1920×1080, галерея и спецификация
   MACOS.md              обоснование «macOS × QAH», метрики, активы и границы отличий от macOS
   css/macos.css         стили концепции: меню-бар, Finder, Dock, Spotlight, Пункт управления, Launchpad, уведомления, блокировка, кнопки окна
@@ -127,6 +128,7 @@ node tools/shot-macos.mjs         # снять 7 экранов «macOS × QAH»
 python3 tools/gen_qah.py          # пересобрать qah.html
 python3 tools/gen_qah_gallery.py  # пересобрать qah-gallery.html
 node tools/shot-qah.mjs           # снять 7 сцен «Потока» и проверить переполнения
+node tools/check-qah-transition.mjs  # проверить морф ленты в сцену и обратно
 ```
 
 ---
