@@ -52,6 +52,9 @@ pub fn refresh() {
     let entries = match vfs::list("/", "/") { Ok(v) => v, Err(_) => return };
     let mut v: Vec<Entry> = Vec::new();
     for e in entries {
+        // WP10.6.3: dotfiles на рабочем столе не показываются (база
+        // владельцев /.qah-perm — служебный файл; в ls он виден честно).
+        if e.name.starts_with('.') { continue; }
         if v.len() >= MAX_ICONS { break; }
         let low = e.name.to_ascii_lowercase();
         let kind = if e.is_dir() { 1 } else if low.ends_with(".elf") { 2 } else if low.ends_with(".txt") { 3 } else { 0 };

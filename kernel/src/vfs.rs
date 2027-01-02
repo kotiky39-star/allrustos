@@ -14,6 +14,7 @@
 
 pub mod mapped;
 mod mounts;
+mod perm;
 pub(crate) mod create_new;
 #[cfg(feature = "wp163-gpt-metadata")]
 mod gpt_metadata;
@@ -1062,7 +1063,19 @@ fn open_on<D: BlockDevice>(
 ) -> Result<(OpenFile, Option<Arc<mapped::FileObject>>), i64> {
     let mut entry = match fs.lookup(abs) {
         Ok(e) => e,
-        Err(FatError::NotFound) if flags & O_CREAT != 0 => fs.create(abs, false).map_err(errno_of)?,
+        Err(FatError::NotFound) if flags & O_CREAT != 0 => {
+            let created = fs.create(abs, false).map_err(errno_of)?;
+            // WP10.6.3: запись владельца создателя; не удалось записать
+            // (битая база/нет места) — создание откатывается целиком,
+            // чтобы файл не жил под чужой старой записью того же пути.
+            if mount.is_none() {
+                if let Err(e) = perm::record_create(fs, abs, false) {
+                    let _ = fs.remove(abs);
+                    return Err(e);
+                }
+            }
+            created
+        }
         Err(e) => return Err(errno_of(e)),
     };
     if entry.is_dir() {
@@ -1094,11 +1107,23 @@ fn crash_dump_denied(abs: &str) -> bool {
         && crate::scheduler::current_uid().is_some_and(|uid| uid != 0)
 }
 
+/// WP10.6.3: файл базы владельцев не-root недоступен вовсе (иначе
+/// запись владельца подделывалась бы прямой правкой базы). Root
+/// касаться может (чтение/ремонт/сброс битой базы), но касание на
+/// запись сбрасывает кэш базы — см. `perm::invalidate`.
+fn perm_db_denied(abs: &str) -> bool {
+    perm::is_db_path(abs)
+        && crate::scheduler::current_uid().is_some_and(|uid| uid != 0)
+}
+
 /// Открывает файл по пути относительно `cwd`.
 pub fn open(cwd: &str, path: &str, flags: u64) -> Result<OpenFile, i64> {
     let abs = resolve(cwd, path);
-    if crash_dump_denied(&abs) {
+    if crash_dump_denied(&abs) || perm_db_denied(&abs) {
         return Err(errno::EPERM);
+    }
+    if perm::is_db_path(&abs) && flags & O_ACCMODE != O_RDONLY {
+        perm::invalidate();
     }
     if let Some(p) = pseudo_of(&abs) {
         // Права /proc: только чтение, без O_CREAT/O_TRUNC и записи.
@@ -1358,7 +1383,7 @@ pub fn list(cwd: &str, path: &str) -> Result<Vec<DirEntry>, i64> {
 /// Удаляет файл или пустой каталог.
 pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
     let abs = resolve(cwd, path);
-    if crash_dump_denied(&abs) {
+    if crash_dump_denied(&abs) || perm_db_denied(&abs) {
         return Err(errno::EPERM);
     }
     #[cfg(feature = "volume-inventory")]
@@ -1372,9 +1397,19 @@ pub fn unlink(cwd: &str, path: &str) -> Result<(), i64> {
     if let Some((id, inner)) = mounts::route(&abs) {
         return mounts::with_mount(id, |fs| fs.remove(&inner).map_err(errno_of));
     }
+    if perm::is_db_path(&abs) {
+        // Root сбрасывает базу (в т.ч. битую): файл удаляется, кэш
+        // сброшен, все записи честно пропадают.
+        let result = with_volume(|fs| fs.remove(&abs).map_err(errno_of));
+        perm::invalidate();
+        return result;
+    }
     with_volume(|fs| {
         mapped::reap_orphans(fs);
         let entry = fs.lookup(&abs).map_err(errno_of)?;
+        // WP10.6.3: запись снимается до удаления файла; битая база —
+        // EIO и файл на месте (висячую запись не оставляем).
+        perm::record_remove(fs, &abs)?;
         // 15.5 строка 3: живой открытый объект переживает unlink — имя и
         // слот освобождаются сразу, цепочка удерживается до последнего
         // дескриптора/отображения. Без живого объекта — обычное удаление.
@@ -1402,7 +1437,43 @@ pub fn mkdir(cwd: &str, path: &str) -> Result<(), i64> {
     if let Some((id, inner)) = mounts::route(&abs) {
         return mounts::with_mount(id, |fs| fs.create(&inner, true).map(|_| ()).map_err(errno_of));
     }
-    with_volume(|fs| fs.create(&abs, true).map(|_| ()).map_err(errno_of))
+    with_volume(|fs| {
+        fs.create(&abs, true).map_err(errno_of)?;
+        if let Err(e) = perm::record_create(fs, &abs, true) {
+            let _ = fs.remove(&abs);
+            return Err(e);
+        }
+        Ok(())
+    })
+}
+
+/// WP10.6.3: строка владельца пути для shell `permstat` (хранение;
+/// stat/chmod — WP10.6.5). `None` — состояние самой базы.
+pub fn perm_stat(cwd: &str, path: Option<&str>) -> Result<String, i64> {
+    let Some(path) = path else {
+        return with_volume(|fs| {
+            Ok(match perm::status(fs)? {
+                Ok(n) => format!("perm: db {} records={}", perm::DB_PATH, n),
+                Err(()) => format!("perm: db {} corrupt (no record honored)", perm::DB_PATH),
+            })
+        });
+    };
+    let abs = resolve(cwd, path);
+    if pseudo_namespace(&abs) || mounts::route(&abs).is_some() {
+        return Ok(format!("perm: {} no record (not root volume)", abs));
+    }
+    with_volume(|fs| {
+        fs.lookup(&abs).map_err(errno_of)?;
+        Ok(match perm::lookup(fs, &abs)? {
+            perm::Lookup::Record(r) => {
+                format!("perm: {} uid={} gid={} mode={:04o}", abs, r.uid, r.gid, r.mode)
+            }
+            perm::Lookup::NoRecord => format!("perm: {} no record", abs),
+            perm::Lookup::Corrupt => {
+                format!("perm: {} db corrupt (no record honored)", abs)
+            }
+        })
+    })
 }
 
 /// Читает файл целиком (загрузчик ELF, `cat`).

@@ -3913,6 +3913,96 @@ def main():
         liveram_phase()
     if should_run("usb"):
         usb_phase()
+
+    def perm_storage_phase():
+        """WP10.6.3: владелец/mode переживают перезагрузку гостя.
+
+        Отдельная копия образа: фаза намеренно портит базу владельцев,
+        общий образ остальных фаз трогать нельзя. Загрузка 1 создаёт
+        файлы от uid 1000/root; загрузка 2 того же образа читает те же
+        записи, проверяет отсутствие наследования после
+        удаления+пересоздания чужим uid и fail-safe битой базы.
+        """
+        workdir = tempfile.mkdtemp(prefix="cos-perm-storage-")
+        image = os.path.join(workdir, "perm.img")
+        shutil.copyfile(args.image, image)
+        boots = [
+            ("boot1", [
+                ("perm-storage boot1: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("perm-storage: owntest setup", "owntest setup\n", "OWNTEST SETUP OK", 30),
+                ("perm-storage: perm db denied to non-root", None,
+                 "OWNTEST: perm db denied to non-root", 5),
+                ("perm-storage: owner recorded uid 1000", "permstat /own-a.txt\n",
+                 "perm: /own-a.txt uid=1000 gid=1000 mode=0644", 15),
+                ("perm-storage: owner recorded root", "permstat /own-b.txt\n",
+                 "perm: /own-b.txt uid=0 gid=0 mode=0644", 15),
+                ("perm-storage: dir owner and mode", "permstat /own-dir\n",
+                 "perm: /own-dir uid=1000 gid=1000 mode=0755", 15),
+                ("perm-storage: image file has no record", "permstat /hello.txt\n",
+                 "perm: /hello.txt no record", 15),
+                ("perm-storage boot1: sync", "sync\n", "sync: done (device flush)", 15),
+                ("perm-storage boot1: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
+            ("boot2", [
+                ("perm-storage boot2: boot to shell prompt", None, ROOT_PROMPT_EXPECT, 90),
+                ("perm-storage: owner survives reboot", "permstat /own-a.txt\n",
+                 "perm: /own-a.txt uid=1000 gid=1000 mode=0644", 15),
+                ("perm-storage: owntest recreate", "owntest recreate\n",
+                 "OWNTEST RECREATE OK", 30),
+                ("perm-storage: recreated file not inherit owner",
+                 "permstat /own-a.txt\n",
+                 "perm: /own-a.txt uid=1001 gid=1001 mode=0644", 15),
+                ("perm-storage: corrupt db by root write",
+                 "write /.qah-perm garbage\n", "write: 8 bytes -> /.qah-perm", 15),
+                ("perm-storage: corrupt db honors no record",
+                 "permstat /own-a.txt\n",
+                 "perm: /own-a.txt db corrupt (no record honored)", 15),
+                ("perm-storage: create refused with corrupt db",
+                 "write /own-c.txt x\n", "write: /own-c.txt: I/O error", 15),
+                ("perm-storage: unlink refused with corrupt db",
+                 "rm /own-a.txt\n", "rm: /own-a.txt: I/O error", 15),
+                ("perm-storage: file kept after refused unlink",
+                 "permstat /own-a.txt\n",
+                 "perm: /own-a.txt db corrupt (no record honored)", 15),
+                ("perm-storage: root resets db records gone",
+                 "rm /.qah-perm\npermstat /own-a.txt\n",
+                 "perm: /own-a.txt no record", 15),
+                ("perm-storage: create works after reset",
+                 "write /own-c.txt x\n", "write: 2 bytes -> /own-c.txt", 15),
+                ("perm-storage: new record after reset", "permstat /own-c.txt\n",
+                 "perm: /own-c.txt uid=0 gid=0 mode=0644", 15),
+                ("perm-storage: db status", "permstat\n",
+                 r"re:perm: db /\.qah-perm records=[1-9][0-9]*", 15),
+                ("perm-storage boot2: shutdown", "shutdown\n", "Powering off...", 15),
+            ]),
+        ]
+        for label, steps in boots:
+            m = Machine(args, tempfile.mkdtemp(prefix=f"cos-perm-{label}-"), image=image)
+            try:
+                for name, keys, expect, timeout in steps:
+                    if keys is not None:
+                        m.mark()
+                        m.type(keys)
+                    ok = m.wait_for(expect, timeout)
+                    record(name, ok, "perm-storage", expect)
+                    if not ok and keys is None:
+                        break
+            finally:
+                m.stop()
+                log_keep = args.keep_log.replace(".log", f"-perm-{label}.log")
+                try:
+                    with open(m.log_path, "rb") as src, open(log_keep, "wb") as dst:
+                        dst.write(src.read())
+                    print(f"serial log: {log_keep}")
+                except OSError:
+                    pass
+            if fatal.search(m.text()):
+                record(f"perm-storage {label}: unexpected kernel panic or exception",
+                       False, "perm-storage")
+            record_init_ready(m, f"perm-{label}", "perm-storage")
+
+    if should_run("perm-storage"):
+        perm_storage_phase()
     if should_run("acpi"):
         acpi_phase()
 

@@ -153,5 +153,19 @@ class NetdWaits(unittest.TestCase):
         self.assertFalse(poll_netd_blocked(FakeMachine(), timeout=0.2))
 
 
+class StatusdFeatureAppend(unittest.TestCase):
+    def test_makefile_appends_statusd_with_override(self):
+        # KERNEL_FEATURES=... в командной строке make перекрывает обычное
+        # присваивание в Makefile: без override добавка wp116-statusd-restart
+        # терялась и профиль wp94-heap-witness шёл без statusd-user
+        # (FAIL wp116 statusd restart + row8 gui, KVM-архив 2027-01-01).
+        makefile = (Path(__file__).parent.parent / "Makefile").read_text()
+        self.assertIn(
+            "override KERNEL_FEATURES := "
+            "$(strip $(KERNEL_FEATURES) wp116-statusd-restart)",
+            makefile,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

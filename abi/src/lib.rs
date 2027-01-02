@@ -25,6 +25,8 @@ pub mod trust;
 // WP16.5.8a: ChaCha20-CSPRNG с fast key erasure поверх seed ядра
 // (RDSEED/RDRAND); энтропию сам не добывает, без seed отказывает.
 pub mod csprng;
+// WP10.6.3: формат sidecar-базы владельца/mode поверх FAT (строгий разбор, CRC).
+pub mod permdb;
 pub mod boot;
 // WP16.3: opt-in observation of the GPT volume EFI read kernel.elf from.
 pub mod boot_source;

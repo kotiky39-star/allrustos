@@ -67,6 +67,7 @@ const COMMANDS: &[(&str, &str)] = &[
     ("ps", "list tasks and processes"),
     ("id", "show uid/gid of the shell (WP10.6.1)"),
     ("whoami", "show the current user name (WP10.6.1)"),
+    ("permstat", "permstat [path]: stored file owner/mode from the perm db (WP10.6.3)"),
     ("jobs", "list shell background jobs; jobs -c clears completed"),
     ("fg", "fg [%n]: continue a job in the foreground and wait for it"),
     ("bg", "bg [%n]: continue a stopped job in the background"),
@@ -714,6 +715,10 @@ impl Shell {
             "accent" => self.cmd_accent(args),
             "ps" => self.cmd_ps(),
             "id" => self.cmd_id(),
+            "permstat" => match vfs::perm_stat(&self.cwd, args.first().copied()) {
+                Ok(line) => outln!(self, "{}", line),
+                Err(e) => errln!("permstat: {}", abi::sys::errno::describe(e)),
+            },
             "whoami" => {
                 let uid = scheduler::with_current(|t| t.uid);
                 if uid == 0 { outln!(self, "root"); } else { outln!(self, "{}", uid); }

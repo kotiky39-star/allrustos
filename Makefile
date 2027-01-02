@@ -49,8 +49,11 @@ WP163_MODE := $(strip $(WP163_FEATURES))
 # а не opt-in профилем: убитый statusd-user пожинается init и перезапускается
 # с новым PID в обычном make test. Ядерный statusd остаётся владельцем экрана
 # (ring-3 — зеркальный форматтер), поэтому его смерть экран не ломает.
+# override обязателен: KERNEL_FEATURES=... в командной строке make иначе
+# перекрывает присваивание целиком, и добавка теряется (профиль
+# wp94-heap-witness собирался без statusd-user, KVM-архив 2027-01-01).
 ifeq ($(filter wp116-statusd-restart,$(subst $(WP163_COMMA), ,$(KERNEL_FEATURES))),)
-KERNEL_FEATURES := $(strip $(KERNEL_FEATURES) wp116-statusd-restart)
+override KERNEL_FEATURES := $(strip $(KERNEL_FEATURES) wp116-statusd-restart)
 endif
 MEM ?= 256M
 SMP ?= 2
@@ -60,7 +63,7 @@ KERNEL_TARGET := kernel/x86_64-cos-kernel.json
 KERNEL_ELF := target/x86_64-cos-kernel/release/kernel
 STUB_EFI := target/x86_64-unknown-uefi/release/uefi-stub.efi
 USER_DIR := target/x86_64-unknown-none/release
-USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview assistant ls grep getenv stdlibtest uidtest randtest permtest texttest irqtest copytest qasm workspace-update qasld qar qcc mkimage native-build
+USER_PROGRAMS := init hello greet spin fault filetest guidemo eventdemo paint notes sysinfo files settings netdemo sigtest mmaptest dynload orphan heaptest alloctest pipetest poll6test threadtest cowtest vmtest memlimit tcpdemo release-preflight release-verify slot-preview stage-ab boot-health cert-inspect assistant-preview assistant ls grep getenv stdlibtest uidtest randtest permtest owntest texttest irqtest copytest qasm workspace-update qasld qar qcc mkimage native-build
 WP87_EDGE_WIDE := $(findstring wp87-edge-wide,$(KERNEL_FEATURES))
 WP87_EDGE_LATE := $(findstring wp87-edge-late,$(KERNEL_FEATURES))
 ifneq ($(or $(findstring wp87-witness,$(KERNEL_FEATURES)),$(findstring wp87-rollback,$(KERNEL_FEATURES)),$(WP87_EDGE_WIDE),$(WP87_EDGE_LATE)),)

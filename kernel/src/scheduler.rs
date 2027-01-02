@@ -1343,6 +1343,14 @@ pub fn current_uid() -> Option<u32> {
     sched.tasks.get(&current_pid()).map(|t| t.uid)
 }
 
+/// uid/gid текущей задачи одним снимком (WP10.6.3: владелец нового
+/// файла); `None` — ранняя загрузка без планировщика.
+pub fn current_creds() -> Option<(u32, u32)> {
+    let guard = SCHED.lock();
+    let sched = guard.as_ref()?;
+    sched.tasks.get(&current_pid()).map(|t| (t.uid, t.gid))
+}
+
 /// Задача в снимке секции диагностики дампа (15.5 строка 11).
 #[derive(Clone, Copy, Default)]
 pub struct CrashTask {
