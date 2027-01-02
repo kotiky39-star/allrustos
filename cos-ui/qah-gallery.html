@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Поток — концепция QAH/COS</title>
+<style>
+@font-face {
+  font-family: 'Inter';
+  src: url('qah-assets/InterVariable.woff2') format('woff2');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body {
+  margin: 0; background: #f2efe8; color: #15221f;
+  font-family: 'Inter', system-ui, sans-serif;
+  font-optical-sizing: auto; font-feature-settings: "cv05", "ss01";
+  -webkit-font-smoothing: antialiased; overflow-x: hidden;
+}
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(1100px 700px at 82% -6%, rgba(42, 199, 179, .20), transparent 62%),
+    radial-gradient(900px 620px at 2% 22%, rgba(224, 122, 85, .15), transparent 65%),
+    radial-gradient(900px 700px at 88% 74%, rgba(12, 133, 120, .12), transparent 64%),
+    linear-gradient(180deg, #f6f3ec 0%, #f0ede5 46%, #eef2ec 100%);
+}
+.px { width: 24px; height: 24px; fill: currentColor; flex: none; shape-rendering: crispEdges; }
+.ui { width: 18px; height: 18px; fill: none; stroke: currentColor; flex: none; }
+a { color: inherit; text-decoration: none; }
+.wrap { width: min(1180px, calc(100% - 48px)); margin: 0 auto; }
+
+.top {
+  position: sticky; top: 18px; z-index: 40;
+  width: min(1180px, calc(100% - 48px)); margin: 18px auto 0;
+  display: flex; align-items: center; gap: 16px;
+  padding: 7px 8px 7px 10px; border-radius: 999px;
+  background: rgba(250, 251, 247, .76);
+  -webkit-backdrop-filter: blur(28px) saturate(1.5); backdrop-filter: blur(28px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, .86);
+  box-shadow: 0 18px 48px rgba(11, 48, 42, .13), inset 0 1px 0 rgba(255, 255, 255, .95);
+}
+.brand { display: flex; align-items: center; gap: 10px; font-size: 13px; font-weight: 690; letter-spacing: -.01em; white-space: nowrap; }
+.brand__mark {
+  width: 32px; height: 32px; border-radius: 11px; display: grid; place-items: center;
+  background: linear-gradient(155deg, #16443f, #0b2825); color: #7deddd;
+  box-shadow: 0 5px 12px rgba(8, 40, 35, .24), inset 0 1px 0 rgba(255, 255, 255, .16);
+}
+.brand__mark .px { width: 17px; height: 17px; }
+.brand small { font-weight: 530; color: #7e8f8a; margin-left: 2px; }
+.top__links { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.top__links a { padding: 8px 13px; border-radius: 999px; font-size: 12px; font-weight: 560; color: #4c605b; transition: background .2s, color .2s; }
+.top__links a:hover { background: rgba(12, 133, 120, .09); color: #0a766b; }
+.top__cta {
+  height: 36px; padding: 0 15px 0 17px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 7px; flex: none;
+  background: linear-gradient(180deg, #109285, #0a756a); color: #fff;
+  font-size: 12px; font-weight: 640;
+  box-shadow: 0 6px 16px rgba(10, 117, 106, .28), inset 0 1px 0 rgba(255, 255, 255, .24);
+  transition: transform .2s, box-shadow .2s;
+}
+.top__cta:hover { transform: translateY(-1px); box-shadow: 0 9px 20px rgba(10, 117, 106, .34), inset 0 1px 0 rgba(255, 255, 255, .26); }
+.top__cta .ui { width: 13px; height: 13px; stroke-width: 2.1; }
+
+.hero { padding: 78px 0 44px; display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(300px, .8fr); align-items: end; gap: 48px; }
+.kicker {
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 10.5px; font-weight: 680; letter-spacing: .14em; text-transform: uppercase;
+  color: #0a786d; background: rgba(12, 133, 120, .09);
+  border: 1px solid rgba(12, 133, 120, .15);
+  padding: 7px 12px; border-radius: 999px;
+}
+.kicker i { width: 5px; height: 5px; border-radius: 50%; background: #2ac7b3; box-shadow: 0 0 8px rgba(42, 199, 179, .7); }
+h1 {
+  margin: 22px 0 0; font-size: clamp(78px, 10.8vw, 142px); line-height: .86;
+  font-weight: 730; letter-spacing: -.065em; color: #102a26;
+}
+h1 span { color: #0c8578; }
+.hero__lead { margin: 26px 0 0; font-size: 19px; line-height: 1.5; font-weight: 450; letter-spacing: -.014em; color: #40544f; max-width: 660px; }
+.hero__lead b { font-weight: 640; color: #1b312d; }
+.hero__actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 28px; }
+.btn {
+  height: 46px; padding: 0 19px; border-radius: 15px;
+  display: inline-flex; align-items: center; gap: 8px;
+  font-size: 13px; font-weight: 640; letter-spacing: -.005em;
+  transition: transform .2s, box-shadow .2s, background .2s;
+}
+.btn:hover { transform: translateY(-1px); }
+.btn--primary {
+  background: linear-gradient(180deg, #109285, #0a756a); color: #fff;
+  box-shadow: 0 10px 24px rgba(10, 117, 106, .30), inset 0 1px 0 rgba(255, 255, 255, .24);
+}
+.btn--ghost {
+  background: rgba(255, 255, 255, .55); color: #314843;
+  border: 1px solid rgba(255, 255, 255, .86);
+  box-shadow: 0 8px 22px rgba(12, 46, 40, .07), inset 0 1px 0 rgba(255, 255, 255, .85);
+}
+.btn .ui { width: 15px; height: 15px; stroke-width: 2; }
+
+.pass {
+  padding: 20px 20px 18px; border-radius: 28px;
+  background: rgba(250, 251, 247, .60);
+  -webkit-backdrop-filter: blur(30px) saturate(1.5); backdrop-filter: blur(30px) saturate(1.5);
+  border: 1px solid rgba(255, 255, 255, .84);
+  box-shadow: 0 28px 70px rgba(10, 44, 38, .13), inset 0 1px 0 rgba(255, 255, 255, .92);
+}
+.pass__cap { display: flex; align-items: center; justify-content: space-between; padding: 0 3px 13px; border-bottom: 1px solid rgba(20, 52, 47, .08); font-size: 10px; font-weight: 680; letter-spacing: .12em; text-transform: uppercase; color: #82928e; }
+.pass__cap b { color: #0a786d; letter-spacing: .08em; }
+.pass__grid { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; margin-top: 12px; background: rgba(20, 52, 47, .07); border-radius: 16px; overflow: hidden; }
+.pass__cell { background: rgba(250, 251, 247, .74); padding: 13px 13px 12px; }
+.pass__cell b { display: block; font-size: 24px; font-weight: 700; letter-spacing: -.04em; color: #16302b; line-height: 1; font-variant-numeric: tabular-nums; }
+.pass__cell span { display: block; font-size: 10.5px; font-weight: 520; color: #788985; margin-top: 5px; }
+.pass__flow { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+.pass__flow div { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 12px; background: rgba(255, 255, 255, .46); border: 1px solid rgba(255, 255, 255, .7); font-size: 11px; font-weight: 560; color: #40554f; }
+.pass__flow i { font-style: normal; color: #0a8a7d; font-weight: 680; }
+.pass__flow em { margin-left: auto; font-style: normal; color: #94a29e; font-variant-numeric: tabular-nums; }
+
+.hero-shot { margin: 6px 0 0; }
+.frame {
+  margin: 0;
+  border-radius: 24px; overflow: hidden; position: relative;
+  background: #0c2a26;
+  border: 1px solid rgba(255, 255, 255, .62);
+  box-shadow: 0 42px 110px rgba(8, 42, 36, .26), 0 10px 28px rgba(8, 42, 36, .12), inset 0 1px 0 rgba(255, 255, 255, .5);
+}
+.frame img { display: block; width: 100%; height: auto; }
+.shot-cap { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 14px 6px 0; font-size: 11.5px; font-weight: 530; color: #697b76; }
+.shot-cap b { font-weight: 650; color: #263b36; }
+
+.sec { padding-top: 96px; scroll-margin-top: 92px; }
+.scene { scroll-margin-top: 96px; }
+.sec-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 28px; margin-bottom: 28px; }
+.sec-head__l { max-width: 760px; }
+.sec-num { display: inline-flex; align-items: center; gap: 8px; font-size: 10.5px; font-weight: 690; letter-spacing: .14em; text-transform: uppercase; color: #0a7c70; }
+.sec-num::before { content: ""; width: 22px; height: 1px; background: rgba(10, 124, 112, .5); }
+.sec-head h2 { margin: 12px 0 0; font-size: clamp(34px, 4.4vw, 52px); line-height: 1.02; font-weight: 700; letter-spacing: -.045em; color: #112b27; }
+.sec-lead { margin: 14px 0 0; font-size: 15.5px; line-height: 1.55; font-weight: 450; color: #566b65; max-width: 640px; }
+.sec-head__aside { font-size: 11.5px; line-height: 1.5; color: #7c8d88; text-align: right; max-width: 250px; padding-bottom: 5px; }
+
+.thesis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.card {
+  padding: 24px 22px 22px; border-radius: 26px; min-height: 302px;
+  background: rgba(250, 251, 247, .58);
+  -webkit-backdrop-filter: blur(24px) saturate(1.4); backdrop-filter: blur(24px) saturate(1.4);
+  border: 1px solid rgba(255, 255, 255, .82);
+  box-shadow: 0 22px 54px rgba(10, 44, 38, .09), inset 0 1px 0 rgba(255, 255, 255, .92);
+  display: flex; flex-direction: column;
+}
+.card--dark {
+  background: linear-gradient(150deg, #123b36 0%, #0c2926 58%, #1e2c27 100%);
+  border-color: rgba(255, 255, 255, .14); color: #eaf8f4;
+  box-shadow: 0 28px 64px rgba(8, 40, 35, .32), inset 0 1px 0 rgba(255, 255, 255, .14);
+}
+.card__tag { font-size: 10px; font-weight: 690; letter-spacing: .13em; text-transform: uppercase; color: #0a7c70; }
+.card--dark .card__tag { color: #7deddd; }
+.card h3 { margin: 12px 0 0; font-size: 22px; line-height: 1.12; font-weight: 680; letter-spacing: -.03em; color: #142f2a; }
+.card--dark h3 { color: #f2fbf8; }
+.card p { margin: 10px 0 0; font-size: 12.5px; line-height: 1.5; font-weight: 450; color: #5e726c; }
+.card--dark p { color: rgba(231, 248, 243, .68); }
+.card ul { list-style: none; margin: auto 0 0; padding: 16px 0 0; display: flex; flex-wrap: wrap; gap: 5px; }
+.card li { display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; font-weight: 560; color: #3f5650; background: rgba(255, 255, 255, .55); border: 1px solid rgba(255, 255, 255, .78); border-radius: 99px; padding: 5px 8px 5px 6px; white-space: nowrap; }
+.card li .px { width: 13px; height: 13px; color: #0a7a6f; }
+.card--dark li { background: rgba(255, 255, 255, .07); border-color: rgba(255, 255, 255, .12); color: rgba(234, 249, 245, .86); }
+.card--dark li .px { color: #7deddd; }
+
+.scene { margin-top: 60px; }
+.scene:first-of-type { margin-top: 8px; }
+.scene__head { display: grid; grid-template-columns: 78px minmax(0, .95fr) minmax(0, 1.05fr); gap: 18px; align-items: start; margin-bottom: 20px; }
+.scene__no { font-size: 12px; font-weight: 680; letter-spacing: .04em; color: #0a7c70; padding-top: 7px; font-variant-numeric: tabular-nums; display: flex; align-items: center; gap: 9px; }
+.scene__no::after { content: ""; width: 24px; height: 1px; background: rgba(10, 124, 112, .4); }
+.scene__title h3 { margin: 0; font-size: clamp(30px, 3.6vw, 42px); line-height: 1.02; font-weight: 700; letter-spacing: -.045em; color: #112b27; }
+.scene__title span { display: block; margin-top: 7px; font-size: 11px; font-weight: 620; letter-spacing: .08em; text-transform: uppercase; color: #82928e; }
+.scene__txt p { margin: 0; font-size: 14px; line-height: 1.56; font-weight: 450; color: #4d625c; max-width: 600px; }
+.scene__txt ul { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; padding: 11px 0 0; margin: 0; }
+.scene__txt li { font-size: 10.5px; font-weight: 560; color: #3c534d; background: rgba(255, 255, 255, .5); border: 1px solid rgba(255, 255, 255, .8); padding: 5px 9px; border-radius: 99px; }
+
+.anatomy { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
+.panel {
+  min-width: 0;
+  border-radius: 26px; padding: 22px 22px 20px;
+  background: rgba(250, 251, 247, .60);
+  -webkit-backdrop-filter: blur(26px) saturate(1.45); backdrop-filter: blur(26px) saturate(1.45);
+  border: 1px solid rgba(255, 255, 255, .84);
+  box-shadow: 0 22px 56px rgba(10, 44, 38, .09), inset 0 1px 0 rgba(255, 255, 255, .92);
+}
+.panel--wide { grid-column: 1 / -1; }
+.panel h3 { margin: 0 0 14px; font-size: 18px; font-weight: 680; letter-spacing: -.025em; color: #16302b; }
+.panel h3 small { font-size: 10.5px; font-weight: 600; color: #7f918c; letter-spacing: .08em; text-transform: uppercase; margin-left: 8px; }
+.tbl-wrap { overflow-x: auto; margin: 0 -6px; padding: 0 6px; }
+table { width: 100%; border-collapse: collapse; min-width: 470px; }
+th { text-align: left; padding: 0 10px 9px; font-size: 10px; font-weight: 670; letter-spacing: .09em; text-transform: uppercase; color: #879692; border-bottom: 1px solid rgba(20, 52, 47, .1); }
+td { padding: 10px; font-size: 12px; line-height: 1.45; color: #4d625c; border-bottom: 1px solid rgba(20, 52, 47, .065); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+td:first-child { font-weight: 600; color: #243c36; white-space: nowrap; }
+td b { font-weight: 620; color: #203a34; }
+td code { font-family: 'SFMono-Regular', ui-monospace, monospace; font-size: 10.5px; background: rgba(20, 52, 47, .06); padding: 2px 5px; border-radius: 5px; color: #0b6f65; }
+
+.tokens { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+.token { padding: 8px; border-radius: 15px; background: rgba(255, 255, 255, .48); border: 1px solid rgba(255, 255, 255, .78); }
+.token i { display: block; height: 44px; border-radius: 10px; border: 1px solid rgba(255, 255, 255, .55); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .45), 0 3px 9px rgba(10, 40, 35, .10); }
+.token b { display: block; margin-top: 7px; font-size: 10px; font-weight: 630; color: #2d4540; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.token span { display: block; margin-top: 2px; font-size: 9px; font-weight: 520; color: #8a9995; font-variant-numeric: tabular-nums; }
+.metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.metric { padding: 14px 13px; border-radius: 16px; background: rgba(255, 255, 255, .46); border: 1px solid rgba(255, 255, 255, .76); }
+.metric b { display: block; font-size: 23px; line-height: 1; font-weight: 700; letter-spacing: -.04em; color: #14332d; font-variant-numeric: tabular-nums; }
+.metric span { display: block; margin-top: 6px; font-size: 10px; line-height: 1.35; font-weight: 520; color: #7c8d88; }
+.notes { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: 1fr 1fr; gap: 8px 18px; }
+.notes li { position: relative; padding-left: 14px; font-size: 12px; line-height: 1.5; color: #52655f; }
+.notes li::before { content: ""; position: absolute; left: 0; top: 7px; width: 5px; height: 5px; border-radius: 50%; background: #2ac7b3; box-shadow: 0 0 6px rgba(42, 199, 179, .55); }
+.notes b { font-weight: 630; color: #233c36; }
+
+.footer { margin-top: 96px; padding: 34px 0 42px; border-top: 1px solid rgba(20, 52, 47, .1); display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+.footer__brand { display: flex; align-items: center; gap: 10px; font-size: 12px; font-weight: 620; color: #334b45; }
+.footer__brand .brand__mark { width: 28px; height: 28px; border-radius: 9px; }
+.footer__brand .brand__mark .px { width: 15px; height: 15px; }
+.footer__links { display: flex; gap: 16px; margin-left: auto; font-size: 11.5px; font-weight: 550; color: #5f736d; flex-wrap: wrap; }
+.footer__links a:hover { color: #0a786d; }
+.footer small { width: 100%; font-size: 10.5px; color: #8d9b97; line-height: 1.5; }
+
+@media (max-width: 1000px) {
+  .hero { grid-template-columns: 1fr; gap: 30px; padding-top: 56px; }
+  .pass { max-width: 460px; }
+  .thesis { grid-template-columns: 1fr; }
+  .card { min-height: 0; }
+  .card ul { margin-top: 16px; }
+  .anatomy { grid-template-columns: 1fr; }
+  .tokens { grid-template-columns: repeat(3, 1fr); }
+  .metrics { grid-template-columns: repeat(2, 1fr); }
+  .scene__head { grid-template-columns: 54px 1fr; }
+  .scene__txt { grid-column: 2; margin-top: -4px; }
+  .sec-head { flex-direction: column; align-items: flex-start; }
+  .sec-head__aside { text-align: left; max-width: none; }
+}
+@media (max-width: 720px) {
+  .wrap, .top { width: calc(100% - 28px); }
+  .top { gap: 8px; padding: 6px 6px 6px 8px; }
+  .brand small, .top__links { display: none; }
+  .top__cta { margin-left: auto; height: 34px; padding: 0 12px; font-size: 11px; }
+  .hero { padding-top: 42px; }
+  h1 { font-size: 72px; }
+  .hero__lead { font-size: 16px; }
+  .frame { border-radius: 17px; }
+  .shot-cap { flex-direction: column; align-items: flex-start; gap: 3px; padding-top: 10px; }
+  .sec { padding-top: 66px; }
+  .scene { margin-top: 44px; }
+  .scene__head { grid-template-columns: 1fr; gap: 8px; }
+  .scene__no { padding-top: 0; }
+  .scene__txt { grid-column: 1; }
+  .scene__txt li { font-size: 10px; }
+  .panel { padding: 18px 15px 15px; border-radius: 22px; }
+  .tokens { grid-template-columns: repeat(2, 1fr); }
+  .notes { grid-template-columns: 1fr; }
+  .footer { margin-top: 64px; }
+  .footer__links { margin-left: 0; }
+}
+</style>
+</head>
+<body>
+<div id="sprite" style="position:absolute;width:0;height:0;overflow:hidden"><svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" style="position:absolute;width:0;height:0;overflow:hidden" aria-hidden="true"><symbol id="px-note" viewBox="0 0 16 16"><path d="M2 1h12v1h-12zM2 2h1v1h-1zM13 2h1v1h-1zM2 3h1v1h-1zM13 3h1v1h-1zM2 4h1v1h-1zM13 4h1v1h-1zM2 5h1v1h-1zM5 5h6v1h-6zM13 5h1v1h-1zM2 6h1v1h-1zM13 6h1v1h-1zM2 7h1v1h-1zM5 7h6v1h-6zM13 7h1v1h-1zM2 8h1v1h-1zM13 8h1v1h-1zM2 9h1v1h-1zM5 9h6v1h-6zM13 9h1v1h-1zM2 10h1v1h-1zM13 10h1v1h-1zM2 11h1v1h-1zM13 11h1v1h-1zM2 12h1v1h-1zM13 12h1v1h-1zM2 13h12v1h-12z"/></symbol><symbol id="px-brush" viewBox="0 0 16 16"><path d="M12 2h2v1h-2zM11 3h3v1h-3zM10 4h3v1h-3zM9 5h3v1h-3zM8 6h3v1h-3zM5 7h5v1h-5zM5 8h4v1h-4zM4 9h4v1h-4zM1 10h5v1h-5zM2 11h4v1h-4zM3 12h2v1h-2z"/></symbol><symbol id="px-folder" viewBox="0 0 16 16"><path d="M5 2h4v1h-4zM4 3h6v1h-6zM2 4h12v1h-12zM2 5h12v1h-12zM2 6h12v1h-12zM2 7h12v1h-12zM2 8h12v1h-12zM2 9h12v1h-12zM2 10h12v1h-12zM2 11h12v1h-12zM2 12h12v1h-12zM2 13h12v1h-12z"/></symbol><symbol id="px-terminal" viewBox="0 0 16 16"><path d="M2 1h12v1h-12zM2 2h1v1h-1zM13 2h1v1h-1zM2 3h1v1h-1zM13 3h1v1h-1zM2 4h1v1h-1zM13 4h1v1h-1zM2 5h1v1h-1zM5 5h1v1h-1zM13 5h1v1h-1zM2 6h1v1h-1zM7 6h1v1h-1zM13 6h1v1h-1zM2 7h1v1h-1zM8 7h1v1h-1zM13 7h1v1h-1zM2 8h1v1h-1zM7 8h1v1h-1zM13 8h1v1h-1zM2 9h1v1h-1zM5 9h1v1h-1zM13 9h1v1h-1zM2 10h1v1h-1zM5 10h5v1h-5zM12 10h1v1h-1zM2 11h1v1h-1zM13 11h1v1h-1zM2 12h1v1h-1zM13 12h1v1h-1zM2 13h12v1h-12z"/></symbol><symbol id="px-gear" viewBox="0 0 16 16"><path d="M7 1h2v1h-2zM3 2h1v1h-1zM7 2h2v1h-2zM12 2h1v1h-1zM2 3h3v1h-3zM6 3h4v1h-4zM11 3h3v1h-3zM3 4h10v1h-10zM4 5h8v1h-8zM3 6h3v1h-3zM10 6h3v1h-3zM1 7h5v1h-5zM10 7h5v1h-5zM1 8h5v1h-5zM10 8h5v1h-5zM3 9h3v1h-3zM10 9h3v1h-3zM4 10h8v1h-8zM3 11h10v1h-10zM2 12h3v1h-3zM6 12h4v1h-4zM11 12h3v1h-3zM3 13h1v1h-1zM7 13h2v1h-2zM12 13h1v1h-1zM7 14h2v1h-2z"/></symbol><symbol id="px-gauge" viewBox="0 0 16 16"><path d="M6 4h4v1h-4zM4 5h2v1h-2zM10 5h2v1h-2zM3 6h1v1h-1zM10 6h1v1h-1zM12 6h1v1h-1zM2 7h1v1h-1zM10 7h1v1h-1zM13 7h1v1h-1zM2 8h1v1h-1zM8 8h2v1h-2zM13 8h1v1h-1zM6 9h3v1h-3zM6 10h3v1h-3zM6 11h3v1h-3z"/></symbol><symbol id="px-disk" viewBox="0 0 16 16"><path d="M5 2h6v1h-6zM3 3h10v1h-10zM3 4h10v1h-10zM2 5h5v1h-5zM9 5h5v1h-5zM2 6h4v1h-4zM10 6h4v1h-4zM2 7h3v1h-3zM11 7h3v1h-3zM2 8h3v1h-3zM11 8h3v1h-3zM2 9h4v1h-4zM10 9h4v1h-4zM2 10h5v1h-5zM9 10h5v1h-5zM3 11h10v1h-10zM3 12h10v1h-10zM5 13h6v1h-6z"/></symbol><symbol id="px-power" viewBox="0 0 16 16"><path d="M7 0h2v1h-2zM7 1h2v1h-2zM7 2h2v1h-2zM7 3h2v1h-2zM4 4h1v1h-1zM7 4h2v1h-2zM11 4h1v1h-1zM3 5h2v1h-2zM7 5h2v1h-2zM11 5h2v1h-2zM3 6h1v1h-1zM7 6h2v1h-2zM12 6h1v1h-1zM2 7h1v1h-1zM7 7h2v1h-2zM13 7h1v1h-1zM2 8h1v1h-1zM7 8h2v1h-2zM13 8h1v1h-1zM2 9h1v1h-1zM13 9h1v1h-1zM2 10h1v1h-1zM13 10h1v1h-1zM3 11h1v1h-1zM12 11h1v1h-1zM3 12h2v1h-2zM11 12h2v1h-2zM4 13h2v1h-2zM10 13h2v1h-2zM6 14h4v1h-4z"/></symbol><symbol id="px-speaker" viewBox="0 0 16 16"><path d="M7 4h1v1h-1zM10 4h1v1h-1zM13 4h1v1h-1zM6 5h2v1h-2zM10 5h2v1h-2zM13 5h1v1h-1zM1 6h7v1h-7zM11 6h1v1h-1zM14 6h1v1h-1zM1 7h7v1h-7zM11 7h1v1h-1zM14 7h1v1h-1zM1 8h7v1h-7zM11 8h1v1h-1zM14 8h1v1h-1zM1 9h7v1h-7zM11 9h1v1h-1zM14 9h1v1h-1zM6 10h2v1h-2zM10 10h2v1h-2zM13 10h1v1h-1zM10 11h1v1h-1zM13 11h1v1h-1z"/></symbol><symbol id="px-launcher" viewBox="0 0 16 16"><path d="M0 0h6v1h-6zM8 0h6v1h-6zM0 1h6v1h-6zM8 1h6v1h-6zM0 2h6v1h-6zM8 2h6v1h-6zM0 3h6v1h-6zM8 3h6v1h-6zM0 4h6v1h-6zM8 4h6v1h-6zM0 5h6v1h-6zM8 5h6v1h-6zM0 8h6v1h-6zM8 8h6v1h-6zM0 9h6v1h-6zM8 9h6v1h-6zM0 10h6v1h-6zM8 10h6v1h-6zM0 11h6v1h-6zM8 11h6v1h-6zM0 12h6v1h-6zM8 12h6v1h-6zM0 13h6v1h-6zM8 13h6v1h-6z"/></symbol><symbol id="px-file" viewBox="0 0 16 16"><path d="M2 0h13v1h-13zM2 1h1v1h-1zM13 1h1v1h-1zM2 2h1v1h-1zM13 2h1v1h-1zM2 3h1v1h-1zM12 3h2v1h-2zM2 4h1v1h-1zM11 4h3v1h-3zM2 5h1v1h-1zM10 5h3v1h-3zM2 6h1v1h-1zM9 6h3v1h-3zM2 7h1v1h-1zM8 7h3v1h-3zM2 8h1v1h-1zM7 8h3v1h-3zM2 9h1v1h-1zM6 9h3v1h-3zM2 10h1v1h-1zM5 10h3v1h-3zM2 11h1v1h-1zM4 11h3v1h-3zM2 12h4v1h-4zM2 13h1v1h-1zM2 14h12v1h-12z"/></symbol><symbol id="px-q" viewBox="0 0 16 16"><path d="M2 1h12v1h-12zM2 2h2v1h-2zM12 2h2v1h-2zM2 3h2v1h-2zM12 3h2v1h-2zM2 4h2v1h-2zM12 4h2v1h-2zM2 5h2v1h-2zM12 5h2v1h-2zM2 6h2v1h-2zM12 6h2v1h-2zM2 7h2v1h-2zM12 7h2v1h-2zM2 8h2v1h-2zM12 8h2v1h-2zM2 9h2v1h-2zM12 9h2v1h-2zM2 10h2v1h-2zM12 10h3v1h-3zM2 11h13v1h-13zM14 12h1v1h-1zM15 13h1v1h-1z"/></symbol><symbol id="u-search" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.6"/><path d="M15.9 15.9 L20.4 20.4"/></g></symbol><symbol id="u-wifi" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.8 9.6 C7.2 5.5 16.8 5.5 21.2 9.6"/><path d="M6.2 13.2 C9 10.5 15 10.5 17.8 13.2"/><path d="M9.6 16.6 C10.8 15.5 13.2 15.5 14.4 16.6"/><circle cx="12" cy="19.3" r="1" fill="currentColor" stroke="none"/></g></symbol><symbol id="u-battery" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="7.5" width="17.2" height="9" rx="2.6"/><path d="M21.6 11 V13"/><rect x="4.6" y="9.9" width="11" height="4.2" rx="1.1" fill="currentColor" stroke="none"/></g></symbol><symbol id="u-play" viewBox="0 0 24 24"><path d="M8.4 5.6 C8.4 4.8 9.3 4.3 10 4.7 L18.8 11.1 C19.4 11.5 19.4 12.5 18.8 12.9 L10 19.3 C9.3 19.7 8.4 19.2 8.4 18.4 Z" fill="currentColor"/></symbol><symbol id="u-pause" viewBox="0 0 24 24"><rect x="7" y="5.2" width="3.6" height="13.6" rx="1.1" fill="currentColor"/><rect x="13.4" y="5.2" width="3.6" height="13.6" rx="1.1" fill="currentColor"/></symbol><symbol id="u-next" viewBox="0 0 24 24"><path d="M6.3 6.2 C6.3 5.5 7.1 5.1 7.7 5.5 L15 11.2 C15.5 11.6 15.5 12.4 15 12.8 L7.7 18.5 C7.1 18.9 6.3 18.5 6.3 17.8 Z" fill="currentColor"/><rect x="16.5" y="5.4" width="2.4" height="13.2" rx="1.1" fill="currentColor"/></symbol><symbol id="u-prev" viewBox="0 0 24 24"><path d="M17.7 6.2 C17.7 5.5 16.9 5.1 16.3 5.5 L9 11.2 C8.5 11.6 8.5 12.4 9 12.8 L16.3 18.5 C16.9 18.9 17.7 18.5 17.7 17.8 Z" fill="currentColor"/><rect x="5.1" y="5.4" width="2.4" height="13.2" rx="1.1" fill="currentColor"/></symbol><symbol id="u-volume" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5 H7.5 L12.2 5.6 V18.4 L7.5 14.5 H4 Z"/><path d="M15.2 9.2 C16.6 10.8 16.6 13.2 15.2 14.8"/><path d="M17.8 6.7 C20.4 9.7 20.4 14.3 17.8 17.3"/></g></symbol><symbol id="u-sun" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.8 V5.2 M12 18.8 V21.2 M2.8 12 H5.2 M18.8 12 H21.2 M5.5 5.5 L7.2 7.2 M16.8 16.8 L18.5 18.5 M18.5 5.5 L16.8 7.2 M7.2 16.8 L5.5 18.5"/></g></symbol><symbol id="u-moon" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 14.6 C17.8 15.3 15.8 15.5 14 15 C10.2 14 8 10.3 8.6 6.4 C5 8 3 11.7 4 15.4 C5.2 19.8 9.8 22.3 14.2 21 C16.6 20.4 18.6 18.6 19.5 16.2 C19.8 15.6 19.9 15 19.5 14.6 Z"/></g></symbol><symbol id="u-bt" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7.5 L17 16.5 M17 7.5 L7 16.5"/><path d="M12 2.8 V21.2 M12 2.8 L16.4 7.2 L12 11.6 M12 12.4 L16.4 16.8 L12 21.2"/></g></symbol><symbol id="u-airdrop" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><path d="M7.8 8 C5.4 10.2 5.4 13.8 7.8 16"/><path d="M16.2 8 C18.6 10.2 18.6 13.8 16.2 16"/><path d="M5 4.9 C1.5 8.5 1.5 15.5 5 19.1"/><path d="M19 4.9 C22.5 8.5 22.5 15.5 19 19.1"/></g></symbol><symbol id="u-focus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7.5"/><path d="M12 7.5 V12 L15 14"/></g></symbol><symbol id="u-share" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15.5 V4.5 M8 8.2 L12 4.2 L16 8.2"/><path d="M5 12.5 V18 C5 19.1 5.9 20 7 20 H17 C18.1 20 19 19.1 19 18 V12.5"/></g></symbol><symbol id="u-bookmark" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5 H17 C17.8 4.5 18.5 5.2 18.5 6 V20 L12 15.8 L5.5 20 V6 C5.5 5.2 6.2 4.5 7 4.5 Z"/></g></symbol><symbol id="u-layers" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="3.8" width="12.5" height="9.5" rx="2.4"/><path d="M8.5 17.2 H17.2 C19 17.2 20.4 15.8 20.4 14 V8.4"/></g></symbol><symbol id="u-grid" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></g></symbol><symbol id="u-list" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 6 H20.5 M8.5 12 H20.5 M8.5 18 H20.5"/><circle cx="4.4" cy="6" r="1.1" fill="currentColor" stroke="none"/><circle cx="4.4" cy="12" r="1.1" fill="currentColor" stroke="none"/><circle cx="4.4" cy="18" r="1.1" fill="currentColor" stroke="none"/></g></symbol><symbol id="u-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5 V19 M5 12 H19"/></g></symbol><symbol id="u-minus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12 H19"/></g></symbol><symbol id="u-check" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.8 12.6 L9.8 17.5 L19.3 7"/></g></symbol><symbol id="u-x" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6 L18 18 M18 6 L6 18"/></g></symbol><symbol id="u-chev-down" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.2 9.2 L12 15 L17.8 9.2"/></g></symbol><symbol id="u-chev-left" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.8 6.2 L9 12 L14.8 17.8"/></g></symbol><symbol id="u-chev-right" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 6.2 L15 12 L9.2 17.8"/></g></symbol><symbol id="u-more" viewBox="0 0 24 24"><g fill="currentColor"><circle cx="5.2" cy="12" r="1.55"/><circle cx="12" cy="12" r="1.55"/><circle cx="18.8" cy="12" r="1.55"/></g></symbol><symbol id="u-spark" viewBox="0 0 24 24"><path d="M12 2.6 L14.1 9.9 L21.4 12 L14.1 14.1 L12 21.4 L9.9 14.1 L2.6 12 L9.9 9.9 Z" fill="currentColor"/></symbol><symbol id="u-mic" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5 C5.5 15.1 8.4 18 12 18 C15.6 18 18.5 15.1 18.5 11.5"/><path d="M12 18 V21 M8.8 21 H15.2"/></g></symbol><symbol id="u-send" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4.2 11.8 L20 4.5 L15.4 20 L11.8 13.2 Z"/><path d="M11.8 13.2 L20 4.5"/></g></symbol><symbol id="u-paperclip" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.4 12.6 L14.7 6.3 C16.1 4.9 18.4 4.9 19.8 6.3 C21.2 7.7 21.2 10 19.8 11.4 L11.8 19.4 C9.7 21.5 6.3 21.5 4.2 19.4 C2.1 17.3 2.1 13.9 4.2 11.8 L12.7 3.3"/></g></symbol><symbol id="u-folder-plus" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 7.4 C3.2 6.2 4.2 5.2 5.4 5.2 H9.4 L11.6 7.8 H18.6 C19.8 7.8 20.8 8.8 20.8 10 V17.2 C20.8 18.4 19.8 19.4 18.6 19.4 H5.4 C4.2 19.4 3.2 18.4 3.2 17.2 Z"/><path d="M12 11.3 V16.1 M9.6 13.7 H14.4"/></g></symbol><symbol id="u-import" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4 V15 M8 11.2 L12 15.2 L16 11.2"/><path d="M4.5 16.5 V18.2 C4.5 19.4 5.5 20.4 6.7 20.4 H17.3 C18.5 20.4 19.5 19.4 19.5 18.2 V16.5"/></g></symbol><symbol id="u-window" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.2" y="4.2" width="17.6" height="15.6" rx="3"/><path d="M3.2 8.8 H20.8 M7 6.5 H7.1 M9.5 6.5 H9.6"/></g></symbol><symbol id="u-command" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 9 H15 V15 H9 Z"/><path d="M9 9 V6.8 C9 5.2 7.7 4 6.2 4 C4.8 4 3.8 5 3.8 6.4 C3.8 7.8 5 9 6.4 9 Z M15 9 H17.2 C18.8 9 20 7.7 20 6.2 C20 4.8 19 3.8 17.6 3.8 C16.2 3.8 15 5 15 6.4 Z M15 15 H17.2 C18.8 15 20 16.3 20 17.8 C20 19.2 19 20.2 17.6 20.2 C16.2 20.2 15 19 15 17.6 Z M9 15 V17.2 C9 18.8 7.7 20 6.2 20 C4.8 20 3.8 19 3.8 17.6 C3.8 16.2 5 15 6.4 15 Z"/></g></symbol><symbol id="u-message" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5 C4 5.3 5 4.3 6.2 4.3 H17.8 C19 4.3 20 5.3 20 6.5 V14.5 C20 15.7 19 16.7 17.8 16.7 H10.2 L5.8 20 V16.4 C4.8 16.1 4 15.2 4 14.2 Z"/></g></symbol><symbol id="u-calendar" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.6" y="5.2" width="16.8" height="15" rx="3"/><path d="M3.6 9.8 H20.4 M8 3.4 V6.8 M16 3.4 V6.8"/></g></symbol><symbol id="u-bell" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 10.2 C6.5 7 8.8 4.8 12 4.8 C15.2 4.8 17.5 7 17.5 10.2 V13.4 L19.2 16.4 H4.8 L6.5 13.4 Z"/><path d="M10 19.2 C10.6 20.2 11.3 20.6 12 20.6 C12.7 20.6 13.4 20.2 14 19.2"/></g></symbol><symbol id="u-arrow-ur" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 17 L17 7 M8.5 7 H17 V15.5"/></g></symbol><symbol id="u-refresh" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 9.5 C18.4 6.3 15.4 4.2 12 4.2 C7.7 4.2 4.2 7.7 4.2 12 C4.2 16.3 7.7 19.8 12 19.8 C15 19.8 17.6 18.1 18.9 15.6"/><path d="M19.8 4.8 V9.8 H14.8"/></g></symbol><symbol id="u-clock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M12 7.2 V12 L15.4 14"/></g></symbol><symbol id="u-info" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.4"/><path d="M12 11 V16.2"/><circle cx="12" cy="7.8" r="1" fill="currentColor" stroke="none"/></g></symbol><symbol id="u-cloud" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7.2 18.5 H17 C19.2 18.5 21 16.8 21 14.7 C21 12.8 19.6 11.2 17.7 10.9 C17 7.9 14.3 5.6 11.1 5.6 C7.5 5.6 4.6 8.4 4.5 11.9 C2.9 12.5 1.8 14 1.8 15.8 C1.8 17.3 4.1 18.5 7.2 18.5 Z"/></g></symbol><symbol id="u-eq" viewBox="0 0 24 24"><g fill="currentColor"><rect x="3" y="9" width="2.6" height="6" rx="1.3"/><rect x="7.4" y="5" width="2.6" height="14" rx="1.3"/><rect x="11.8" y="8" width="2.6" height="8" rx="1.3"/><rect x="16.2" y="3.2" width="2.6" height="17.6" rx="1.3"/><rect x="20.6" y="9.5" width="2" height="5" rx="1"/></g></symbol><symbol id="u-sort" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4.5 V19.5 M3.8 16.2 L7 19.5 L10.2 16.2 M17 19.5 V4.5 M13.8 7.8 L17 4.5 L20.2 7.8"/></g></symbol><symbol id="u-trash" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7 H20 M9 4.5 H15 M6.5 7 L7.5 20 H16.5 L17.5 7 M10 10.5 V16.5 M14 10.5 V16.5"/></g></symbol><symbol id="u-folder" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.2a2 2 0 0 1 2-2h4.2l2 2.2H19a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></g></symbol></svg>
+</div>
+
+<header class="top">
+  <a class="brand" href="#top">
+    <span class="brand__mark"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span>
+    QAH <small>· Поток</small>
+  </a>
+  <nav class="top__links">
+    <a href="#idea">Идея</a>
+    <a href="#scenes">Сцены</a>
+    <a href="#anatomy">Анатомия</a>
+  </nav>
+  <a class="top__cta" href="qah.html">Живой прототип <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></a>
+</header>
+
+<main class="wrap" id="top">
+  <section class="hero">
+    <div>
+      <span class="kicker"><i></i>QAH/COS · концепция интерфейса · январь 2027</span>
+      <h1>По<span>ток</span></h1>
+      <p class="hero__lead">Рабочий стол, где всё вытекает из одного места: <b>кнопка становится меню</b>, <b>лента сворачивается в сцену</b>, а <b>диалог поднимается из своей кнопки</b>. Удобство macOS — без её оболочки: своя структура, живое стекло и монохромные пиксельные глифы.</p>
+      <div class="hero__actions">
+        <a class="btn btn--primary" href="qah.html">Открыть живой прототип <svg class="ui" aria-hidden="true"><use href="#u-arrow-ur"/></svg></a>
+        <a class="btn btn--ghost" href="#scenes">Смотреть семь сцен</a>
+        <a class="btn btn--ghost" href="QAH.md">Обоснование</a>
+      </div>
+    </div>
+    <aside class="pass">
+      <div class="pass__cap"><b>Паспорт концепции</b><span>QAH · Flow</span></div>
+      <div class="pass__grid">
+        <div class="pass__cell"><b>1920×1080</b><span>поле макета</span></div>
+        <div class="pass__cell"><b>7</b><span>состояний стола</span></div>
+        <div class="pass__cell"><b>58</b><span>глифов: пиксель + линия</span></div>
+        <div class="pass__cell"><b>0</b><span>внешних библиотек</span></div>
+      </div>
+      <div class="pass__flow">
+        <div><i>01</i> кнопка → капля → меню <em>жидкая шея</em></div>
+        <div><i>02</i> лента → сцена <em>медиа-режим</em></div>
+        <div><i>03</i> верх → шторка <em>пульт и полка</em></div>
+        <div><i>04</i> искра → диалог <em>локальный ИИ</em></div>
+      </div>
+    </aside>
+  </section>
+
+  <figure class="hero-shot">
+    <div class="frame"><img src="shots/qah-01.png" width="1920" height="1080" fetchpriority="high" alt="Поток — рабочий стол: окно «Файлы», инспектор, правая полка, верхняя капсула и нижняя лента"></div>
+    <div class="shot-cap"><span><b>Стол</b> — тёплые волны, живое стекло, монохромные пиксельные глифы</span><span>1920 × 1080</span></div>
+  </figure>
+
+  <section class="sec" id="idea">
+    <div class="sec-head">
+      <div class="sec-head__l">
+        <span class="sec-num">01 · Идея</span>
+        <h2>Взять удобство,<br>а не оболочку</h2>
+        <p class="sec-lead">macOS удобен привычками: глобальное меню, поиск, обзор окон, быстрый пульт, медиа-контроль. Но его визуальная структура — Dock, Finder, Spotlight, Mission Control — остаётся узнаваемой копией. «Поток» сохраняет привычки и меняет конструкцию.</p>
+      </div>
+      <div class="sec-head__aside">Превью ниже — реальные состояния одного живого прототипа <b>qah.html</b> в разрешении 1920×1080.</div>
+    </div>
+    <div class="thesis">
+      <article class="card">
+        <span class="card__tag">Удобство macOS</span>
+        <h3>Привычки остаются</h3>
+        <p>Глобальное меню, поиск и действия, обзор окон, быстрый пульт, медиа-контроль и ИИ-помощник — всё на своих местах. Меняется не доступ к функциям, а форма, из которой они появляются.</p>
+        <ul>
+          <li><svg class="px"><use href="#px-file"/></svg>меню сверху</li>
+          <li><svg class="px"><use href="#px-folder"/></svg>поиск ⌘K</li>
+          <li><svg class="px"><use href="#px-brush"/></svg>обзор окон</li>
+          <li><svg class="px"><use href="#px-gear"/></svg>быстрый пульт</li>
+          <li><svg class="px"><use href="#px-speaker"/></svg>медиа</li>
+          <li><svg class="px"><use href="#px-note"/></svg>ИИ</li>
+        </ul>
+      </article>
+      <article class="card card--dark">
+        <span class="card__tag">Структура «Потока»</span>
+        <h3>Новая конструкция</h3>
+        <p>Верхняя капсула-остров, окно-стол с инспектором и полкой, нижняя лента-капсула, шторка из верхнего края, пространства-потоки. Никаких красных, жёлтых и зелёных кружков — только кнопки окна в духе Windows 11.</p>
+        <ul>
+          <li><svg class="px"><use href="#px-q"/></svg>капсула сверху</li>
+          <li><svg class="px"><use href="#px-launcher"/></svg>лента снизу</li>
+          <li><svg class="px"><use href="#px-gauge"/></svg>сцена</li>
+          <li><svg class="px"><use href="#px-disk"/></svg>шторка</li>
+          <li><svg class="px"><use href="#px-terminal"/></svg>потоки</li>
+          <li><svg class="px"><use href="#px-power"/></svg>диалог</li>
+        </ul>
+      </article>
+      <article class="card">
+        <span class="card__tag">Из референс-промптов</span>
+        <h3>Жидкая механика</h3>
+        <p>«Кнопка становится меню» даёт каплю с шеей и пружиной. Второй референс — морфящуюся панель задач — превращается в сцену, верхнюю шторку и компактный ИИ-диалог у ленты.</p>
+        <ul>
+          <li>капля</li>
+          <li>шея</li>
+          <li>пружина</li>
+          <li>капсула</li>
+          <li>сцена</li>
+          <li>шторка</li>
+          <li>диалог</li>
+        </ul>
+      </article>
+    </div>
+  </section>
+
+  <section class="sec" id="scenes">
+    <div class="sec-head">
+      <div class="sec-head__l">
+        <span class="sec-num">02 · Сцены</span>
+        <h2>Семь состояний<br>одного стола</h2>
+        <p class="sec-lead">Каждая сцена — не отдельный макет, а состояние прототипа: откройте <b>qah.html</b>, переключайте сцены клавишами 1–7 или кнопками слева. В режиме съёмки добавьте <code>?capture=1</code>.</p>
+      </div>
+      <div class="sec-head__aside">Клик по «Живому прототипу» открывает интерактивную версию с масштабированием под окно браузера.</div>
+    </div>
+    
+  <article class="scene" id="desk">
+    <div class="scene__head">
+      <div class="scene__no">01</div>
+      <div class="scene__title"><h3>Стол</h3><span>Одно окно, одна лента, одна полка</span></div>
+      <div class="scene__txt"><p>Вместо рабочего стола из плавающих окон — спокойная сцена: окно «Файлы» слева, инспектор и мини-полка справа, нижняя лента с приложениями, задачей, медиа и временем. Сверху — капсула глобального меню, которая не спорит с окном за внимание.</p><ul><li>Глобальное меню в капсуле</li><li>Файлы + инспектор</li><li>Боковая полка</li><li>Лента: пиксельные глифы</li><li>Кнопки окна в духе Windows 11</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-01.png" width="1920" height="1080" loading="lazy" alt="Сцена 01 — Стол: Одно окно, одна лента, одна полка"></figure>
+    <div class="shot-cap"><span><b>Сцена 01 · Стол</b> — Одно окно, одна лента, одна полка</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  <article class="scene" id="menu">
+    <div class="scene__head">
+      <div class="scene__no">02</div>
+      <div class="scene__title"><h3>Капля</h3><span>Кнопка не открывает меню — она становится им</span></div>
+      <div class="scene__txt"><p>«⋯» в шапке окна остаётся на месте: из неё вытягивается жидкая капля, кнопка худеет, круг становится крестиком, а строки проявляются внутри той же формы. Это не отдельная панель поверх интерфейса, а продолжение кнопки.</p><ul><li>Шея-капля между кнопкой и листом</li><li>Пружина с перелётом</li><li>Четыре действия вместо вложенных меню</li><li>Закрытие по Esc и клику</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-02.png" width="1920" height="1080" loading="lazy" alt="Сцена 02 — Капля: Кнопка не открывает меню — она становится им"></figure>
+    <div class="shot-cap"><span><b>Сцена 02 · Капля</b> — Кнопка не открывает меню — она становится им</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  <article class="scene" id="cmd">
+    <div class="scene__head">
+      <div class="scene__no">03</div>
+      <div class="scene__title"><h3>Команды</h3><span>Поиск и действия в одном слое</span></div>
+      <div class="scene__txt"><p>Команды открываются из капсулы или по ⌘K. Слева — найденное и быстрые действия, справа — живое превью файла с метаданными. Один слой заменяет поиск, контекстное меню и быстрый переход, не уводя с текущего окна.</p><ul><li>Запрос «смета»</li><li>Превью «Сметы 2027»</li><li>Действия: открыть, поделиться, добавить в полку</li><li>Подсказки клавиш в подвале</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-03.png" width="1920" height="1080" loading="lazy" alt="Сцена 03 — Команды: Поиск и действия в одном слое"></figure>
+    <div class="shot-cap"><span><b>Сцена 03 · Команды</b> — Поиск и действия в одном слое</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  <article class="scene" id="curtain">
+    <div class="scene__head">
+      <div class="scene__no">04</div>
+      <div class="scene__title"><h3>Шторка</h3><span>Один лист вместо трёх центров</span></div>
+      <div class="scene__txt"><p>Пульт, полка и уведомления живут в одном листе, который выезжает из верхнего края. Три колонки читаются одним взглядом: переключатели и ползунки слева, файлы и медиа в центре, уведомления справа. Захват сверху, свёртка по Esc.</p><ul><li>Пульт: Wi-Fi, Bluetooth, AirDrop, Фокус</li><li>Полка: файлы, dropzone, медиа</li><li>Уведомления и «Показать ещё»</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-04.png" width="1920" height="1080" loading="lazy" alt="Сцена 04 — Шторка: Один лист вместо трёх центров"></figure>
+    <div class="shot-cap"><span><b>Сцена 04 · Шторка</b> — Один лист вместо трёх центров</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  <article class="scene" id="stage">
+    <div class="scene__head">
+      <div class="scene__no">05</div>
+      <div class="scene__title"><h3>Сцена</h3><span>Лента сворачивается в медиа-сцену</span></div>
+      <div class="scene__txt"><p>Нажатие на play не открывает плеер-окно, а перестраивает весь стол: лента исчезает, фон становится тёмным амбиентным полем, на первом плане — большие часы, очередь слева и тонкая капсула транспорта внизу. Возврат — по Esc или кнопке «Свернуть сцену».</p><ul><li>Большие часы 18:44</li><li>Очередь из пяти треков</li><li>Транспорт-капсула с прогрессом</li><li>Тёмные волны вместо обоев</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-05.png" width="1920" height="1080" loading="lazy" alt="Сцена 05 — Сцена: Лента сворачивается в медиа-сцену"></figure>
+    <div class="shot-cap"><span><b>Сцена 05 · Сцена</b> — Лента сворачивается в медиа-сцену</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  <article class="scene" id="spaces">
+    <div class="scene__head">
+      <div class="scene__no">06</div>
+      <div class="scene__title"><h3>Потоки</h3><span>Рабочие пространства вместо сетки окон</span></div>
+      <div class="scene__txt"><p>Обзор окон переосмыслен как три потока: «Работа», «Творчество», «Ночь». В каждом — свои окна и свои обитатели: файлы и заметки, холст и музыка, сцена и диалог. Под карточками — место для нового окна, сверху — подсказка о переносе.</p><ul><li>Три пространства</li><li>Миниатюры живых окон</li><li>Кнопка нового окна в каждом потоке</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-06.png" width="1920" height="1080" loading="lazy" alt="Сцена 06 — Потоки: Рабочие пространства вместо сетки окон"></figure>
+    <div class="shot-cap"><span><b>Сцена 06 · Потоки</b> — Рабочие пространства вместо сетки окон</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  <article class="scene" id="chat">
+    <div class="scene__head">
+      <div class="scene__no">07</div>
+      <div class="scene__title"><h3>Диалог</h3><span>ИИ поднимается из своей кнопки</span></div>
+      <div class="scene__txt"><p>Диалог QAH — не отдельное приложение, а капсула, которая вырастает из кнопки-искры в ленте. В шапке видно, что он «видит 3 файла и работает локально»; в ответах — сводка, прикреплённый файл и быстрые действия. Низ капсулы соединён с кнопкой жидкой шеей.</p><ul><li>Якорь к кнопке-искре</li><li>Локальный контекст из трёх файлов</li><li>Вложения и чипы действий</li><li>Поле ввода с микрофоном и отправкой</li></ul></div>
+    </div>
+    <figure class="frame"><img src="shots/qah-07.png" width="1920" height="1080" loading="lazy" alt="Сцена 07 — Диалог: ИИ поднимается из своей кнопки"></figure>
+    <div class="shot-cap"><span><b>Сцена 07 · Диалог</b> — ИИ поднимается из своей кнопки</span><span>1920 × 1080 · живой прототип в qah.html</span></div>
+  </article>
+  </section>
+
+  <section class="sec" id="anatomy">
+    <div class="sec-head">
+      <div class="sec-head__l">
+        <span class="sec-num">03 · Анатомия</span>
+        <h2>Что взято и что придумано</h2>
+        <p class="sec-lead">Короткая карта решений: от привычек macOS к собственной структуре, от двух референсов к конкретным состояниям прототипа. Ниже — метрики, палитра и честный список ассетов.</p>
+      </div>
+    </div>
+
+    <div class="anatomy">
+      <section class="panel">
+        <h3>Удобство остаётся <small>оболочка меняется</small></h3>
+        <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Привычка macOS</th><th>Как это работает в «Потоке»</th></tr></thead>
+          <tbody>
+            <tr><td>Глобальное меню</td><td>Верхняя капсула-остров: знак Q, разделы «Файлы · Правка · Вид · Окно · Помощь», поиск и статус <b>87%</b> в одном стеклянном слое.</td></tr>
+            <tr><td>Spotlight</td><td><b>Команды</b> (⌘K): запрос, быстрые действия и живое превью файла. Открывается из капсулы или клавиатурой.</td></tr>
+            <tr><td>Mission Control</td><td><b>Потоки</b> — не сетка окон, а три рабочих пространства с карточками окон и местом для нового.</td></tr>
+            <tr><td>Пункт управления</td><td><b>Шторка</b> из верхнего края: пульт, полка и уведомления в одном листе.</td></tr>
+            <tr><td>Dock</td><td><b>Лента</b>: пиксельные приложения, задача, медиа-капсула, кнопка ИИ и часы. Нажатие play превращает ленту в <b>Сцену</b>.</td></tr>
+            <tr><td>Окно Finder</td><td><b>Файлы</b>: список, инспектор с превью и боковая мини-полка. Кнопки окна — сворачивание, квадрат, крестик в духе Windows 11.</td></tr>
+          </tbody>
+        </table>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Из промптов <small>механика, не картинка</small></h3>
+        <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Приём</th><th>Где в прототипе</th><th>Деталь</th></tr></thead>
+          <tbody>
+            <tr><td>Кнопка → меню</td><td><b>Капля</b> (сцена 02)</td><td>Триггер «⋯» остаётся кругом, лист 284×304 вытекает слева, шея и пружина <code>cubic-bezier(.2,1.32,.3,1)</code>, закрытие по Esc.</td></tr>
+            <tr><td>Лента → сцена</td><td><b>Сцена</b> (сцена 05)</td><td>Лента гаснет, стол перестраивается в тёмный амбиент: часы 18:44, очередь слева, транспорт-капсула снизу.</td></tr>
+            <tr><td>Верхняя панель-нотч</td><td><b>Шторка</b> (сцена 04)</td><td>Один лист 1280×652: пульт и ползунки, полка файлов и медиа, уведомления. Захват сверху, «Свернуть esc».</td></tr>
+            <tr><td>Компактный ИИ</td><td><b>Диалог</b> (сцена 07)</td><td>Капсула 456×620 вырастает из кнопки-искры в ленте; шея внизу соединяет её с кнопкой; контекст «видит 3 файла».</td></tr>
+          </tbody>
+        </table>
+        </div>
+      </section>
+
+      <section class="panel panel--wide">
+        <h3>Палитра и стекло</h3>
+        <div class="tokens">
+          <div class="token"><i style="background:#0C8578"></i><b>Аврора</b><span>#0C8578</span></div>
+          <div class="token"><i style="background:#2AC7B3"></i><b>Светлая бирюза</b><span>#2AC7B3</span></div>
+          <div class="token"><i style="background:#E07A55"></i><b>Тёплый коралл</b><span>#E07A55</span></div>
+          <div class="token"><i style="background:#123A35"></i><b>Чернила</b><span>#123A35</span></div>
+          <div class="token"><i style="background:#F4F1EA"></i><b>Бумага</b><span>#F4F1EA</span></div>
+          <div class="token"><i style="background:linear-gradient(135deg, rgba(250,251,247,.86), rgba(250,251,247,.5));backdrop-filter:blur(4px)"></i><b>Живое стекло</b><span>blur 26–48 · saturate 1.5–1.7</span></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Метрики</h3>
+        <div class="metrics">
+          <div class="metric"><b>1920×1080</b><span>поле всех семи сцен</span></div>
+          <div class="metric"><b>8 px</b><span>базовая сетка отступов</span></div>
+          <div class="metric"><b>13–34 px</b><span>радиусы капсул и окон</span></div>
+          <div class="metric"><b>58</b><span>глифов: 12 пиксельных + 46 линейных</span></div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h3>Управление прототипом</h3>
+        <div class="tbl-wrap">
+        <table>
+          <thead><tr><th>Действие</th><th>Что происходит</th></tr></thead>
+          <tbody>
+            <tr><td>Клавиши 1–7</td><td>Стол · Капля · Команды · Шторка · Сцена · Потоки · Диалог</td></tr>
+            <tr><td>Esc</td><td>Возврат на стол из любого состояния</td></tr>
+            <tr><td>⌘K / Ctrl K</td><td>Открыть или закрыть «Команды»</td></tr>
+            <tr><td>«⋯» в окне</td><td>Капля: открыть или закрыть меню действий</td></tr>
+            <tr><td>Play в ленте</td><td>Перейти в медиа-сцену; «Свернуть сцену» — назад</td></tr>
+            <tr><td>Искра в ленте</td><td>Поднять диалог QAH из кнопки</td></tr>
+            <tr><td>Пуск / «Документы»</td><td>Открыть «Потоки»</td></tr>
+          </tbody>
+        </table>
+        </div>
+      </section>
+
+      <section class="panel panel--wide">
+        <h3>Честно об ассетах</h3>
+        <ul class="notes">
+          <li><b>Шрифт:</b> Inter Variable (SIL Open Font License 1.1), кириллица и оптический размер.</li>
+          <li><b>Обои и обложка:</b> оригинальные, сгенерированы для «Потока»; цветные градиенты — это контент-превью, а не иконки.</li>
+          <li><b>12 пиксельных глифов:</b> из набора ядра QAH (kernel/src/icons.rs, через dock.html): note, brush, folder, terminal, gear, gauge, disk, power, speaker, launcher, file, q.</li>
+          <li><b>46 линейных глифов:</b> нарисованы для этой концепции как монохромный UI-набор; цветные иконки не используются.</li>
+          <li><b>Кнопки окна:</b> сворачивание, квадрат и крестик в духе Windows 11 перерисованы; красный, жёлтый и зелёный круги macOS отсутствуют.</li>
+          <li><b>Границы:</b> это дизайн-концепт и веб-прототип, а не финальная оболочка QAH/COS. Живое стекло собрано на CSS backdrop-filter; для реальной ОС нужен композитор с размытием фона.</li>
+        </ul>
+      </section>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div class="footer__brand">
+      <span class="brand__mark"><svg class="px" aria-hidden="true"><use href="#px-q"/></svg></span>
+      QAH/COS · «Поток»
+    </div>
+    <div class="footer__links">
+      <a href="qah.html">Живой прототип</a>
+      <a href="QAH.md">Обоснование</a>
+      <a href="https://github.com/kotiky39-star/allrustos">allrustos на GitHub</a>
+    </div>
+    <small>Концепт интерфейса для QAH/COS, январь 2027. Все торговые марки принадлежат их владельцам; ассеты Apple не используются.</small>
+  </footer>
+</main>
+</body>
+</html>
